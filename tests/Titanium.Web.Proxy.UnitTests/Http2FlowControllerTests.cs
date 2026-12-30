@@ -387,4 +387,125 @@ public class Http2FlowControllerTests
         Assert.AreEqual(8000, Http2FlowController.SelectDataPayloadCap(16384, 8000, 16383));
         Assert.AreEqual(0, Http2FlowController.SelectDataPayloadCap(16384, 0, 16383));
     }
+
+    [TestMethod]
+    public async Task ReserveAsync_PooledWaiterReuse_StaleCancellationFromEarlierParkDoesNotFailNextPark()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+
+        using var firstCts = new CancellationTokenSource();
+        var first = flow.ReserveAsync(1, 100, firstCts.Token).AsTask();
+        Assert.IsFalse(first.IsCompleted);
+
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, flow.WaiterAllocations);
+
+        using var secondCts = new CancellationTokenSource();
+        var second = flow.ReserveAsync(1, 100, secondCts.Token).AsTask();
+        Assert.IsFalse(second.IsCompleted);
+
+        // Cancel the first park's token after the pooled node was reused for the second park.
+        firstCts.Cancel();
+
+        for (var i = 0; i < 5; i++)
+            await Task.Yield();
+        Assert.IsFalse(second.IsCompleted,
+            "a stale cancellation callback from an earlier park must not fail the reused waiter");
+
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await second.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, flow.WaiterAllocations,
+            "the same pooled waiter must serve repeated park and resume cycles");
+    }
+
+    [TestMethod]
+    public async Task ReserveAsync_CancelledReusedWaiter_ThrowsTaskCanceledAndIsNotPooled()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+
+        var first = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, flow.WaiterAllocations);
+
+        using var cts = new CancellationTokenSource();
+        var cancelled = flow.ReserveAsync(1, 100, cts.Token).AsTask();
+        Assert.IsFalse(cancelled.IsCompleted);
+        cts.Cancel();
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => await cancelled);
+
+        var live = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
+        Assert.IsFalse(live.IsCompleted);
+        Assert.AreEqual(2, flow.WaiterAllocations,
+            "a cancelled node is abandoned rather than returned to the pool");
+
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await live.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task ReserveAsync_AlreadyCancelledToken_ThrowsTaskCanceledWithoutParking()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(
+            async () => await flow.ReserveAsync(1, 100, cts.Token));
+        Assert.AreEqual(1, flow.WaiterAllocations, "the node never parked and is returned to the pool");
+    }
+
+    [TestMethod]
+    public async Task ReserveAsync_TimeoutOnReusedWaiter_ThrowsTimeoutAndLeavesNextParkHealthy()
+    {
+        var flow = new Http2FlowController(TimeSpan.FromMilliseconds(60));
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+
+        var first = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, flow.WaiterAllocations);
+
+        await Assert.ThrowsExactlyAsync<TimeoutException>(
+            async () => await flow.ReserveAsync(1, 100, CancellationToken.None));
+        Assert.AreEqual(1, flow.WaiterAllocations);
+
+        var next = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
+        Assert.IsFalse(next.IsCompleted);
+        Assert.AreEqual(2, flow.WaiterAllocations, "the timed-out node is not pooled");
+
+        flow.OnWindowUpdate(0, 100);
+        flow.OnWindowUpdate(1, 100);
+        await next.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task OnInitialWindowSizeChanged_Increase_WakesParkedWaiter()
+    {
+        var flow = new Http2FlowController();
+        flow.RegisterStream(1);
+        await flow.ReserveAsync(1, Http2FlowController.InitialConnectionWindow, CancellationToken.None);
+        flow.OnWindowUpdate(0, 100);
+
+        var parked = flow.ReserveAsync(1, 100, CancellationToken.None).AsTask();
+        await AssertRemainsIncompleteAsync(parked, "the stream window is exhausted");
+
+        flow.OnInitialWindowSizeChanged(Http2FlowController.InitialConnectionWindow + 100);
+        await parked.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(parked.IsCompletedSuccessfully);
+    }
 }

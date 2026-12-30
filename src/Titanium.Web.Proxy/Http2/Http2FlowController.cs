@@ -112,11 +112,13 @@ internal sealed class Http2FlowController
     /// </summary>
     public bool OnInitialWindowSizeChanged(int newValue)
     {
+        CreditWaiter[]? woken;
+        bool overflow;
         lock (gate)
         {
             var delta = (long)newValue - initialStreamWindow;
             initialStreamWindow = newValue;
-            var overflow = false;
+            overflow = false;
             if (delta != 0)
             {
                 var streamIds = new List<int>(streamWindows.Keys);
@@ -129,9 +131,11 @@ internal sealed class Http2FlowController
                 }
             }
 
-            WakeWaitersNoLock();
-            return overflow;
+            woken = TakePendingWaitersNoLock();
         }
+
+        SignalWaiters(woken);
+        return overflow;
     }
 
     /// <summary>
@@ -146,9 +150,10 @@ internal sealed class Http2FlowController
     /// </summary>
     public bool OnWindowUpdate(int streamId, int increment)
     {
+        CreditWaiter[]? woken;
+        bool overflow;
         lock (gate)
         {
-            bool overflow;
             if (streamId == 0)
             {
                 connectionWindow += increment;
@@ -165,9 +170,11 @@ internal sealed class Http2FlowController
                 overflow = false;
             }
 
-            WakeWaitersNoLock();
-            return overflow;
+            woken = TakePendingWaitersNoLock();
         }
+
+        SignalWaiters(woken);
+        return overflow;
     }
 
     /// <summary>
@@ -340,7 +347,14 @@ internal sealed class Http2FlowController
         {
             while (true)
             {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw new TaskCanceledException(
+                        "HTTP/2 flow-control reservation was cancelled.", null, cancellationToken);
+                }
+
                 short version;
+                long generation;
                 lock (gate)
                 {
                     if (!streamWindows.TryGetValue(streamId, out var streamWindow))
@@ -362,16 +376,19 @@ internal sealed class Http2FlowController
                     // the suspension would otherwise signal nobody, parking this caller for the whole
                     // reservation timeout (lost wakeup). Every registered node is signalled on a credit
                     // event, and a node that still cannot be served re-registers from this loop.
-                    waiter.Reset();
-                    version = waiter.Version;
+                    version = waiter.Reset();
+                    generation = waiter.Generation;
                     pendingWaiters.Add(waiter);
                     recyclable = false;
                 }
 
+                // Await the pooled source directly (no Task or WaitAsync allocation). Cancellation and
+                // timeout fail the source after checking the generation captured for this park, so an
+                // in-flight callback from an earlier wait cannot fail a reused waiter.
+                using var park = new WaiterPark(this, waiter, generation, reservationTimeout, cancellationToken);
                 try
                 {
-                    await new ValueTask<bool>(waiter, version).AsTask()
-                        .WaitAsync(reservationTimeout, cancellationToken).ConfigureAwait(false);
+                    await new ValueTask<bool>(waiter, version).ConfigureAwait(false);
                     // The waker dropped this node from the pending list before signalling it.
                     recyclable = true;
                 }
@@ -423,16 +440,83 @@ internal sealed class Http2FlowController
         return new CreditWaiter();
     }
 
-    private void WakeWaitersNoLock()
+    private CreditWaiter[]? TakePendingWaitersNoLock()
     {
         if (pendingWaiters.Count == 0)
+            return null;
+
+        // Detach the waiters under the gate; the caller signals them after releasing it.
+        var woken = pendingWaiters.ToArray();
+        pendingWaiters.Clear();
+        return woken;
+    }
+
+    private static void SignalWaiters(CreditWaiter[]? woken)
+    {
+        if (woken is null)
             return;
 
-        // Signal every registered waiter and clear the list; each waiter that still cannot reserve
-        // re-registers from its own loop. No TaskCompletionSource is allocated per credit event.
-        for (var i = 0; i < pendingWaiters.Count; i++)
-            pendingWaiters[i].Signal();
-        pendingWaiters.Clear();
+        // Each waiter that still cannot reserve re-registers from its own loop. No TaskCompletionSource
+        // is allocated per credit event, and the continuations run asynchronously off the frame reader.
+        for (var i = 0; i < woken.Length; i++)
+            woken[i].Signal();
+    }
+
+    /// <summary>
+    ///     Fails a parked waiter with <paramref name="exception" /> only when it is still the live generation
+    ///     in the pending list. A stale cancellation or timer callback that lands after a signal (or after the
+    ///     node was reused for a later park) therefore cannot complete or poison the reused waiter.
+    /// </summary>
+    private void FailParked(CreditWaiter waiter, long generation, Exception exception)
+    {
+        lock (gate)
+        {
+            if (waiter.Generation != generation || !pendingWaiters.Remove(waiter))
+                return;
+
+            waiter.Fail(exception);
+        }
+    }
+
+    /// <summary>
+    ///     Per-park cancellation and timeout registration. Captures the park generation so callbacks from an
+    ///     earlier park can never fail a reused <see cref="CreditWaiter" />.
+    /// </summary>
+    private sealed class WaiterPark : IDisposable
+    {
+        private readonly Http2FlowController controller;
+        private readonly CreditWaiter waiter;
+        private readonly long generation;
+        private readonly CancellationToken cancellationToken;
+        private readonly Timer timeoutTimer;
+        private readonly CancellationTokenRegistration cancellationRegistration;
+
+        public WaiterPark(Http2FlowController controller, CreditWaiter waiter, long generation,
+            TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            this.controller = controller;
+            this.waiter = waiter;
+            this.generation = generation;
+            this.cancellationToken = cancellationToken;
+            timeoutTimer = new Timer(static state => ((WaiterPark)state!).OnTimeout(), this,
+                timeout, Timeout.InfiniteTimeSpan);
+            cancellationRegistration = cancellationToken.CanBeCanceled
+                ? cancellationToken.UnsafeRegister(static state => ((WaiterPark)state!).OnCancelled(), this)
+                : default;
+        }
+
+        public void Dispose()
+        {
+            timeoutTimer.Dispose();
+            cancellationRegistration.Dispose();
+        }
+
+        private void OnTimeout() =>
+            controller.FailParked(waiter, generation, new TimeoutException());
+
+        private void OnCancelled() =>
+            controller.FailParked(waiter, generation,
+                new TaskCanceledException("HTTP/2 flow-control reservation was cancelled.", null, cancellationToken));
     }
 
     /// <summary>
@@ -443,14 +527,22 @@ internal sealed class Http2FlowController
     private sealed class CreditWaiter : IValueTaskSource<bool>
     {
         private ManualResetValueTaskSourceCore<bool> core;
+        private long generation;
 
         public CreditWaiter() => core.RunContinuationsAsynchronously = true;
 
-        public short Version => core.Version;
+        public long Generation => generation;
 
-        public void Reset() => core.Reset();
+        public short Reset()
+        {
+            generation++;
+            core.Reset();
+            return core.Version;
+        }
 
         public void Signal() => core.SetResult(true);
+
+        public void Fail(Exception exception) => core.SetException(exception);
 
         public bool GetResult(short token) => core.GetResult(token);
 
