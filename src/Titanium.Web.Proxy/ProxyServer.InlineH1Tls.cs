@@ -212,6 +212,7 @@ public partial class ProxyServer
             }
 
             socket = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
+            socket.Blocking = true;
             clientConnection = new TcpClientConnection(this, socket);
             var networkStream = clientConnection.GetStream();
             detach = new TlsStreamDetach(

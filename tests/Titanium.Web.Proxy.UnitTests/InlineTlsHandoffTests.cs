@@ -74,6 +74,57 @@ public class InlineTlsHandoffTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task HandleInlineTlsHandOff_NonBlockingDescriptor_CompletesHandoff()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "nonblocking-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+
+        var response = await SendDirectTlsHandoffAsync(proxy, endpoint, origin, nonBlockingServer: true);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("nonblocking-ok", response.Body);
+        Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public void NonBlockingDescriptor_GetStreamSucceedsAfterBlockingRestore()
+    {
+        (Socket client, Socket server) = PairSockets();
+        using (client)
+        {
+            server.Blocking = false;
+            int descriptor = (int)server.Handle;
+            server.SafeHandle.SetHandleAsInvalid();
+
+            using var adopted = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
+            adopted.Blocking = true;
+            Assert.IsTrue(adopted.Blocking, "the restore must leave the adopted socket blocking");
+            using var stream = new NetworkStream(adopted, ownsSocket: false);
+            byte[] payload = [1, 2, 3, 4];
+            client.Send(payload);
+            byte[] buffer = new byte[payload.Length];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                read += stream.Read(buffer, read, buffer.Length - read);
+            }
+
+            CollectionAssert.AreEqual(payload, buffer);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task ReencryptingInlineListener_NonWebSocketRequest_ForwardsToTlsOrigin()
     {
         if (!IsInlineHost)
@@ -198,9 +249,14 @@ public class InlineTlsHandoffTests
     };
 
     private static async Task<InlineResponse> SendDirectTlsHandoffAsync(ProxyServer proxy,
-        TransparentProxyEndPoint endpoint, LoopbackOrigin origin)
+        TransparentProxyEndPoint endpoint, LoopbackOrigin origin, bool nonBlockingServer = false)
     {
         (Socket client, Socket server) = PairSockets();
+        if (nonBlockingServer)
+        {
+            server.Blocking = false;
+        }
+
         int descriptor = (int)server.Handle;
         server.SafeHandle.SetHandleAsInvalid();
         using (client)
