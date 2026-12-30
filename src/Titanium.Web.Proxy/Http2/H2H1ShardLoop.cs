@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -229,6 +230,32 @@ internal sealed class H2H1TurnReadyList<T>
 }
 
 /// <summary>
+///     One complete HTTP/2 frame parsed from the admitted client socket on the shard turn. The buffer holds the
+///     full wire frame (9-byte header + payload) rented from <see cref="Http2WireBufferPool" /> and is returned
+///     once the frame has been handed to the frame reader.
+/// </summary>
+internal readonly struct H2H1ParsedFrame
+{
+    internal H2H1ParsedFrame(byte[] buffer, int totalLength, Http2FrameType type, Http2FrameFlag flags, int streamId,
+        int payloadLength)
+    {
+        Buffer = buffer;
+        TotalLength = totalLength;
+        Type = type;
+        Flags = flags;
+        StreamId = streamId;
+        PayloadLength = payloadLength;
+    }
+
+    internal byte[] Buffer { get; }
+    internal int TotalLength { get; }
+    internal Http2FrameType Type { get; }
+    internal Http2FrameFlag Flags { get; }
+    internal int StreamId { get; }
+    internal int PayloadLength { get; }
+}
+
+/// <summary>
 ///     Non-blocking client-leg sink owned by the shard loop. The loop thread is the only writer, so
 ///     no <c>ClientWriteLock</c> is taken.
 /// </summary>
@@ -276,13 +303,18 @@ internal sealed class H2H1ShardLoop : IDisposable
     private readonly H2H1LoopWriterQueue _frames;
     private readonly IH2H1LoopClientSink _sink;
     private readonly IH2H1LoopTlsCodec? _tls;
+    private readonly Http2WireBufferPool _wirePool = Http2WireBufferPool.Shared;
     private readonly H2H1TurnReadyList<Action> _grants = new();
     private readonly System.Threading.Lock _grantGate = new();
     private readonly byte[] _scratch = new byte[MaxFlushChunkBytes];
     private readonly byte[] _cipher = new byte[MaxCipherBytes];
     private readonly byte[] _inbound = new byte[InboundBufferBytes];
     private readonly H2H1TurnReadyList<int> _inboundReady = new();
+    private readonly H2H1TurnReadyList<H2H1ParsedFrame> _parsedReady = new();
+    private readonly Queue<H2H1ParsedFrame> _delivery = new();
     private readonly LoopReadSource _readSource = new();
+    private H2H1ParsedFrame _currentFrame;
+    private int _currentFrameOffset;
     private int _cipherSent;
     private int _cipherLength;
     private int _flushScheduled;
@@ -291,8 +323,14 @@ internal sealed class H2H1ShardLoop : IDisposable
     private long _flushTurns;
     private int _inboundStart;
     private int _inboundEnd;
+    private int _rawFrameRemaining;
     private int _inboundWaiting;
     private int _inboundReadScheduled;
+    private int _parsedHeadersFrames;
+    private int _parsedDataFrames;
+    private int _parsedSettingsFrames;
+    private int _parsedWindowUpdateFrames;
+    private int _parsedOtherFrames;
     private Memory<byte> _pendingRead;
     private CancellationToken _pendingToken;
     private CancellationTokenRegistration _readCancellation;
@@ -316,12 +354,20 @@ internal sealed class H2H1ShardLoop : IDisposable
     internal long FlushTurns => Interlocked.Read(ref _flushTurns);
     internal int PendingGrantCount { get { lock (_grantGate) return _grants.Count; } }
     internal int PendingInboundReady => _inboundReady.Count;
+    internal int PendingParsedReady => _parsedReady.Count;
     internal int BufferedInboundBytes => _inboundEnd - _inboundStart;
+    internal int ParsedHeadersFrames => Volatile.Read(ref _parsedHeadersFrames);
+    internal int ParsedDataFrames => Volatile.Read(ref _parsedDataFrames);
+    internal int ParsedSettingsFrames => Volatile.Read(ref _parsedSettingsFrames);
+    internal int ParsedWindowUpdateFrames => Volatile.Read(ref _parsedWindowUpdateFrames);
+    internal bool HasDeliverable => _currentFrame.TotalLength > 0 || _delivery.Count > 0
+                                    || (_rawFrameRemaining > 0 && _inboundStart < _inboundEnd);
 
     /// <summary>
-    ///     Loop-owned client inbound read. Buffered bytes are returned synchronously; otherwise the read parks
-    ///     and a shard turn performs the non-blocking recv, adds the completed byte count to the turn-local
-    ///     ready list, and publishes the result from the turn's ready phase.
+    ///     Loop-owned client inbound read. Delivered bytes come from frames parsed on the shard turn (or from
+    ///     the raw passthrough tail of an oversized frame). Buffered bytes return synchronously; otherwise the
+    ///     read parks and a shard turn performs the non-blocking recv, parses complete frames into the
+    ///     turn-local ready list, and publishes them from the turn's ready phase.
     /// </summary>
     internal ValueTask<int> ReadClientAsync(Memory<byte> destination, CancellationToken cancellationToken)
     {
@@ -329,7 +375,7 @@ internal sealed class H2H1ShardLoop : IDisposable
             return new ValueTask<int>(0);
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<int>(cancellationToken);
-        if (_inboundStart < _inboundEnd)
+        if (HasDeliverable)
             return new ValueTask<int>(CopyInboundOut(destination.Span));
         if (Volatile.Read(ref _disposed) != 0)
             return ValueTask.FromException<int>(new ObjectDisposedException(nameof(H2H1ShardLoop)));
@@ -375,73 +421,214 @@ internal sealed class H2H1ShardLoop : IDisposable
         if (Volatile.Read(ref _inboundWaiting) == 0)
             return;
 
+        for (int reads = 0; reads < 32; reads++)
+        {
+            CompactInbound();
+            if (_inboundEnd == _inbound.Length)
+                break;
+
+            if (!_sink.TryReadNonBlocking(_inbound.AsSpan(_inboundEnd), out int count, out bool wouldBlock,
+                    out bool eof, out Exception? error))
+            {
+                CompletePendingRead(0, new IOException("The client leg does not support loop-affine intake."));
+                return;
+            }
+
+            if (error != null)
+            {
+                CompletePendingRead(0, error);
+                return;
+            }
+
+            if (count > 0)
+            {
+                _inboundEnd += count;
+                _inboundReady.Add(count);
+                if (_rawFrameRemaining == 0)
+                    ParseInboundFrames();
+                RunInboundReadyPhase();
+                if (HasDeliverable)
+                {
+                    CompletePendingRead(CopyInboundOut(_pendingRead.Span), null);
+                    RunGrantPhase();
+                    _ = FlushAsync();
+                    return;
+                }
+
+                if (wouldBlock)
+                    break;
+                continue;
+            }
+
+            if (eof)
+            {
+                CompletePendingRead(0, null);
+                return;
+            }
+
+            if (!wouldBlock)
+            {
+                CompletePendingRead(0, null);
+                return;
+            }
+
+            break;
+            // wouldBlock: the epoll read-edge callback re-schedules this turn when bytes arrive.
+        }
+    }
+
+    private void CompactInbound()
+    {
         if (_inboundStart == _inboundEnd)
         {
             _inboundStart = 0;
             _inboundEnd = 0;
-        }
-
-        if (_inboundEnd == _inbound.Length)
-        {
-            // The consumer has not drained the previous chunk; nothing more can be buffered this turn.
             return;
         }
 
-        if (!_sink.TryReadNonBlocking(_inbound.AsSpan(_inboundEnd), out int count, out bool wouldBlock,
-                out bool eof, out Exception? error))
+        if (_inboundStart > 0 && _inboundEnd == _inbound.Length)
         {
-            CompletePendingRead(0, new IOException("The client leg does not support loop-affine intake."));
-            return;
+            int available = _inboundEnd - _inboundStart;
+            Buffer.BlockCopy(_inbound, _inboundStart, _inbound, 0, available);
+            _inboundStart = 0;
+            _inboundEnd = available;
         }
+    }
 
-        if (error != null)
+    /// <summary>
+    ///     Parses complete HTTP/2 frames from the shard-owned inbound buffer and appends each one to the
+    ///     turn-local ready list. Never runs grants or origin I/O. A frame larger than the inbound buffer
+    ///     switches to raw passthrough until its remaining wire bytes have been handed to the reader.
+    /// </summary>
+    private void ParseInboundFrames()
+    {
+        while (true)
         {
-            CompletePendingRead(0, error);
-            return;
-        }
+            int available = _inboundEnd - _inboundStart;
+            if (available < 9)
+                return;
 
-        if (count > 0)
-        {
-            _inboundEnd += count;
-            _inboundReady.Add(count);
-            RunInboundReadyPhase();
-            RunGrantPhase();
-            _ = FlushAsync();
-            return;
-        }
+            ReadOnlySpan<byte> span = _inbound.AsSpan(_inboundStart, available);
+            int length = (span[0] << 16) | (span[1] << 8) | span[2];
+            var type = (Http2FrameType)span[3];
+            var flags = (Http2FrameFlag)span[4];
+            int streamId = ((span[5] & 0x7f) << 24) | (span[6] << 16) | (span[7] << 8) | span[8];
+            int total = 9 + length;
+            if (total > _inbound.Length)
+            {
+                _rawFrameRemaining = total;
+                return;
+            }
 
-        if (eof)
-            CompletePendingRead(0, null);
-        else if (!wouldBlock)
-            CompletePendingRead(0, null);
-        // wouldBlock: the epoll read-edge callback re-schedules this turn when bytes arrive.
+            if (available < total)
+                return;
+
+            byte[] buffer = _wirePool.Rent(total);
+            span.Slice(0, total).CopyTo(buffer);
+            _parsedReady.Add(new H2H1ParsedFrame(buffer, total, type, flags, streamId, length));
+            switch (type)
+            {
+                case Http2FrameType.Headers:
+                    Interlocked.Increment(ref _parsedHeadersFrames);
+                    break;
+                case Http2FrameType.Data:
+                    Interlocked.Increment(ref _parsedDataFrames);
+                    break;
+                case Http2FrameType.Settings:
+                    Interlocked.Increment(ref _parsedSettingsFrames);
+                    break;
+                case Http2FrameType.WindowUpdate:
+                    Interlocked.Increment(ref _parsedWindowUpdateFrames);
+                    break;
+                default:
+                    Interlocked.Increment(ref _parsedOtherFrames);
+                    break;
+            }
+
+            _inboundStart += total;
+            if (_inboundStart == _inboundEnd)
+            {
+                _inboundStart = 0;
+                _inboundEnd = 0;
+            }
+        }
     }
 
     private void RunInboundReadyPhase()
     {
-        int ready = 0;
-        for (int i = 0; i < _inboundReady.Count; i++)
-            ready += _inboundReady[i];
         _inboundReady.Clear();
-        if (ready <= 0)
-            return;
-
-        CompletePendingRead(CopyInboundOut(_pendingRead.Span), null);
+        for (int i = 0; i < _parsedReady.Count; i++)
+            _delivery.Enqueue(_parsedReady[i]);
+        _parsedReady.Clear();
     }
 
     private int CopyInboundOut(Span<byte> destination)
     {
-        int available = _inboundEnd - _inboundStart;
-        int copy = Math.Min(available, destination.Length);
-        _inbound.AsSpan(_inboundStart, copy).CopyTo(destination);
-        _inboundStart += copy;
-        if (_inboundStart == _inboundEnd)
+        int written = 0;
+        while (written < destination.Length)
         {
-            _inboundStart = 0;
-            _inboundEnd = 0;
+            if (_currentFrame.TotalLength > 0)
+            {
+                int remainingInFrame = _currentFrame.TotalLength - _currentFrameOffset;
+                int takeFrame = Math.Min(remainingInFrame, destination.Length - written);
+                _currentFrame.Buffer.AsSpan(_currentFrameOffset, takeFrame).CopyTo(destination.Slice(written));
+                _currentFrameOffset += takeFrame;
+                written += takeFrame;
+                if (_currentFrameOffset == _currentFrame.TotalLength)
+                {
+                    _wirePool.Return(_currentFrame.Buffer);
+                    _currentFrame = default;
+                    _currentFrameOffset = 0;
+                }
+
+                continue;
+            }
+
+            int take = CopyNextSource(destination.Slice(written));
+            if (take == 0)
+                break;
+            written += take;
         }
 
-        return copy;
+        return written;
+    }
+
+    private int CopyNextSource(Span<byte> destination)
+    {
+        if (_delivery.Count > 0)
+        {
+            _currentFrame = _delivery.Dequeue();
+            _currentFrameOffset = 0;
+            int take = Math.Min(_currentFrame.TotalLength, destination.Length);
+            _currentFrame.Buffer.AsSpan(0, take).CopyTo(destination);
+            _currentFrameOffset = take;
+            if (_currentFrameOffset == _currentFrame.TotalLength)
+            {
+                _wirePool.Return(_currentFrame.Buffer);
+                _currentFrame = default;
+                _currentFrameOffset = 0;
+            }
+
+            return take;
+        }
+
+        if (_rawFrameRemaining > 0 && _inboundStart < _inboundEnd)
+        {
+            int available = _inboundEnd - _inboundStart;
+            int take = Math.Min(Math.Min(available, destination.Length), _rawFrameRemaining);
+            _inbound.AsSpan(_inboundStart, take).CopyTo(destination);
+            _inboundStart += take;
+            _rawFrameRemaining -= take;
+            if (_inboundStart == _inboundEnd)
+            {
+                _inboundStart = 0;
+                _inboundEnd = 0;
+            }
+
+            return take;
+        }
+
+        return 0;
     }
 
     private void CompletePendingRead(int count, Exception? error, bool fromCancellation = false)
@@ -628,8 +815,21 @@ internal sealed class H2H1ShardLoop : IDisposable
         _sink.SetReadReadyCallback(null);
         CompletePendingRead(0, new ObjectDisposedException(nameof(H2H1ShardLoop)));
         _inboundReady.Clear();
+        for (int i = 0; i < _parsedReady.Count; i++)
+            _wirePool.Return(_parsedReady[i].Buffer);
+        _parsedReady.Clear();
+        while (_delivery.Count > 0)
+            _wirePool.Return(_delivery.Dequeue().Buffer);
+        if (_currentFrame.TotalLength > 0)
+        {
+            _wirePool.Return(_currentFrame.Buffer);
+            _currentFrame = default;
+            _currentFrameOffset = 0;
+        }
+
         _inboundStart = 0;
         _inboundEnd = 0;
+        _rawFrameRemaining = 0;
         _frames.ReturnAll();
     }
 
