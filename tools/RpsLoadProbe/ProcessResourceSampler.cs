@@ -66,14 +66,14 @@ internal static class ProcessResourceSampler
     /// Returns null if the process cannot be opened or no samples succeed.
     /// </summary>
     public static async Task<ProcessResourceSample?> SampleDuringAsync(int pid, TimeSpan duration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool includeDescendants = true)
     {
         if (pid <= 0 || duration <= TimeSpan.Zero)
             return null;
 
         try
         {
-            var source = TryCreateSource(pid);
+            var source = TryCreateSource(pid, includeDescendants);
             if (source == null)
                 return null;
 
@@ -100,14 +100,14 @@ internal static class ProcessResourceSampler
     /// so a short, latency-tight arm pays no sampling overhead at all — see
     /// <see cref="FromWindow"/> for the resulting figures.
     /// </remarks>
-    public static ProcessTreeCounters? Capture(int pid)
+    public static ProcessTreeCounters? Capture(int pid, bool includeDescendants = true)
     {
         if (pid <= 0)
             return null;
 
         try
         {
-            var source = TryCreateSource(pid);
+            var source = TryCreateSource(pid, includeDescendants);
             return source == null ? null : CaptureTree(source);
         }
         catch
@@ -157,21 +157,53 @@ internal static class ProcessResourceSampler
         return new ProcessResourceSample(Math.Max(0, after.RssBytes), avgCpu);
     }
 
-    private static ITreeSource? TryCreateSource(int pid)
+    private static ITreeSource? TryCreateSource(int pid, bool includeDescendants = true)
     {
         if (pid <= 0)
             return null;
 
+        ITreeSource? source;
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            return new WindowsTreeSource(pid);
+            source = new WindowsTreeSource(pid);
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            source = new LinuxTreeSource(pid);
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            source = new MacTreeSource(pid);
+        else
+            source = null;
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            return new LinuxTreeSource(pid);
+        return source == null || includeDescendants ? source : new SingleProcessSource(source);
+    }
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-            return new MacTreeSource(pid);
+    /// <summary>
+    /// Wraps a platform tree source so only the root process is sampled. Used for the
+    /// origin-direct client-handler arms, where the metric belongs to the load generator
+    /// process and must not include the origin child it spawned.
+    /// </summary>
+    private sealed class SingleProcessSource : ITreeSource
+    {
+        private readonly ITreeSource inner;
 
-        return null;
+        public SingleProcessSource(ITreeSource inner)
+        {
+            this.inner = inner;
+            RootPid = inner.RootPid;
+        }
+
+        public int RootPid { get; }
+
+        public void RefreshTree() => inner.RefreshTree();
+
+        public IReadOnlyList<int> Descendants()
+        {
+            // Platform sources populate their process handles while walking the tree.
+            _ = inner.Descendants();
+            return [RootPid];
+        }
+
+        public long? TryReadRssBytes(int pid) => inner.TryReadRssBytes(pid);
+
+        public TimeSpan? TryReadCpuTime(int pid) => inner.TryReadCpuTime(pid);
     }
 
     /// <summary>Single pass over the tree: summed RSS and summed cumulative CPU time.</summary>

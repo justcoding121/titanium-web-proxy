@@ -184,6 +184,7 @@ on:
           - compare-spot
           - compare-managed-vs-platform
           - compare-cli
+          - compare-handler
           - origin-direct
           - compare
           - compare-tls

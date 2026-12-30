@@ -50,6 +50,7 @@ on:
           - compare-managed-vs-platform
           - compare-cli
           - compare-editions
+          - compare-handler
       tier:
         description: 'Group tier: core = headline rows, exotic = long tail, all = every row'
         required: true
@@ -159,7 +160,8 @@ jobs:
               })
           }
           # Saturation compares proxy arms against origin-direct from the same job.
-          $unsharded = @('compare-saturation')
+          # compare-handler runs the three direct client-handler arms in one leg per OS.
+          $unsharded = @('compare-saturation', 'compare-handler')
           if ($unsharded -contains $mode) {
             $groupKeys = @('all')
             $linuxKeys = @('all')
