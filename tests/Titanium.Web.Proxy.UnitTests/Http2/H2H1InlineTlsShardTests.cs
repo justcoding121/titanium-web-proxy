@@ -440,13 +440,65 @@ public class H2H1InlineTlsShardTests
         return listener.Headers;
     }
 
-    private static H1InlineTlsHandoff Handoff(TlsPair pair) =>
+    private static H1InlineTlsHandoff Handoff(TlsPair pair, byte[]? plaintext = null, byte[]? ciphertext = null) =>
         new(
             new TlsTrafficKeys(pair.ProxyRead, pair.ProxyWrite, false, TlsAeadSuite.Aes128Gcm),
-            Array.Empty<byte>(),
-            Array.Empty<byte>(),
+            ciphertext ?? Array.Empty<byte>(),
+            plaintext ?? Array.Empty<byte>(),
             SslProtocols.Tls13,
             default);
+
+    [DataTestMethod]
+    [DataRow(false, DisplayName = "PlaintextOnly")]
+    [DataRow(true, DisplayName = "MixedPlaintextAndCiphertext")]
+    public void OfferTls_PreBufferedHandoff_DrainsWithoutClientReadiness(bool mixed)
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        var request = mixed ? ClientGet("/aaa", "a") : ClientGet();
+        byte[] plaintext;
+        byte[] ciphertext;
+        if (mixed)
+        {
+            Assert.AreEqual(87, request.Length, "The repro split expects 58 plaintext bytes plus a 51-byte TLS record.");
+            plaintext = request.AsSpan(0, 58).ToArray();
+            ciphertext = Encrypt(pair.ClientWrite, request.AsSpan(58).ToArray());
+            Assert.AreEqual(51, ciphertext.Length, "The mixed handoff must match the observed 58 plaintext / 51 ciphertext split.");
+        }
+        else
+        {
+            plaintext = request;
+            ciphertext = Array.Empty<byte>();
+        }
+
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair, plaintext, ciphertext)));
+
+        Assert.IsTrue(
+            origin.WrittenText.StartsWith("GET ", StringComparison.Ordinal)
+            && origin.WrittenText.Contains(" HTTP/1.1\r\n", StringComparison.Ordinal),
+            "The pre-buffered handoff must be pumped without any client socket readiness. Got: " + origin.WrittenText);
+
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        shard.Dispatch(50, read: true, write: false);
+
+        var loop = shard.Loops[0];
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var frames = ParseFrames(DecryptAll(pair.ClientRead, ops.SentBytes));
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1).ToList();
+        Assert.AreEqual(1, data.Count, "The H2 response must be received for the pre-buffered handoff.");
+        Assert.AreEqual("ok", Encoding.ASCII.GetString(data[0].Payload));
+        var headers = DecodeHeaders(frames.First(f => f.Type == Http2FrameType.Headers && f.StreamId == 1).Payload);
+        Assert.IsTrue(headers.Contains((":status", "200")));
+    }
 
     [TestMethod]
     public void OfferTls_WithFakeDetachedConnection_CompletesOneGet()

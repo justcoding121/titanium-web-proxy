@@ -200,6 +200,25 @@ internal sealed class H2H1InlineShard : IDisposable
             }
 
             slot.Registered.Add(clientDescriptor);
+            if (handoff.Plaintext.Length > 0 || handoff.Ciphertext.Length > 0)
+            {
+                try
+                {
+                    loop.OnDownstreamReadable();
+                    TrackDial(slot);
+                    if (loop.State == H2H1InlineLoopState.Failed)
+                    {
+                        RemoveSlot(slot);
+                        return true;
+                    }
+                }
+                catch (Exception)
+                {
+                    RemoveSlot(slot);
+                    return true;
+                }
+            }
+
             ApplyInterest(slot);
             return true;
         }
