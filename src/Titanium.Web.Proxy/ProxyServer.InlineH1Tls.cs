@@ -148,7 +148,11 @@ public partial class ProxyServer
                     : macReactor!.OfferTls(fd, handoff);
             if (offered && admitsH2)
             {
-                Interlocked.Increment(ref inlineH2AdmittedConnections);
+                var admitted = Interlocked.Increment(ref inlineH2AdmittedConnections);
+                if (InlineH2AdmissionEnabled)
+                {
+                    Console.Error.WriteLine($"inline-h2-admitted count={admitted}");
+                }
             }
         }
 

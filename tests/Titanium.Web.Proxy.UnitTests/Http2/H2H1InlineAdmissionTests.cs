@@ -444,11 +444,25 @@ public class H2H1InlineAdmissionTests
             await clientTls.FlushAsync();
 
             connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http2;
-            handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out var fallback);
+            var capturedError = new StringWriter();
+            var previousError = Console.Error;
+            Stream? fallback;
+            Console.SetError(capturedError);
+            try
+            {
+                handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out fallback);
+            }
+            finally
+            {
+                Console.SetError(previousError);
+            }
+
             Assert.IsTrue(handedOff, "an eligible h2 connection must hand off to the inline H2 shard");
             Assert.IsNull(fallback, "a successful handoff must not return a session fallback stream");
             Assert.AreEqual(1, server.InlineH2AdmittedConnectionCount,
                 "the proof marker must count the successful inline H2 handoff");
+            StringAssert.Contains(capturedError.ToString(), "inline-h2-admitted count=1",
+                "the flag must emit the inline H2 admission marker on stderr with the new count");
         }
         finally
         {
