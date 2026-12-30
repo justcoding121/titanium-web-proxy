@@ -127,11 +127,79 @@ public sealed class ManagedQuicStream : Stream
     // Slot in the session's stream list. Retire swaps the last stream into this slot, so removal does not scan the list.
     internal int SessionListIndex { get; set; } = -1;
 
+    // Actor ownership state: 0 idle, queued (on the dirty stack), active (the actor owns the staged work), or retired (claimed
+    // for the pool). Pooling only wins from idle, and an active actor only releases the shell after taking staged work to FinishHeld.
+    private const int ActorQueuedFlag = 1;
+
+    private const int ActorActiveFlag = 2;
+
+    private const int ActorRetiredFlag = 4;
+
     private int _actorQueued;
 
-    internal bool TryMarkQueued() => Interlocked.CompareExchange(ref _actorQueued, 1, 0) == 0;
+    internal bool IsActorQueued => (Volatile.Read(ref _actorQueued) & ActorQueuedFlag) != 0;
+
+    internal bool TryMarkQueued()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref _actorQueued);
+            if ((state & (ActorQueuedFlag | ActorRetiredFlag)) != 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _actorQueued, state | ActorQueuedFlag, state) == state)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal void BeginActor() => Interlocked.Exchange(ref _actorQueued, ActorActiveFlag);
+
+    internal bool TryRequeueFromActor()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref _actorQueued);
+            if ((state & ActorQueuedFlag) != 0)
+            {
+                if (Interlocked.CompareExchange(ref _actorQueued, state & ~ActorActiveFlag, state) == state)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            int next = (state & ~ActorActiveFlag) | ActorQueuedFlag;
+            if (Interlocked.CompareExchange(ref _actorQueued, next, state) == state)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal void ReleaseActorKeepingQueued()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref _actorQueued);
+            if (Interlocked.CompareExchange(ref _actorQueued, state & ~ActorActiveFlag, state) == state)
+            {
+                return;
+            }
+        }
+    }
+
+    internal bool TryEndActorIdle() =>
+        Interlocked.CompareExchange(ref _actorQueued, 0, ActorActiveFlag) == ActorActiveFlag;
 
     internal void ClearQueued() => Interlocked.Exchange(ref _actorQueued, 0);
+
+    private bool TryClaimForPool() =>
+        Interlocked.CompareExchange(ref _actorQueued, ActorRetiredFlag, 0) == 0;
 
     private const int SmallWriteBytes = 512;
 
@@ -196,6 +264,9 @@ public sealed class ManagedQuicStream : Stream
 
     /// <summary>Test hook. Runs after a resume disarms the pause and before the queued write is retried.</summary>
     internal Action? AfterDisarmSendPauseForTest;
+
+    /// <summary>Test hook. Runs after a staged FIN is taken and before FinishHeld sends it on the captured stream id.</summary>
+    internal Action? AfterStagedFinTakenForTest;
 
     /// <summary>Test hook. Sends the next coalesced writes through <see cref="WriteDirect"/>.</summary>
     internal bool ForceWriteDirectForTest;
@@ -270,6 +341,11 @@ public sealed class ManagedQuicStream : Stream
         }
 
         if (_writeWait is { IsBusy: true } || Volatile.Read(ref _largeState) != 0 || Volatile.Read(ref _writeRegistered) != 0)
+        {
+            return false;
+        }
+
+        if (!TryClaimForPool())
         {
             return false;
         }
@@ -1754,6 +1830,7 @@ public sealed class ManagedQuicStream : Stream
     [SkipLocalsInit]
     internal bool AcceptPending(QuicConnectionSession session)
     {
+        long streamId = Id;
         Span<byte> copy = stackalloc byte[SmallWriteBytes];
         int count = TakeSmall(copy, out bool fin);
         if (count < 0)
@@ -1763,11 +1840,12 @@ public sealed class ManagedQuicStream : Stream
 
         if (count > 0)
         {
-            session.QueueOutgoingHeld((ulong)Id, copy[..count], fin);
+            session.QueueOutgoingHeld((ulong)streamId, copy[..count], fin);
         }
         else if (fin)
         {
-            session.FinishHeld((ulong)Id);
+            AfterStagedFinTakenForTest?.Invoke();
+            session.FinishHeld((ulong)streamId);
         }
 
         if (Interlocked.CompareExchange(ref _largeState, 2, 1) == 1)
@@ -1779,11 +1857,11 @@ public sealed class ManagedQuicStream : Stream
             {
                 if (!large.IsEmpty)
                 {
-                    session.QueueOutgoingHeld((ulong)Id, large.Span, largeFin);
+                    session.QueueOutgoingHeld((ulong)streamId, large.Span, largeFin);
                 }
                 else if (largeFin)
                 {
-                    session.FinishHeld((ulong)Id);
+                    session.FinishHeld((ulong)streamId);
                 }
             }
             catch (Exception exception)

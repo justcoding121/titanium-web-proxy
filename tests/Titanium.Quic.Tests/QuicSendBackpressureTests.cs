@@ -134,6 +134,62 @@ public sealed class QuicSendBackpressureTests
 
     [TestMethod]
     [Timeout(20000)]
+    public async Task ADisposedShellWithAStagedFinIsNotReusedByTheNextStream()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(4, default, cancel.Token);
+        ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        Assert.AreEqual(4L, upload.Id);
+        await upload.WriteAsync(new byte[] { 7 }, cancel.Token);
+        ManagedQuicStream unread = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        Assert.AreEqual(4L, unread.Id);
+        byte[] first = new byte[1];
+        Assert.AreEqual(1, await unread.ReadAsync(first, cancel.Token));
+
+        using var paused = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        upload.AfterStagedFinTakenForTest = () =>
+        {
+            paused.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+
+        ManagedQuicStream? next = null;
+        try
+        {
+            upload.CompleteWrites();
+            Assert.IsTrue(paused.Wait(TimeSpan.FromSeconds(10), cancel.Token), "the actor paused after taking the staged FIN");
+            upload.Dispose();
+            Assert.AreEqual(0, session.Client.PooledStreamShells, "a shell with a staged FIN in the actor is not returned to the pool");
+            next = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            Assert.AreEqual(8L, next.Id);
+            Assert.AreNotSame(upload, next, "stream 8 did not reuse the shell still owned by the stream 4 actor");
+
+            release.Set();
+            await next.WriteAsync(new byte[] { 9 }, cancel.Token);
+            ManagedQuicStream nextIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            Assert.AreEqual(8L, nextIn.Id);
+            byte[] payload = new byte[1];
+            Assert.AreEqual(1, await nextIn.ReadAsync(payload, cancel.Token), "the FIN for stream 4 did not end stream 8 early");
+            Assert.AreEqual((byte)9, payload[0]);
+            await nextIn.DisposeAsync();
+        }
+        finally
+        {
+            upload.AfterStagedFinTakenForTest = null;
+            release.Set();
+            upload.Dispose();
+            if (next is not null)
+            {
+                await next.DisposeAsync();
+            }
+
+            await unread.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
     public async Task AClientResetEndsAPausedWrite()
     {
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
