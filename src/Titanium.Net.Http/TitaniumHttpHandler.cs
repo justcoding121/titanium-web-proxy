@@ -517,12 +517,13 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     private Task<HttpResponseMessage> SendPrepared(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        // A plain HTTP/1.1 request has no version fallback. Its state machine stays the small send below.
+        // An exact-version request has no fallback. Both HTTP/1.1 and HTTP/2 stay on the small send below,
+        // which reuses the pooled inner request.
         if (!WantsHttp3(request)
             && !(EnableAltSvc && IsHttps(request) && request.VersionPolicy == HttpVersionPolicy.RequestVersionOrHigher))
         {
             VersionChoice choice = Choose(request);
-            if (!choice.UsedH2 && !choice.CanFallBack)
+            if (!choice.CanFallBack)
             {
                 return SendPlainAsync(request, choice, cancellationToken);
             }
@@ -869,7 +870,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     private void RequireFips()
     {
-        if (AllowManagedStackUnderFips || OverrideIsSet() || !FipsEnvironment.IsEnabled())
+        if (AllowManagedStackUnderFips || !FipsEnvironment.IsEnabled() || OverrideIsSet())
         {
             return;
         }
@@ -1028,6 +1029,17 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     /// <summary>The resumption cache a handshake would use, creating the handler's cache on first call.</summary>
     internal MemoryTlsSessionCache? ResolveSessionsForTest() => Sessions;
+
+    /// <summary>The pooled inner request count kept for reuse.</summary>
+    internal static int PooledInnerCountForTest => Volatile.Read(ref _innerPoolCount);
+
+    /// <summary>Rents an inner request through the same pool the plain send uses.</summary>
+    internal static HttpRequestMessage RentInnerForTest(HttpRequestMessage request, Version version, HttpVersionPolicy policy) =>
+        RentInner(request, version, policy);
+
+    /// <summary>Returns an inner request to the same pool the plain send uses.</summary>
+    internal static void ReleaseInnerForTest(HttpRequestMessage inner, bool https) =>
+        ReleaseInner(inner, https);
 
     private static bool IsProxyEndpoint(DnsEndPoint endpoint, Uri origin)
     {
