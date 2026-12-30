@@ -20,12 +20,38 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
     private LinuxEpollEngine.Registration? _registration;
     private Stream? _fallback;
     private int _mode;
+    private readonly int _pinnedShardIndex;
 
     internal LinuxEpollStream(Socket socket, bool ownsSocket)
+        : this(socket, ownsSocket, pinnedShardIndex: -1)
+    {
+    }
+
+    /// <summary>
+    ///     Creates a stream whose epoll registration is pinned to <paramref name="pinnedShardIndex" /> rather than
+    ///     <c>descriptor % ReactorCount</c>, so a loop-affine connection can place every origin socket on its
+    ///     client connection's shard. A negative index keeps the default descriptor mapping.
+    /// </summary>
+    internal LinuxEpollStream(Socket socket, bool ownsSocket, int pinnedShardIndex)
     {
         ArgumentNullException.ThrowIfNull(socket);
+        ArgumentOutOfRangeException.ThrowIfLessThan(pinnedShardIndex, -1);
         _socket = socket;
         _ownsSocket = ownsSocket;
+        _pinnedShardIndex = pinnedShardIndex;
+    }
+
+    /// <summary>
+    ///     The reactor shard index that owns this stream's registration once bound, or -1 before a bind or on
+    ///     the fallback path.
+    /// </summary>
+    internal int ShardIndex
+    {
+        get
+        {
+            var registration = Volatile.Read(ref _registration);
+            return registration?.ShardIndex ?? -1;
+        }
     }
 
     public bool HasPendingBytes()
@@ -290,7 +316,11 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
                 return true;
             }
 
-            if (LinuxEpollEngine.TryRegister(_socket, out LinuxEpollEngine.Registration? created) && created != null)
+            LinuxEpollEngine.Registration? created = null;
+            bool registered = _pinnedShardIndex >= 0
+                ? LinuxEpollEngine.TryRegisterAtShard(_socket, _pinnedShardIndex, out created)
+                : LinuxEpollEngine.TryRegister(_socket, out created);
+            if (registered && created != null)
             {
                 _registration = created;
                 Volatile.Write(ref _mode, 2);

@@ -820,6 +820,84 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
+    public void ShardIndexForDescriptor_MatchesTheModuloMapping()
+    {
+        int count = LinuxEpollEngine.ReactorCount;
+        for (int descriptor = 0; descriptor < count * 3 + 5; descriptor++)
+        {
+            Assert.AreEqual(descriptor % count, LinuxEpollEngine.ShardIndexForDescriptor(descriptor),
+                "descriptor " + descriptor);
+        }
+    }
+
+    [TestMethod]
+    public void TryRegisterAtShard_RejectsAnOutOfRangeShardIndex()
+    {
+        var (client, server) = Pair();
+        try
+        {
+            Assert.IsFalse(LinuxEpollEngine.TryRegisterAtShard(client, -1, out var negative));
+            Assert.IsNull(negative);
+            Assert.IsFalse(LinuxEpollEngine.TryRegisterAtShard(client, LinuxEpollEngine.ReactorCount, out var tooHigh));
+            Assert.IsNull(tooHigh);
+        }
+        finally
+        {
+            client.Dispose();
+            server.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public async Task TryRegisterAtShard_PinsTheRegistrationToTheChosenShard()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        try
+        {
+            int fd = (int)client.Handle;
+            int pinned = (LinuxEpollEngine.ShardIndexForDescriptor(fd) + 1) % LinuxEpollEngine.ReactorCount;
+            Assert.IsTrue(LinuxEpollEngine.TryRegisterAtShard(client, pinned, out var registration), "pinned registration succeeded");
+            Assert.IsNotNull(registration);
+            using (registration)
+            {
+                Assert.AreEqual(pinned, registration.ShardIndex,
+                    "the registration must land on the chosen shard, not descriptor % ReactorCount");
+                Assert.AreNotEqual(LinuxEpollEngine.ShardIndexForDescriptor(fd), registration.ShardIndex);
+            }
+        }
+        finally
+        {
+            client.Dispose();
+            server.Dispose();
+        }
+
+        var (client2, server2) = Pair();
+        try
+        {
+            int pinned = (LinuxEpollEngine.ShardIndexForDescriptor((int)client2.Handle) + 1) % LinuxEpollEngine.ReactorCount;
+            await using var stream = new LinuxEpollStream(client2, ownsSocket: true, pinnedShardIndex: pinned);
+            await stream.WriteAsync(new byte[] { 42 });
+            byte[] got = new byte[1];
+            int read = await ReadExactlyWithTimeout(server2, got);
+            Assert.AreEqual(1, read);
+            Assert.AreEqual(42, got[0]);
+            Assert.AreEqual(pinned, stream.ShardIndex, "the stream reports the pinned shard after first bind");
+        }
+        finally
+        {
+            server2.Dispose();
+        }
+    }
+
+    private static async Task<int> ReadExactlyWithTimeout(Socket socket, byte[] buffer)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        return await socket.ReceiveAsync(buffer, SocketFlags.None, cts.Token);
+    }
+
+    [TestMethod]
     [Timeout(15000)]
     public async Task ShortReadDoesNotStallTheNextPayload()
     {

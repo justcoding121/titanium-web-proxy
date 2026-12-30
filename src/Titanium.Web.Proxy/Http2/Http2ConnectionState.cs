@@ -103,6 +103,23 @@ internal sealed class Http2ConnectionState
     internal H2H1BridgeContext? SessionlessH2H1 { get; set; }
 
     /// <summary>
+    ///     True once this connection was admitted to the connection-affine shard loop, so the shard thread is the
+    ///     sole client-leg writer and the async lock paths stay unused.
+    /// </summary>
+    internal bool LoopAffine { get; set; }
+
+    /// <summary>The reactor shard index pinned for this connection, or -1 when it is not loop-affine.</summary>
+    internal int LoopShardIndex { get; set; } = -1;
+
+    private long clientWriteLockAcquisitions;
+
+    /// <summary>
+    ///     Test seam: number of client-bound writes that took <see cref="ClientWriteLock" />. A loop-affine
+    ///     connection must leave this at zero because it owns the writer queue on its shard thread.
+    /// </summary>
+    internal long ClientWriteLockAcquisitions => Interlocked.Read(ref clientWriteLockAcquisitions);
+
+    /// <summary>
     ///     Optional multi-origin pool for gate-off same-protocol H2↔H2. When set, compressed-relay
     ///     streams are distributed across origin legs with stream-id remapping.
     /// </summary>
@@ -353,6 +370,8 @@ internal sealed class Http2ConnectionState
 
         Func<Task> body = async () =>
         {
+            if (ReferenceEquals(writeLock, ClientWriteLock))
+                Interlocked.Increment(ref clientWriteLockAcquisitions);
             await writeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
             try
             {

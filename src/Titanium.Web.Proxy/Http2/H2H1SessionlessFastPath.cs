@@ -2232,6 +2232,9 @@ internal sealed class H2H1BridgeContext
     public string? ConnectHost { get; init; }
     public int? ConnectPort { get; init; }
     public bool Eligible { get; init; }
+    /// <summary>Reactor shard index pinned for this connection, or -1 when the async relay serves it.</summary>
+    internal int LoopShardIndex { get; set; } = -1;
+    internal bool LoopAffine => LoopShardIndex >= 0;
     public int RoundRobin;
     public ConcurrentDictionary<string, long> InFlight { get; } = new();
     internal readonly H2H1DecodedRequest Decoded = new();

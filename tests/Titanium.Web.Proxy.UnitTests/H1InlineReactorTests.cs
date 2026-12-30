@@ -4647,6 +4647,58 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(30_000)]
+    public async Task ManagedTls_AlpnH2_DetachesIntoLoopLocalTrafficKeys()
+    {
+        using var cert = CreateOriginCert();
+        using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+        pairListener.Start();
+        using var pairClient = new TcpClient();
+        pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+        using var pairAccepted = pairListener.AcceptTcpClient();
+        using var managed = new TlsStream(pairAccepted.GetStream(), leaveInnerStreamOpen: false);
+        using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+        await AuthenticatePairedAsync(pairClient,
+            token => managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            }, token),
+            token => clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            }, token));
+
+        Assert.AreEqual(SslApplicationProtocol.Http2, managed.NegotiatedApplicationProtocol,
+            "the managed stack must negotiate h2 before the detach is exercised");
+
+        // The managed-TLS detach is ALPN-agnostic; only the inline H1 reactor declines 'h2'. This proves the
+        // PR2 stop condition (detach cannot extend to ALPN h2) is not hit.
+        using var detach = managed.TryDetach();
+        Assert.IsNotNull(detach, "the managed TlsStream must detach an ALPN h2 connection");
+        var keys = detach.TakeKeys();
+        Assert.IsNotNull(keys.Read, "the detached read protector must be present");
+        Assert.IsNotNull(keys.Write, "the detached write protector must be present");
+
+        byte[] plaintext = "h2-loop-affine-wire"u8.ToArray();
+        byte[] record = new byte[TlsRecordProtector.HeaderLength + plaintext.Length + 1 + TlsRecordProtector.TagLength];
+        ulong sequenceBefore = keys.Write!.Sequence;
+        int written = keys.Write.Protect(23, plaintext, record);
+        Assert.AreEqual(record.Length, written, "one TLS 1.3 application-data record");
+        Assert.AreEqual((byte)23, record[0]);
+        Assert.AreEqual((byte)3, record[1]);
+        Assert.AreEqual((byte)3, record[2]);
+        Assert.AreEqual(sequenceBefore + 1, keys.Write.Sequence, "the protector sequence advances on the shard thread");
+
+        keys.Read!.Dispose();
+        keys.Write.Dispose();
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
     public async Task TryHandOffManagedTlsToInline_WithHttp2Enabled_GatesOnNegotiatedAlpn()
     {
         if (!RequireInlineHost())

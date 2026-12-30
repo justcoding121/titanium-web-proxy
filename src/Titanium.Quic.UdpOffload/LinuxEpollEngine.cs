@@ -75,7 +75,33 @@ internal static partial class LinuxEpollEngine
     internal static bool TryRegister(Socket socket, out Registration? registration) =>
         TryRegister(socket, out registration, out _);
 
-    internal static bool TryRegister(Socket socket, out Registration? registration, out int initialWriteEpoch)
+    internal static bool TryRegister(Socket socket, out Registration? registration, out int initialWriteEpoch) =>
+        TryRegisterCore(socket, shardIndex: -1, out registration, out initialWriteEpoch);
+
+    /// <summary>
+    ///     Registers <paramref name="socket" /> on one chosen reactor shard instead of the descriptor's default
+    ///     shard. Used by the loop-affine HTTP/2 bridge so an origin socket shares its client connection's shard.
+    ///     The default <see cref="TryRegister(Socket, out Registration?)" /> mapping is unchanged for every
+    ///     descriptor-modulo caller.
+    /// </summary>
+    internal static bool TryRegisterAtShard(Socket socket, int shardIndex, out Registration? registration) =>
+        TryRegisterAtShard(socket, shardIndex, out registration, out _);
+
+    internal static bool TryRegisterAtShard(Socket socket, int shardIndex, out Registration? registration,
+        out int initialWriteEpoch)
+    {
+        if (shardIndex < 0 || shardIndex >= ShardCount)
+        {
+            registration = null;
+            initialWriteEpoch = 0;
+            return false;
+        }
+
+        return TryRegisterCore(socket, shardIndex, out registration, out initialWriteEpoch);
+    }
+
+    private static bool TryRegisterCore(Socket socket, int shardIndex, out Registration? registration,
+        out int initialWriteEpoch)
     {
         registration = null;
         initialWriteEpoch = 0;
@@ -111,7 +137,7 @@ internal static partial class LinuxEpollEngine
                 return false;
             }
 
-            Shard? shard = ShardFor((int)raw);
+            Shard? shard = shardIndex >= 0 ? ShardAtIndex(shardIndex) : ShardFor((int)raw);
             if (shard == null || !shard.TryAdd((int)raw, handle, out registration, out initialWriteEpoch))
             {
                 handle.DangerousRelease();
@@ -134,14 +160,20 @@ internal static partial class LinuxEpollEngine
         }
     }
 
-    private static Shard? ShardFor(int descriptor)
+    /// <summary>The reactor index a descriptor maps to by default (<c>descriptor % ReactorCount</c>).</summary>
+    internal static int ShardIndexForDescriptor(int descriptor) =>
+        ((descriptor % ShardCount) + ShardCount) % ShardCount;
+
+    private static Shard? ShardFor(int descriptor) => ShardAtIndex(ShardIndexForDescriptor(descriptor));
+
+    private static Shard? ShardAtIndex(int shardIndex)
     {
         if (!EnsureStarted())
         {
             return null;
         }
 
-        return Shards[descriptor % ShardCount];
+        return (uint)shardIndex < (uint)ShardCount ? Shards[shardIndex] : null;
     }
 
     private static bool EnsureStarted()
@@ -192,6 +224,7 @@ internal static partial class LinuxEpollEngine
         private readonly ManualResetEventSlim _idle = new(initialState: true);
         private int _generation;
         private readonly int _slot;
+        private readonly int _shardIndex;
         private int _disposed;
         private int _inFlight;
         private bool _eof;
@@ -212,9 +245,13 @@ internal static partial class LinuxEpollEngine
         /// <summary>1 while the fd is in the shard's epoll set, 0 after a hangup edge removed it.</summary>
         private int _watched = 1;
 
+        /// <summary>The reactor shard index that owns this registration, or -1 for a scripted test registration.</summary>
+        internal int ShardIndex => _shardIndex;
+
         internal Registration(Shard shard, int slot, int generation, int descriptor, SafeSocketHandle handle)
         {
             _shard = shard;
+            _shardIndex = shard.Index;
             _slot = slot;
             _generation = generation;
             _fd = descriptor;
@@ -235,6 +272,7 @@ internal static partial class LinuxEpollEngine
         internal Registration(Func<Span<byte>, int> receive)
         {
             _shard = null!;
+            _shardIndex = -1;
             _handle = null!;
             _fd = -1;
             _readable = false;
@@ -1045,6 +1083,7 @@ internal static partial class LinuxEpollEngine
     {
         private readonly int _epoll;
         private readonly int _wake;
+        private readonly int _index;
         private readonly System.Threading.Lock _tableGate = new();
         private readonly Stack<int> _free = new();
         private Registration?[] _slots = [];
@@ -1053,11 +1092,15 @@ internal static partial class LinuxEpollEngine
 
         private Thread? _thread;
 
-        private Shard(int epoll, int wake)
+        private Shard(int epoll, int wake, int index)
         {
             _epoll = epoll;
             _wake = wake;
+            _index = index;
         }
+
+        /// <summary>This shard's pool index (<c>0..ReactorCount-1</c>).</summary>
+        internal int Index => _index;
 
         internal static Shard? TryCreate(int index)
         {
@@ -1082,7 +1125,7 @@ internal static partial class LinuxEpollEngine
                 return null;
             }
 
-            var shard = new Shard(epoll, wake);
+            var shard = new Shard(epoll, wake, index);
             var thread = new Thread(shard.Loop)
             {
                 IsBackground = true,
