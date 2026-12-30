@@ -468,6 +468,36 @@ namespace Titanium.Web.Proxy.Http2
             }
         }
 
+        /// <summary>
+        ///     A stream at or below the origin GOAWAY last-stream-id that already forwarded a partial
+        ///     response can no longer be retried safely, and the draining origin leg may never finish it.
+        ///     Reset it with INTERNAL_ERROR so the client observes an explicit failure instead of hanging.
+        /// </summary>
+        private static void ResetStartedOriginLegStreams(Http2OriginRelayPool.OriginLeg leg,
+            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream, int lastStreamId)
+        {
+            if (connectionState.OriginRelayPool is not { } pool)
+                return;
+
+            foreach (var kvp in leg.OriginToClient)
+            {
+                if (kvp.Key > lastStreamId)
+                    continue;
+
+                var clientStreamId = kvp.Value;
+                if (!pool.TryGetAssignment(clientStreamId, out var assignment) ||
+                    !ReferenceEquals(assignment.Leg, leg))
+                    continue;
+
+                if (!connectionState.Streams.TryGetValue(clientStreamId, out var streamState) ||
+                    !streamState.ResponseHeadersForwarded)
+                    continue;
+
+                EnqueueClientReset(connectionState, clientStreamId, Http2ErrorCode.InternalError);
+                removeAndFinalizeStream(clientStreamId);
+            }
+        }
+
         private static void RetireOriginLeg(Http2OriginRelayPool.OriginLeg leg,
             Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream)
         {
@@ -612,6 +642,11 @@ namespace Titanium.Web.Proxy.Http2
 
                     if (completedLeg != null)
                         originPool.RetireLeg(completedLeg);
+
+                    if (completedLeg != null && ReferenceEquals(completedLeg, originPool.PrimaryLeg)
+                        && (completedLeg.IsFaulted || !completedLeg.ReceivedGoAway
+                            || completedLeg.GoAwayErrorCode != (int)Http2ErrorCode.NoError))
+                        return;
                 }
             }
             finally

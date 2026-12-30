@@ -2236,8 +2236,11 @@ namespace Titanium.Web.Proxy.Http2
                         if (length >= 8)
                         {
                             int lastStreamId = ReadHttp2UInt31(buffer);
-                            originReceiveLeg.MarkGoingAway(lastStreamId);
+                            int errorCode = (buffer[4] << 24) + (buffer[5] << 16) + (buffer[6] << 8) + buffer[7];
+                            originReceiveLeg.MarkGoingAway(lastStreamId, errorCode);
                             RefuseUnprocessedOriginLegStreams(originReceiveLeg, connectionState,
+                                removeAndFinalizeStream, lastStreamId);
+                            ResetStartedOriginLegStreams(originReceiveLeg, connectionState,
                                 removeAndFinalizeStream, lastStreamId);
                         }
                     }
@@ -3428,6 +3431,7 @@ namespace Titanium.Web.Proxy.Http2
             catch (Exception ex) when (originReceiveLeg != null && !cancellationToken.IsCancellationRequested)
             {
                 logger.LogDebug(ex, "Origin HTTP/2 relay leg ended with an error");
+                originReceiveLeg.MarkFaulted();
                 RetireOriginLeg(originReceiveLeg, connectionState, removeAndFinalizeStream);
             }
             finally
@@ -3458,6 +3462,12 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         await pendingSynthetics.WhenAllAsync();
                     }
+                }
+                else if (!cancellationToken.IsCancellationRequested && !originReceiveLeg.IsDead)
+                {
+                    // Protocol-error exits send GOAWAY to the origin and return without retiring the leg.
+                    originReceiveLeg.MarkFaulted();
+                    RetireOriginLeg(originReceiveLeg, connectionState, removeAndFinalizeStream);
                 }
             }
         }

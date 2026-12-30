@@ -405,7 +405,10 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
     {
         private int draining;
         private int dead;
+        private int faulted;
+        private int goAwayReceived;
         private int goAwayLastStreamId = int.MaxValue;
+        private int goAwayErrorCode;
 
         public OriginLeg(TcpServerConnection connection, Http2FrameWriter writer, SemaphoreSlim writeLock,
             bool ownsWriteLock, int maxDeferredBytesPerStream = 0, int windowUpdateTimeoutSeconds = 0,
@@ -434,9 +437,17 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
         public bool IsPrimary { get; }
         public bool IsDraining => Volatile.Read(ref draining) != 0;
         public bool IsDead => Volatile.Read(ref dead) != 0;
+        public bool IsFaulted => Volatile.Read(ref faulted) != 0;
+        public bool ReceivedGoAway => Volatile.Read(ref goAwayReceived) != 0;
         public int GoAwayLastStreamId => Volatile.Read(ref goAwayLastStreamId);
+        public int GoAwayErrorCode => Volatile.Read(ref goAwayErrorCode);
 
-        public void MarkGoingAway(int lastStreamId)
+        public void MarkFaulted()
+        {
+            Volatile.Write(ref faulted, 1);
+        }
+
+        public void MarkGoingAway(int lastStreamId, int errorCode)
         {
             int current;
             while (lastStreamId < (current = Volatile.Read(ref goAwayLastStreamId)))
@@ -445,7 +456,9 @@ internal sealed class Http2OriginRelayPool : IAsyncDisposable
                     break;
             }
 
+            Volatile.Write(ref goAwayErrorCode, errorCode);
             Volatile.Write(ref draining, 1);
+            Volatile.Write(ref goAwayReceived, 1);
         }
 
         public void MarkDead()
