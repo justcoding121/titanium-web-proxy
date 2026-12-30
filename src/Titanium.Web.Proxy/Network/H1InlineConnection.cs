@@ -140,7 +140,7 @@ internal sealed class H1InlineConnection
     private byte[] _tlsPlainBuffer;
     private int _tlsPlainOffset;
     private int _tlsPlainEnd;
-    private bool _clientCipherPooled;
+    private readonly bool _clientCipherPooled;
     private int _tlsDisposed;
     private bool _tlsKeysTransferred;
 
@@ -247,7 +247,6 @@ internal sealed class H1InlineConnection
     private long _bodyRemaining;
     private ChunkPhase _chunkPhase;
     private long _chunkRemaining;
-    private int _trailerIndex;
     private bool _awaitingInterimHead;
 
     /// <summary>
@@ -282,11 +281,7 @@ internal sealed class H1InlineConnection
     ///     non-empty line, <c>3</c> after a CR at the start of a line. The section ends only on the LF that closes
     ///     an <em>empty</em> line, which is state <c>3</c>.
     /// </summary>
-    private int TrailerIndex
-    {
-        get => _trailerIndex;
-        set => _trailerIndex = value;
-    }
+    private int TrailerIndex { get; set; }
 
     private const int TrailerComplete = 4;
 
@@ -455,14 +450,10 @@ internal sealed class H1InlineConnection
             _origin = -1;
         }
 
-        if (Interlocked.Exchange(ref _tlsDisposed, 1) == 0)
+        if (Interlocked.Exchange(ref _tlsDisposed, 1) == 0 && !_tlsKeysTransferred)
         {
-            if (!_tlsKeysTransferred)
-            {
-                _tlsRead?.Dispose();
-                _tlsWrite?.Dispose();
-            }
-
+            _tlsRead?.Dispose();
+            _tlsWrite?.Dispose();
         }
 
         ReleaseBuffers();
@@ -1702,7 +1693,7 @@ internal sealed class H1InlineConnection
             _kernel.ShutdownWrite(_client);
             // Drain any unread client bytes (a TLS close_notify or buffered request tail) so the final close
             // cannot turn the pending receive queue into a reset.
-            for (int i = 0; i < 8 && _client >= 0; i++)
+            for (int i = 0; i < 8; i++)
             {
                 if (_kernel.Recv(_client, _clientRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags).Count <= 0)
                 {
@@ -2884,7 +2875,7 @@ internal sealed class H1InlineConnection
         _bodyRemaining = head.ContentLength;
         _chunkPhase = ChunkPhase.SizeLine;
         _chunkRemaining = 0;
-        _trailerIndex = 0;
+        TrailerIndex = 0;
         if (head.CloseAfter)
         {
             _clientCloseAfter = true;
@@ -3090,7 +3081,7 @@ internal sealed class H1InlineConnection
             case ChunkPhase.SizeLineLf:
                 // After the size line's CR the LF follows; a zero size starts the trailer section.
                 _chunkPhase = _chunkRemaining == 0 ? ChunkPhase.Trailer : ChunkPhase.Data;
-                TrailerIndex = 0;
+        TrailerIndex = 0;
                 return next;
             case ChunkPhase.DataCr:
                 _chunkPhase = ChunkPhase.DataLf;
