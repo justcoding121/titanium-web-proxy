@@ -1,0 +1,545 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Authentication;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Http2;
+using Titanium.Web.Proxy.Http2.Hpack;
+using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
+using HpackDecoder = Titanium.Web.Proxy.Http2.Hpack.Decoder;
+using HpackEncoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
+
+namespace Titanium.Web.Proxy.UnitTests;
+
+[TestClass]
+public class H2H1InlineTlsShardTests
+{
+    private static readonly byte[] OriginAddress = new byte[H1InlineNative.SockAddrInBytes];
+
+    private sealed class TlsPair : IDisposable
+    {
+        internal TlsPair()
+        {
+            var key = new byte[16];
+            var iv = new byte[12];
+            for (var i = 0; i < key.Length; i++)
+                key[i] = (byte)(i + 1);
+            for (var i = 0; i < iv.Length; i++)
+                iv[i] = (byte)(i + 11);
+            ClientWrite = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            ProxyRead = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            ProxyWrite = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+            ClientRead = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        }
+
+        internal TlsRecordProtector ClientWrite { get; }
+
+        internal TlsRecordProtector ClientRead { get; }
+
+        internal TlsRecordProtector ProxyRead { get; }
+
+        internal TlsRecordProtector ProxyWrite { get; }
+
+        public void Dispose()
+        {
+            ClientWrite.Dispose();
+            ClientRead.Dispose();
+            ProxyRead.Dispose();
+            ProxyWrite.Dispose();
+        }
+    }
+
+    private sealed class FakeShardOps : IH2H1InlineShardOps
+    {
+        private readonly Queue<byte> inbound = new();
+
+        internal List<byte> Sent { get; } = new();
+
+        internal bool SendWouldBlock { get; set; }
+
+        internal int RegisterCalls { get; private set; }
+
+        internal int ModifyCalls { get; private set; }
+
+        internal byte[] SentBytes => Sent.ToArray();
+
+        internal void Queue(byte[] data)
+        {
+            foreach (var value in data)
+                inbound.Enqueue(value);
+        }
+
+        public bool Register(int descriptor, uint events)
+        {
+            RegisterCalls++;
+            return true;
+        }
+
+        public bool Modify(int descriptor, uint events)
+        {
+            ModifyCalls++;
+            return true;
+        }
+
+        public void Remove(int descriptor)
+        {
+        }
+
+        public void Close(int descriptor)
+        {
+        }
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            if (inbound.Count == 0)
+                return new H1InlineIoResult(-1, H1InlineErrors.LinuxAgain);
+
+            var count = Math.Min(buffer.Length, inbound.Count);
+            for (var i = 0; i < count; i++)
+                buffer[i] = inbound.Dequeue();
+            return new H1InlineIoResult(count, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            if (SendWouldBlock)
+                return new H1InlineIoResult(-1, H1InlineErrors.LinuxAgain);
+
+            for (var i = 0; i < buffer.Length; i++)
+                Sent.Add(buffer[i]);
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int RecvFlags => 0;
+
+        public int SendFlags => 0;
+    }
+
+    private sealed class FakeOriginLeg : IH2H1InlineOriginLeg
+    {
+        private readonly Queue<byte> readable = new();
+        private readonly List<byte> written = new();
+
+        internal int WriteCalls { get; private set; }
+
+        internal int ReadCalls { get; private set; }
+
+        internal bool WasClosed { get; private set; }
+
+        internal string WrittenText => Encoding.ASCII.GetString(written.ToArray());
+
+        internal void QueueResponse(string text)
+        {
+            foreach (var value in Encoding.ASCII.GetBytes(text))
+                readable.Enqueue(value);
+        }
+
+        public H2H1InlineIoStatus Write(ReadOnlySpan<byte> source, out int writtenCount)
+        {
+            WriteCalls++;
+            for (var i = 0; i < source.Length; i++)
+                written.Add(source[i]);
+            writtenCount = source.Length;
+            return H2H1InlineIoStatus.Progress;
+        }
+
+        public H2H1InlineIoStatus Read(Span<byte> destination, out int read)
+        {
+            ReadCalls++;
+            if (readable.Count == 0)
+            {
+                read = 0;
+                return H2H1InlineIoStatus.WouldBlock;
+            }
+
+            var count = Math.Min(destination.Length, readable.Count);
+            for (var i = 0; i < count; i++)
+                destination[i] = readable.Dequeue();
+            read = count;
+            return H2H1InlineIoStatus.Progress;
+        }
+
+        public void Close() => WasClosed = true;
+    }
+
+    private sealed class FakeImmediateDialOps : IH2H1InlineOriginDialOps
+    {
+        private readonly int descriptor;
+
+        internal FakeImmediateDialOps(int descriptor)
+        {
+            this.descriptor = descriptor;
+        }
+
+        internal List<int> Closed { get; } = new();
+
+        public int CreateSocket() => descriptor;
+
+        public bool SetNonBlocking(int descriptor) => true;
+
+        public int Connect(int descriptor, ReadOnlySpan<byte> address, out int error)
+        {
+            error = 0;
+            return 0;
+        }
+
+        public bool ArmWrite(int descriptor) => true;
+
+        public bool TryGetSocketError(int descriptor, out int error)
+        {
+            error = 0;
+            return true;
+        }
+
+        public void Close(int descriptor) => Closed.Add(descriptor);
+    }
+
+    private sealed class RecordingHeaderListener : IHeaderListener
+    {
+        internal List<(string Name, string Value)> Headers { get; } = new();
+
+        public bool RetainsHeaderBuffers => false;
+
+        public void AddHeader(ByteString name, ByteString value, bool sensitive) =>
+            Headers.Add((Encoding.ASCII.GetString(name.Span), Encoding.ASCII.GetString(value.Span)));
+    }
+
+    private static byte[] Frame(Http2FrameType type, Http2FrameFlag flags, int streamId, ReadOnlySpan<byte> payload)
+    {
+        var frame = new byte[9 + payload.Length];
+        Http2FrameHeader.Write(frame, payload.Length, type, flags, streamId);
+        payload.CopyTo(frame.AsSpan(9));
+        return frame;
+    }
+
+    private static byte[] ClientGet(string path = "/hello", string authority = "origin.test")
+    {
+        var bytes = new List<byte>();
+        bytes.AddRange(H2H1InlineConnectionState.ClientPreface);
+        bytes.AddRange(Frame(Http2FrameType.Settings, (Http2FrameFlag)0, 0, ReadOnlySpan<byte>.Empty));
+
+        var encoder = new HpackEncoder(4096);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        foreach (var header in new[]
+                 {
+                     (Name: ":method", Value: "GET"),
+                     (Name: ":scheme", Value: "https"),
+                     (Name: ":path", Value: path),
+                     (Name: ":authority", Value: authority)
+                 })
+        {
+            encoder.EncodeHeader(
+                writer,
+                Encoding.ASCII.GetBytes(header.Name),
+                Encoding.ASCII.GetBytes(header.Value),
+                false,
+                HpackUtil.IndexType.None,
+                true);
+        }
+
+        writer.Flush();
+        bytes.AddRange(Frame(
+            Http2FrameType.Headers,
+            Http2FrameFlag.EndHeaders | Http2FrameFlag.EndStream,
+            1,
+            stream.ToArray()));
+        return bytes.ToArray();
+    }
+
+    private static byte[] Encrypt(TlsRecordProtector protector, byte[] plaintext)
+    {
+        var buffer = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        var length = protector.Protect(23, plaintext, buffer);
+        return buffer.AsSpan(0, length).ToArray();
+    }
+
+    private static byte[] DecryptAll(TlsRecordProtector protector, byte[] wire)
+    {
+        var plaintext = new List<byte>();
+        var offset = 0;
+        while (offset + TlsRecordProtector.HeaderLength <= wire.Length)
+        {
+            var recordLength = (wire[offset + 3] << 8) | wire[offset + 4];
+            var total = TlsRecordProtector.HeaderLength + recordLength;
+            Assert.IsTrue(offset + total <= wire.Length, "Sent wire must contain complete TLS records.");
+            var record = wire.AsSpan(offset, total).ToArray();
+            var result = protector.TryUnprotect(record);
+            Assert.IsTrue(result.Success, "The protected outbound record must decrypt with the peer protector.");
+            plaintext.AddRange(record.AsSpan(result.ContentOffset, result.ContentLength).ToArray());
+            offset += total;
+        }
+
+        Assert.AreEqual(wire.Length, offset);
+        return plaintext.ToArray();
+    }
+
+    private static List<(Http2FrameType Type, Http2FrameFlag Flags, int StreamId, byte[] Payload)> ParseFrames(byte[] wire)
+    {
+        var frames = new List<(Http2FrameType Type, Http2FrameFlag Flags, int StreamId, byte[] Payload)>();
+        var offset = 0;
+        while (offset + 9 <= wire.Length)
+        {
+            var length = (wire[offset] << 16) | (wire[offset + 1] << 8) | wire[offset + 2];
+            Assert.IsTrue(offset + 9 + length <= wire.Length);
+            var type = (Http2FrameType)wire[offset + 3];
+            var flags = (Http2FrameFlag)wire[offset + 4];
+            var streamId = ((wire[offset + 5] & 0x7f) << 24)
+                | (wire[offset + 6] << 16)
+                | (wire[offset + 7] << 8)
+                | wire[offset + 8];
+            frames.Add((type, flags, streamId, wire[(offset + 9)..(offset + 9 + length)]));
+            offset += 9 + length;
+        }
+
+        Assert.AreEqual(wire.Length, offset);
+        return frames;
+    }
+
+    private static List<(string Name, string Value)> DecodeHeaders(byte[] block)
+    {
+        var decoder = new HpackDecoder(H2H1InlineConnectionState.BufferBytes, 4096);
+        var listener = new RecordingHeaderListener();
+        decoder.Decode(block, listener);
+        Assert.IsFalse(decoder.EndHeaderBlock());
+        return listener.Headers;
+    }
+
+    private static H1InlineTlsHandoff Handoff(TlsPair pair) =>
+        new(
+            new TlsTrafficKeys(pair.ProxyRead, pair.ProxyWrite, false, TlsAeadSuite.Aes128Gcm),
+            Array.Empty<byte>(),
+            Array.Empty<byte>(),
+            SslProtocols.Tls13,
+            default);
+
+    [TestMethod]
+    public void OfferTls_WithFakeDetachedConnection_CompletesOneGet()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        var dial = new FakeImmediateDialOps(50);
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: dial,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientGet()));
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        Assert.AreEqual(1, shard.Count);
+        Assert.IsTrue(ops.RegisterCalls >= 1, "OfferTls must register the client descriptor.");
+
+        shard.Dispatch(9, read: true, write: false);
+        Assert.IsTrue(
+            origin.WrittenText.StartsWith("GET /hello HTTP/1.1\r\n", StringComparison.Ordinal),
+            "The decrypted client GET must reach the origin. Got: " + origin.WrittenText);
+
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        shard.Dispatch(50, read: true, write: false);
+
+        var loop = shard.Loops[0];
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        var sent = ops.SentBytes;
+        Assert.IsTrue(sent.Length > TlsRecordProtector.HeaderLength, "The response must be written as a TLS record.");
+        Assert.AreEqual((byte)23, sent[0], "Outbound frames must be TLS application-data records.");
+        Assert.AreEqual((byte)3, sent[1]);
+        Assert.AreEqual((byte)3, sent[2]);
+
+        var frames = ParseFrames(DecryptAll(pair.ClientRead, sent));
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1).ToList();
+        Assert.AreEqual(1, data.Count);
+        Assert.AreEqual("ok", Encoding.ASCII.GetString(data[0].Payload));
+        Assert.IsTrue((data[0].Flags & Http2FrameFlag.EndStream) != 0);
+        var headers = DecodeHeaders(frames.First(f => f.Type == Http2FrameType.Headers && f.StreamId == 1).Payload);
+        Assert.IsTrue(headers.Contains((":status", "200")));
+    }
+
+    [TestMethod]
+    public void OfferTls_RejectsInvalidDescriptorOrFullShard()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(51),
+            maxConnections: 1);
+
+        Assert.IsFalse(shard.OfferTls(-1, Handoff(pair)));
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        Assert.IsFalse(shard.OfferTls(10, Handoff(pair)), "A full shard must decline so the session path can take it.");
+    }
+
+    [TestMethod]
+    public void TlsDecryptNeedMore_ArmsClientReadInterest_ThenCompletesOnRest()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        var leg = new H2H1InlineClientTlsLeg(9, Handoff(pair), ops);
+        using var loop = new H2H1InlineLoop(leg, origin, maxConcurrentStreams: 8);
+
+        var record = Encrypt(pair.ClientWrite, ClientGet());
+        ops.Queue(record.AsSpan(0, 8).ToArray());
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Open, loop.State, loop.FailureReason);
+        Assert.IsTrue(
+            (loop.Interest & H2H1InlineInterest.DownstreamRead) != 0,
+            "Need-more-ciphertext must keep client read interest armed.");
+        Assert.AreEqual(0, origin.WriteCalls, "A partial TLS record must not yield plaintext.");
+
+        ops.Queue(record.AsSpan(8).ToArray());
+        loop.OnDownstreamReadable();
+        Assert.IsTrue(
+            origin.WrittenText.StartsWith("GET /hello HTTP/1.1\r\n", StringComparison.Ordinal),
+            "The remaining ciphertext must decrypt and write the GET. Got: " + origin.WrittenText);
+    }
+
+    [TestMethod]
+    public void OutboundFrames_AreProtectedBeforeSend()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        var leg = new H2H1InlineClientTlsLeg(9, Handoff(pair), ops);
+        using var loop = new H2H1InlineLoop(leg, origin, maxConcurrentStreams: 8);
+
+        ops.Queue(Encrypt(pair.ClientWrite, ClientGet()));
+        loop.OnDownstreamReadable();
+        Assert.AreEqual(H2H1InlineLoopState.ResponseHead, loop.State, loop.FailureReason);
+
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        loop.OnOriginReadable();
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+
+        var sent = ops.SentBytes;
+        Assert.AreEqual((byte)23, sent[0], "The sent bytes must be a TLS application-data record, not raw H2 frames.");
+        var frames = ParseFrames(DecryptAll(pair.ClientRead, sent));
+        Assert.IsTrue(frames.Any(f => f.Type == Http2FrameType.Headers && f.StreamId == 1));
+        var data = frames.Where(f => f.Type == Http2FrameType.Data && f.StreamId == 1).ToList();
+        Assert.AreEqual(1, data.Count);
+        Assert.AreEqual("ok", Encoding.ASCII.GetString(data[0].Payload));
+    }
+
+    [TestMethod]
+    public void ConnectionClose_ClosesOriginInsteadOfPooling()
+    {
+        var origin = new FakeOriginLeg();
+        var downstream = new H2H1InlineLoopTestsDownstream();
+        using var loop = new H2H1InlineLoop(downstream, origin, maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientGet());
+        loop.OnDownstreamReadable();
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.IsTrue(origin.WasClosed, "A Connection: close response must close the origin socket.");
+    }
+
+    [TestMethod]
+    public void KeepAliveResponse_LeavesOriginOpenUntilLoopDisposal()
+    {
+        var origin = new FakeOriginLeg();
+        var downstream = new H2H1InlineLoopTestsDownstream();
+        using var loop = new H2H1InlineLoop(downstream, origin, maxConcurrentStreams: 8);
+
+        downstream.Queue(ClientGet());
+        loop.OnDownstreamReadable();
+        origin.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.IsFalse(origin.WasClosed, "A keep-alive response must keep the origin leg open.");
+    }
+
+    [TestMethod]
+    public void LinuxLoopbackOriginLeg_RoundTripsBytes()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var accept = listener.AcceptTcpClientAsync();
+        using var connector = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        connector.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+        using var serverClient = accept.GetAwaiter().GetResult();
+
+        H1InlineNative.PrepareDescriptor((int)connector.Handle);
+        using var ops = new H2H1InlineLinuxShardOps();
+        var leg = new H2H1InlineSocketOriginLeg((int)connector.Handle, ops);
+
+        Assert.AreEqual(H2H1InlineIoStatus.Progress, leg.Write("ping"u8, out var written));
+        Assert.AreEqual(4, written);
+        var serverBuffer = new byte[4];
+        Assert.AreEqual(4, serverClient.GetStream().Read(serverBuffer, 0, 4));
+        Assert.AreEqual("ping", Encoding.ASCII.GetString(serverBuffer));
+        serverClient.GetStream().Write("pong"u8);
+
+        var readBuffer = new byte[4];
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            var status = leg.Read(readBuffer, out var read);
+            if (status == H2H1InlineIoStatus.Progress)
+            {
+                Assert.AreEqual(4, read);
+                Assert.AreEqual("pong", Encoding.ASCII.GetString(readBuffer));
+                break;
+            }
+
+            Assert.AreEqual(H2H1InlineIoStatus.WouldBlock, status);
+            Assert.IsTrue(watch.ElapsedMilliseconds < 5_000, "Loopback echo did not arrive.");
+            Thread.Sleep(5);
+        }
+    }
+
+    private sealed class H2H1InlineLoopTestsDownstream : IH2H1InlineDownstreamLeg
+    {
+        private readonly Queue<byte> readable = new();
+
+        internal void Queue(byte[] plaintext)
+        {
+            foreach (var value in plaintext)
+                readable.Enqueue(value);
+        }
+
+        public H2H1InlineIoStatus ReadPlaintext(Span<byte> destination, out int read)
+        {
+            if (readable.Count == 0)
+            {
+                read = 0;
+                return H2H1InlineIoStatus.WouldBlock;
+            }
+
+            var count = Math.Min(destination.Length, readable.Count);
+            for (var i = 0; i < count; i++)
+                destination[i] = readable.Dequeue();
+            read = count;
+            return H2H1InlineIoStatus.Progress;
+        }
+
+        public H2H1InlineIoStatus WritePlaintext(ReadOnlySpan<byte> source, out int written)
+        {
+            written = source.Length;
+            return H2H1InlineIoStatus.Progress;
+        }
+    }
+}

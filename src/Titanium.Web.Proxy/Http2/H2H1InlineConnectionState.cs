@@ -63,6 +63,7 @@ internal sealed class H2H1InlineConnectionState : IDisposable
     private Http2FrameFlag headerBlockFlags;
     private bool collectingHeaders;
     private int lastClientStreamId;
+    private int headRequestStreamId;
     private int filled;
     private int prefaceOffset;
     private bool prefaceAccepted;
@@ -138,6 +139,10 @@ internal sealed class H2H1InlineConnectionState : IDisposable
     /// <summary>Gets the inbound request body state for <paramref name="streamId" />, if any.</summary>
     internal bool TryGetRequestBody(int streamId, out H2H1InlineRequestBody body) =>
         inboundBodies.TryGetValue(streamId, out body!);
+
+    /// <summary>Whether the initial request on <paramref name="streamId" /> used the HEAD method.</summary>
+    internal bool IsHeadRequest(int streamId) =>
+        streamId != 0 && streamId == headRequestStreamId;
 
     /// <summary>
     ///     Decodes one complete header block with this connection's decoder. Returns <see langword="false" />
@@ -447,6 +452,9 @@ internal sealed class H2H1InlineConnectionState : IDisposable
         }
 
         lastClientStreamId = streamId;
+        headRequestStreamId = string.Equals(headers.Method, "HEAD", StringComparison.OrdinalIgnoreCase)
+            ? streamId
+            : 0;
 
         if (!IsValidRequestPseudo(headers))
         {
