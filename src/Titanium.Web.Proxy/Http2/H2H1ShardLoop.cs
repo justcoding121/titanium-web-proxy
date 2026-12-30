@@ -318,6 +318,8 @@ internal sealed class H2H1ShardLoop : IDisposable
     private int _cipherSent;
     private int _cipherLength;
     private int _flushScheduled;
+    private int _flushActive;
+    private int _flushPending;
     private int _disposed;
     private long _bytesSent;
     private long _flushTurns;
@@ -413,6 +415,12 @@ internal sealed class H2H1ShardLoop : IDisposable
             Interlocked.Exchange(ref _inboundReadScheduled, 0);
     }
 
+    /// <summary>
+    ///     Shard turn for an admitted connection: non-blocking recv, parse complete frames into the turn-local
+    ///     ready list, publish them in the ready phase, then complete the parked frame-reader read inline so the
+    ///     frame dispatch (HEADERS decode, sessionless stream start) runs on this shard thread, followed by the
+    ///     deferred grant and flush phases.
+    /// </summary>
     private void RunInboundReadOnShard()
     {
         Interlocked.Exchange(ref _inboundReadScheduled, 0);
@@ -743,7 +751,8 @@ internal sealed class H2H1ShardLoop : IDisposable
     /// <summary>
     ///     Flush phase: drains pending ciphertext first (for TLS), then encrypts the next queued plaintext group,
     ///     or writes queued plaintext directly for h2c. Partial writes leave the remainder queued for the next
-    ///     turn without re-encrypting already-sealed records.
+    ///     turn without re-encrypting already-sealed records. Serialized so an inline dispatch that queues more
+    ///     frames cannot run a second flush over the shared scratch/cipher buffers.
     /// </summary>
     internal async Task FlushAsync()
     {
@@ -752,6 +761,31 @@ internal sealed class H2H1ShardLoop : IDisposable
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
+        if (Interlocked.CompareExchange(ref _flushActive, 1, 0) != 0)
+        {
+            Interlocked.Exchange(ref _flushPending, 1);
+            return;
+        }
+
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _flushPending, 0);
+                await FlushCoreAsync().ConfigureAwait(false);
+            }
+            while (Volatile.Read(ref _flushPending) != 0 && Volatile.Read(ref _disposed) == 0);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _flushActive, 0);
+            if (Volatile.Read(ref _flushPending) != 0 && Volatile.Read(ref _disposed) == 0)
+                ScheduleFlush();
+        }
+    }
+
+    private async Task FlushCoreAsync()
+    {
         try
         {
             while (true)
@@ -836,7 +870,11 @@ internal sealed class H2H1ShardLoop : IDisposable
     /// <summary>Single-slot pooled value-task source for the one parked loop-affine inbound read.</summary>
     private sealed class LoopReadSource : IValueTaskSource<int>
     {
-        private ManualResetValueTaskSourceCore<int> _core = new() { RunContinuationsAsynchronously = true };
+        // Run the frame reader's continuation inline on the shard thread that completes the read. That makes
+        // dispatch of the parsed frames (HEADERS decode, sessionless stream start) part of the shard turn
+        // instead of a thread-pool hop. The continuation parks again at its next inbound read, so it cannot
+        // recurse past the turn.
+        private ManualResetValueTaskSourceCore<int> _core = new() { RunContinuationsAsynchronously = false };
 
         internal short Version => _core.Version;
         internal void Reset() => _core.Reset();
