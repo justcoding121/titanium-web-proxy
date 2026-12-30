@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -114,6 +115,83 @@ public class Http2OriginRelayPoolGoAwayTests
             primaryPeer.Dispose();
             if (opened.Task.IsCompletedSuccessfully)
                 opened.Task.Result.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task RetireLeg_RemovesDrainedNonPrimaryLeg_AndRetiresDeadLegAfterRelease()
+    {
+        var limits = ProxyResourceLimits.Default
+            .WithMaxOriginHttp2ConnectionsPerAuthority(4)
+            .WithMaxConcurrentStreamsPerConnection(32);
+        var (primaryConnection, primaryPeer) = await CreateLoopbackPairAsync();
+        var openedPeers = new List<NetworkStream>();
+        using var writeLock = new SemaphoreSlim(1, 1);
+        var pool = new Http2OriginRelayPool(
+            primaryConnection,
+            async _ =>
+            {
+                var (connection, peer) = await CreateLoopbackPairAsync();
+                openedPeers.Add(peer);
+                return connection;
+            },
+            limits,
+            NullLogger.Instance,
+            writeLock);
+
+        try
+        {
+            var primaryLeg = pool.PrimaryLeg;
+            var s1 = await pool.AssignStreamAsync(1, CancellationToken.None);
+            var s3 = await pool.AssignStreamAsync(3, CancellationToken.None);
+            Assert.AreSame(primaryLeg, s1.Leg);
+            Assert.AreSame(primaryLeg, s3.Leg);
+
+            var s5 = await pool.AssignStreamAsync(5, CancellationToken.None);
+            var s7 = await pool.AssignStreamAsync(7, CancellationToken.None);
+            Assert.AreNotSame(primaryLeg, s5.Leg);
+            Assert.AreSame(s5.Leg, s7.Leg);
+            var leg2 = s5.Leg;
+
+            var s9 = await pool.AssignStreamAsync(9, CancellationToken.None);
+            Assert.AreNotSame(primaryLeg, s9.Leg);
+            Assert.AreNotSame(leg2, s9.Leg);
+            var leg3 = s9.Leg;
+
+            pool.ReleaseStream(9);
+            Assert.AreEqual(0, leg3.ActiveStreams);
+            Assert.IsFalse(leg3.IsDead);
+
+            pool.RetireLeg(leg3);
+            Assert.IsTrue(leg3.IsDead);
+            Assert.AreEqual(2, pool.LegCount);
+
+            pool.RetireLeg(leg2);
+            Assert.IsTrue(leg2.IsDead);
+            Assert.AreEqual(2, pool.LegCount);
+
+            pool.ReleaseStream(5);
+            Assert.AreEqual(1, leg2.ActiveStreams);
+            Assert.AreEqual(2, pool.LegCount);
+
+            pool.ReleaseStream(7);
+            Assert.AreEqual(0, leg2.ActiveStreams);
+            Assert.AreEqual(1, pool.LegCount);
+
+            pool.RetireLeg(primaryLeg);
+            Assert.IsTrue(primaryLeg.IsDead);
+            Assert.AreEqual(1, pool.LegCount);
+
+            pool.ReleaseStream(1);
+            pool.ReleaseStream(3);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+            primaryPeer.Dispose();
+            foreach (var peer in openedPeers)
+                peer.Dispose();
         }
     }
 
