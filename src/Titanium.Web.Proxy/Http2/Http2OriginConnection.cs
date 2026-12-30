@@ -53,7 +53,10 @@ internal sealed partial class Http2OriginConnection : IDisposable
     private const int SafeMaxFrameSize = 16384;
 
     /// <summary>Times a buffered body was framed in the same write-lock batch as its HEADERS.</summary>
-    internal static long CoalescedBodySends;
+    private static long coalescedBodySends;
+    internal static long CoalescedBodySends => Volatile.Read(ref coalescedBodySends);
+
+    private const string OriginH2NoLongerUsable = "The origin h2 connection is no longer usable.";
 
     private const string DataPaddingProtocolError =
         "HTTP/2 protocol error: DATA padding length is the payload length or longer.";
@@ -208,6 +211,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
         }
         catch (ObjectDisposedException)
         {
+            // The connection token source was already disposed; cancellation has already completed.
         }
     }
 
@@ -243,7 +247,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
 
     private bool StreamTableContains(int streamId) => streamTable.Contains(streamId);
 
-    private IEnumerable<PendingStream> EnumerateLiveStreams() => streamTable.SnapshotValues();
+    private PendingStream[] EnumerateLiveStreams() => streamTable.SnapshotValues();
 
     /// <summary>
     ///     Stops handing this connection out. Does not fail in-flight streams. Dispose runs when the
@@ -320,7 +324,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
             null,
         TimeSpan? headerTimeout = null)
     {
-        if (!IsUsable) throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+        if (!IsUsable) throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
 
         Touch();
         AcquireLease();
@@ -376,7 +380,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                 sendFlow.RegisterStream(streamId);
                 streamOpened = true;
                 if (faulted)
-                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+                    throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
                 frameHeader.StreamId = streamId;
 
                 var headersEndStream = !streamRequest && bufferedBody == null && !enqueueBufferedTrailers;
@@ -389,7 +393,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                 {
                     Http2Helper.EnqueueDataFrames(Writer, streamId, bufferedBody, endStream: true, SafeMaxFrameSize);
                     coalescedBody = true;
-                    Interlocked.Increment(ref CoalescedBodySends);
+                    Interlocked.Increment(ref coalescedBodySends);
                 }
             }
             finally
@@ -683,7 +687,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
     internal async Task<Http2OriginTunnelResult> OpenTunnelAsync(Request request,
         CancellationToken cancellationToken)
     {
-        if (!IsUsable) throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+        if (!IsUsable) throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
 
         Touch();
         AcquireLease();
@@ -722,7 +726,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                 sendFlow.RegisterStream(streamId);
                 streamOpened = true;
                 if (faulted)
-                    throw new Http2OriginGoAwayException("The origin h2 connection is no longer usable.");
+                    throw new Http2OriginGoAwayException(OriginH2NoLongerUsable);
                 frameHeader.StreamId = streamId;
 
                 // Must use SendHeader with endStream=false: SendBody derives END_STREAM from the body

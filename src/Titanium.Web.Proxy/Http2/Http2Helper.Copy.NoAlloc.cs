@@ -242,7 +242,7 @@ internal partial class Http2Helper
         if (task.IsFaulted)
         {
             ReportException(replacement.Logger, new ProxyHttpException(
-                SyntheticResponseFailedMessage, task.Exception!.GetBaseException(), replacement.Args));
+                SyntheticResponseFailedMessage, task.Exception.GetBaseException(), replacement.Args));
         }
 
         if (task.IsFaulted || task.IsCanceled)

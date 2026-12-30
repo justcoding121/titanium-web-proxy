@@ -120,8 +120,7 @@ internal sealed class Http2FrameIntake
     public ValueTask<bool> ReadFramedPayloadAsync(byte[] dest, int payloadLength, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(dest);
-        if (payloadLength < 0)
-            throw new ArgumentOutOfRangeException(nameof(payloadLength));
+        ArgumentOutOfRangeException.ThrowIfNegative(payloadLength);
         if (dest.Length < FrameHeaderPrefix + payloadLength)
             throw new ArgumentException(
                 "Destination must reserve 9 leading bytes plus the payload.", nameof(dest));

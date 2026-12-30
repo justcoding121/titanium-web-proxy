@@ -13,7 +13,8 @@ namespace Titanium.Web.Proxy.Http2;
 internal static partial class H2H1SessionlessFastPath
 {
     /// <summary>Warm bodiless keep-alive exchanges that finished on a pooled runner.</summary>
-    internal static long BodilessRunnerCompletions;
+    private static long bodilessRunnerCompletions;
+    internal static long BodilessRunnerCompletions => Volatile.Read(ref bodilessRunnerCompletions);
 
     /// <summary>
     ///     Reusable state machine for a warm keep-alive bodiless GET/HEAD. The pool is a fixed stack so a
@@ -357,9 +358,9 @@ internal static partial class H2H1SessionlessFastPath
                 return;
             }
 
-            Interlocked.Increment(ref FastRequests);
+            Interlocked.Increment(ref fastRequests);
             Interlocked.Increment(ref _context.Server.SessionlessH2H1Requests);
-            Interlocked.Increment(ref BodilessRunnerCompletions);
+            Interlocked.Increment(ref bodilessRunnerCompletions);
             CountIn();
             var close = !canPool || _origin!.Stream.IsClosed || _origin.Stream.IsWriteClosed || _origin.Stream.UnreadCount != 0;
             Settle(error: "None", status, sent, close);

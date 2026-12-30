@@ -700,20 +700,17 @@ namespace Titanium.Web.Proxy.Http2
                         // to the body and append padding to it. Receive credit above already covered the full
                         // padded length; the send window is charged only for what is actually forwarded.
                         var forwardLength = length;
-                        if (dataPadded)
+                        if (dataPadded && !Http2DataFrame.TryUnpad(payloadRented, framePrefix, length, out forwardLength,
+                                out var padFrameSizeError))
                         {
                             // RFC 9113 §6.1: a padded frame needs the pad-length octet and padding no longer
                             // than the rest of the payload; anything else is a connection error.
-                            if (!Http2DataFrame.TryUnpad(payloadRented, framePrefix, length, out forwardLength,
-                                    out var padFrameSizeError))
-                            {
-                                if (length > 0)
-                                    Http2WireBufferPool.Shared.Return(payloadRented);
-                                ReportException(logger, new ProxyHttpException(
-                                    "HTTP/2 protocol error: DATA frame padding exceeds the frame payload.", null, null));
-                                await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input);
-                                return;
-                            }
+                            if (length > 0)
+                                Http2WireBufferPool.Shared.Return(payloadRented);
+                            ReportException(logger, new ProxyHttpException(
+                                "HTTP/2 protocol error: DATA frame padding exceeds the frame payload.", null, null));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.LastClientStreamId, padFrameSizeError ? Http2ErrorCode.FrameSizeError : Http2ErrorCode.ProtocolError, input);
+                            return;
                         }
 
                         // Request half is dead toward the origin — either the client already closed it, or
@@ -859,7 +856,6 @@ namespace Titanium.Web.Proxy.Http2
                                 else
                                     connectionState.EnqueueWriteRented(towardServer: isClient, outputWriteLock, output,
                                         payloadRented, wireLen);
-                                payloadRented = Array.Empty<byte>();
                             }
 
                             var partialImmediate = CompressedStreamImmediateCredit(dataEndStream, length, forwardLength, reserved);
@@ -1612,7 +1608,7 @@ namespace Titanium.Web.Proxy.Http2
                         {
                             // Connection credit stays on receipt so one slow upload cannot stall the connection.
                             // Stream credit waits until the origin pump writes the chunk.
-                            var streamingBody = creditBody!.SessionlessBody!;
+                            var streamingBody = creditBody.SessionlessBody!;
                             streamingBody.CreditStreamId = streamId;
                             streamingBody.DeferredStreamCredit ??= connectionState.DeferredStreamCredit;
                             await GrantConnectionCreditAsync(length, forceFlush: dataEndStream);
@@ -2862,22 +2858,20 @@ namespace Titanium.Web.Proxy.Http2
                             }
                         }
                     }
-                    else if (isClient && H2H1SessionlessFastPath.CancelBodiless(connectionState, streamId, out _))
+                    else if (isClient && H2H1SessionlessFastPath.CancelBodiless(connectionState, streamId, out _)
+                             && resourceLimits.MaxPeerInitiatedIncompleteStreamResets.HasValue
+                             && !connectionState.ClientResetBudgetExceeded)
                     {
-                        if (resourceLimits.MaxPeerInitiatedIncompleteStreamResets.HasValue &&
-                            !connectionState.ClientResetBudgetExceeded)
+                        var resetCount = Interlocked.Increment(ref connectionState.ClientIncompleteStreamResetCount);
+                        if (resetCount > resourceLimits.MaxPeerInitiatedIncompleteStreamResets.Value)
                         {
-                            var resetCount = Interlocked.Increment(ref connectionState.ClientIncompleteStreamResetCount);
-                            if (resetCount > resourceLimits.MaxPeerInitiatedIncompleteStreamResets.Value)
-                            {
-                                ProxyMetrics.PolicyBreach(PolicyFamily.Http2AbuseBudget, PolicyMode.Enforce);
-                                connectionState.ClientResetBudgetExceeded = true;
-                                connectionState.ClientResetBudgetLastStreamId = connectionState.LastClientStreamId;
-                                ReportException(logger, new ProxyHttpException(
-                                    "HTTP/2 abuse budget exceeded: too many client-initiated resets of " +
-                                    "incomplete streams (possible Rapid Reset / CVE-2023-44487).", null, null));
-                                await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm, input);
-                            }
+                            ProxyMetrics.PolicyBreach(PolicyFamily.Http2AbuseBudget, PolicyMode.Enforce);
+                            connectionState.ClientResetBudgetExceeded = true;
+                            connectionState.ClientResetBudgetLastStreamId = connectionState.LastClientStreamId;
+                            ReportException(logger, new ProxyHttpException(
+                                "HTTP/2 abuse budget exceeded: too many client-initiated resets of " +
+                                "incomplete streams (possible Rapid Reset / CVE-2023-44487).", null, null));
+                            await LockedGoAwayAsync(ownLegWriteLock, cancellationToken, connectionState.ClientResetBudgetLastStreamId, Http2ErrorCode.EnhanceYourCalm, input);
                         }
                     }
 

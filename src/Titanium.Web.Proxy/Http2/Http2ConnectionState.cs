@@ -263,6 +263,7 @@ internal sealed class Http2ConnectionState
         }
         catch (ObjectDisposedException)
         {
+            // The token source was already disposed; cancellation has already completed.
         }
     }
 
