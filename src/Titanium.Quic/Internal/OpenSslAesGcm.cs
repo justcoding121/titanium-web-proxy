@@ -1,6 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
+using System.Runtime.ConstrainedExecution;
 using System.Security.Cryptography;
 using System.Threading;
 
@@ -145,14 +145,15 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         bool added = false;
         try
         {
-            _ctx.DangerousAddRef(ref added);
+            nint ctx = _ctx.AddRef();
+            added = true;
             if (Volatile.Read(ref _disposed) != 0)
             {
                 Fail(ciphertext, tag);
                 return false;
             }
 
-            return EncryptWithContext(_ctx.DangerousGetHandle(), nonce, plaintext, ciphertext, tag, header);
+            return EncryptWithContext(ctx, nonce, plaintext, ciphertext, tag, header);
         }
         catch (Exception)
         {
@@ -163,7 +164,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         {
             if (added)
             {
-                _ctx.DangerousRelease();
+                _ctx.Release();
             }
 
             Volatile.Write(ref _busy, 0);
@@ -185,16 +186,17 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         bool added = false;
         try
         {
-            _ctx.DangerousAddRef(ref added);
+            nint ctx = _ctx.AddRef();
+            added = true;
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-            return new EncryptBatch(this, _ctx.DangerousGetHandle(), added);
+            return new EncryptBatch(this, ctx, added);
         }
         catch
         {
             if (added)
             {
-                _ctx.DangerousRelease();
+                _ctx.Release();
             }
 
             Volatile.Write(ref _busy, 0);
@@ -478,7 +480,7 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         {
             if (added)
             {
-                _ctx.DangerousRelease();
+                _ctx.Release();
             }
         }
         finally
@@ -612,28 +614,74 @@ internal sealed unsafe class OpenSslAesGcm : IDisposable
         CryptographicOperations.ZeroMemory(tag);
     }
 
-    /// <summary>Owns one <c>EVP_CIPHER_CTX</c>. The finalizer frees a context whose owner was not disposed.</summary>
-    private sealed class EvpCipherCtxHandle : SafeHandle
+    /// <summary>
+    /// Owns one <c>EVP_CIPHER_CTX</c> with an explicit reference count: the owner holds one reference and each
+    /// in-flight seal adds one, so the finalizer and <see cref="Dispose"/> only free the native context after every
+    /// lease has been released.
+    /// </summary>
+    private sealed class EvpCipherCtxHandle : CriticalFinalizerObject, IDisposable
     {
-        internal EvpCipherCtxHandle(nint ctx)
-            : base(IntPtr.Zero, ownsHandle: true)
+        private nint _ctx;
+        private int _refs = 1;
+        private int _ownerReleased;
+
+        internal EvpCipherCtxHandle(nint ctx) => _ctx = ctx;
+
+        ~EvpCipherCtxHandle() => ReleaseOwner();
+
+        public void Dispose()
         {
-            SetHandle(ctx);
+            ReleaseOwner();
+            GC.SuppressFinalize(this);
         }
 
-        public override bool IsInvalid => handle == IntPtr.Zero;
-
-        protected override bool ReleaseHandle()
+        internal nint AddRef()
         {
-            nint ctx = handle;
-            handle = IntPtr.Zero;
+            int refs = Volatile.Read(ref _refs);
+            while (refs > 0)
+            {
+                int seen = Interlocked.CompareExchange(ref _refs, refs + 1, refs);
+                if (seen == refs)
+                {
+                    return _ctx;
+                }
+
+                refs = seen;
+            }
+
+            throw new ObjectDisposedException(nameof(OpenSslAesGcm));
+        }
+
+        internal void Release()
+        {
+            if (Interlocked.Decrement(ref _refs) != 0)
+            {
+                return;
+            }
+
+            FreeContext();
+        }
+
+        private void ReleaseOwner()
+        {
+            if (Interlocked.Exchange(ref _ownerReleased, 1) != 0)
+            {
+                return;
+            }
+
+            Release();
+        }
+
+        private void FreeContext()
+        {
+            nint ctx = _ctx;
+            _ctx = 0;
             if (ctx != 0 && OpenSslAesGcmLibrary.CtxFree != null)
             {
                 OpenSslAesGcmLibrary.CtxFree(ctx);
             }
 
             Interlocked.Decrement(ref _liveContexts);
-            return true;
         }
     }
 }

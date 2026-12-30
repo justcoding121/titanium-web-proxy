@@ -234,7 +234,7 @@ public partial class ProxyServer
             cts.Cancel();
             if (loop is not null && Task.CurrentId != loop.Id)
             {
-                loop.Wait(TimeSpan.FromSeconds(2));
+                loop.Wait(TimeSpan.FromSeconds(2), CancellationToken.None);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or AggregateException)
