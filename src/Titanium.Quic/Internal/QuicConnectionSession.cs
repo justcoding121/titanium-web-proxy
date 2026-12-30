@@ -3678,6 +3678,7 @@ internal sealed class QuicConnectionSession : IDisposable
     {
         ManagedQuicStream? next = stream.ActorNext;
         stream.ActorNext = null;
+        stream.BeginActor();
         bool accepted;
         try
         {
@@ -3685,24 +3686,54 @@ internal sealed class QuicConnectionSession : IDisposable
         }
         catch (Exception error)
         {
-            stream.ClearQueued();
             stream.FailPendingDeferred(error);
+            if (!stream.TryEndActorIdle())
+            {
+                stream.ReleaseActorKeepingQueued();
+            }
+
             return next;
         }
 
         if (!accepted)
         {
-            PushDirty(stream);
+            if (stream.TryRequeueFromActor())
+            {
+                PushDirty(stream);
+            }
+
             return next;
         }
 
-        stream.ClearQueued();
-        if (stream.ProbeDirty())
-        {
-            EnqueueDirty(stream);
-        }
-
+        CompleteAcceptedActor(stream);
         return next;
+    }
+
+    private void CompleteAcceptedActor(ManagedQuicStream stream)
+    {
+        while (true)
+        {
+            if (stream.IsActorQueued)
+            {
+                stream.ReleaseActorKeepingQueued();
+                return;
+            }
+
+            if (stream.ProbeDirty())
+            {
+                if (stream.TryRequeueFromActor())
+                {
+                    PushDirty(stream);
+                }
+
+                return;
+            }
+
+            if (stream.TryEndActorIdle())
+            {
+                return;
+            }
+        }
     }
 
     private void PushDirty(ManagedQuicStream stream)

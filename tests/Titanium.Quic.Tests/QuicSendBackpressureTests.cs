@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -130,6 +131,110 @@ public sealed class QuicSendBackpressureTests
         byte[] got = await ReadExact(session.Inbound, chunk.Length, cancel.Token);
         await write;
         CollectionAssert.AreEqual(chunk, got);
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task ADisposedShellWithAStagedFinIsNotReusedByTheNextStream()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(4, default, cancel.Token);
+        ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        Assert.AreEqual(4L, upload.Id);
+        await upload.WriteAsync(new byte[] { 7 }, cancel.Token);
+        ManagedQuicStream unread = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        Assert.AreEqual(4L, unread.Id);
+        byte[] first = new byte[1];
+        Assert.AreEqual(1, await unread.ReadAsync(first, cancel.Token));
+
+        using var paused = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        upload.AfterStagedFinTakenForTest = () =>
+        {
+            paused.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+
+        ManagedQuicStream? next = null;
+        try
+        {
+            upload.CompleteWrites();
+            Assert.IsTrue(paused.Wait(TimeSpan.FromSeconds(10), cancel.Token), "the actor paused after taking the staged FIN");
+            upload.Dispose();
+            Assert.AreEqual(0, session.Client.PooledStreamShells, "a shell with a staged FIN in the actor is not returned to the pool");
+            next = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+            Assert.AreEqual(8L, next.Id);
+            Assert.AreNotSame(upload, next, "stream 8 did not reuse the shell still owned by the stream 4 actor");
+
+            release.Set();
+            await next.WriteAsync(new byte[] { 9 }, cancel.Token);
+            ManagedQuicStream nextIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+            Assert.AreEqual(8L, nextIn.Id);
+            byte[] payload = new byte[1];
+            Assert.AreEqual(1, await nextIn.ReadAsync(payload, cancel.Token), "the FIN for stream 4 did not end stream 8 early");
+            Assert.AreEqual((byte)9, payload[0]);
+            await nextIn.DisposeAsync();
+        }
+        finally
+        {
+            upload.AfterStagedFinTakenForTest = null;
+            release.Set();
+            upload.Dispose();
+            if (next is not null)
+            {
+                await next.DisposeAsync();
+            }
+
+            await unread.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task AnEmptyFinInTheLargeSlotStillEndsTheStream()
+    {
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using Session session = await Session.Open(8, default, cancel.Token);
+        ManagedQuicStream spare = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await spare.WriteAsync(new byte[] { 2 }, cancel.Token);
+        await spare.FlushBufferedAsync(cancel.Token);
+        ManagedQuicStream spareIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] opened = new byte[1];
+        Assert.AreEqual(1, await spareIn.ReadAsync(opened, cancel.Token));
+
+        ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        await upload.WriteAsync(new byte[] { 3 }, cancel.Token);
+        await upload.FlushBufferedAsync(cancel.Token);
+        ManagedQuicStream peer = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
+        byte[] first = new byte[1];
+        Assert.AreEqual(1, await peer.ReadAsync(first, cancel.Token));
+
+        // Hold the small stage busy so the empty FIN cannot stage and takes the large slot instead.
+        typeof(ManagedQuicStream)
+            .GetField("_stageGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(upload, 1);
+        ValueTask pending;
+        try
+        {
+            pending = upload.WriteAsync(ReadOnlyMemory<byte>.Empty, completeWrites: true, cancel.Token);
+        }
+        finally
+        {
+            typeof(ManagedQuicStream)
+                .GetField("_stageGate", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(upload, 0);
+        }
+
+        session.Client.SessionForTest.RequestFlush();
+        await pending;
+        await upload.FlushBufferedAsync(cancel.Token);
+        byte[] final = new byte[1];
+        Assert.AreEqual(0, await peer.ReadAsync(final, cancel.Token), "the empty FIN ended the stream");
+
+        await upload.DisposeAsync();
+        await peer.DisposeAsync();
+        await spare.DisposeAsync();
+        await spareIn.DisposeAsync();
     }
 
     [TestMethod]

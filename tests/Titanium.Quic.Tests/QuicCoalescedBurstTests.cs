@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -207,6 +208,91 @@ public sealed class QuicCoalescedBurstTests
         await Task.Delay(200);
         Assert.AreEqual(settled, session.ReactorRunsForTest, "an idle reactor must block on its signal, not spin");
     }
+    [TestMethod]
+    public void AnActorTurnThatCannotTakeTheStagedBytesRequeuesTheStream()
+    {
+        using var session = NewSession();
+        ManagedQuicStream stream = AddBidirectional(session, 0);
+        SetField(stream, "_stage", new byte[] { 1, 2, 3 });
+        SetField(stream, "_stageLen", 3);
+        SetField(stream, "_stageGate", 1);
+        try
+        {
+            Assert.IsNull(AcceptOneDirty(session, stream));
+            Assert.AreEqual(1, ActorState(stream), "the actor gave up ownership but kept the queued mark");
+            Assert.IsTrue(stream.IsActorQueued, "the stream stays on the actor queue for a later turn");
+            Assert.AreEqual(1, session.DirtyCountForTest(), "the turn pushed the stream back onto the dirty stack");
+        }
+        finally
+        {
+            SetField(stream, "_stageGate", 0);
+            stream.ClearQueued();
+        }
+    }
+
+    [TestMethod]
+    public void AnActorFailureReleasesTheActiveMarkWhileKeepingAQueuedWriter()
+    {
+        using var session = NewSession();
+        ManagedQuicStream stream = AddBidirectional(session, 0);
+        SetField(stream, "_stageFin", 1);
+        stream.AfterStagedFinTakenForTest = () =>
+        {
+            Assert.IsTrue(stream.TryMarkQueued(), "a writer queued while the actor was taking the staged FIN");
+            throw new InvalidOperationException("injected accept failure");
+        };
+        try
+        {
+            Assert.IsNull(AcceptOneDirty(session, stream));
+        }
+        finally
+        {
+            stream.AfterStagedFinTakenForTest = null;
+        }
+
+        Assert.AreEqual(1, ActorState(stream), "the actor released its active bit and kept the queued bit");
+        Assert.IsTrue(stream.IsActorQueued);
+        stream.ClearQueued();
+    }
+
+    [TestMethod]
+    public void AnAcceptedActorRequeuesAStreamWithNewlyStagedBytes()
+    {
+        using var session = NewSession();
+        ManagedQuicStream stream = AddBidirectional(session, 0);
+        stream.BeginActor();
+        SetField(stream, "_stage", new byte[] { 9 });
+        SetField(stream, "_stageLen", 1);
+        try
+        {
+            typeof(QuicConnectionSession)
+                .GetMethod("CompleteAcceptedActor", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(session, new object?[] { stream });
+            Assert.AreEqual(1, ActorState(stream), "the actor handed ownership back to the dirty stack");
+            Assert.IsTrue(stream.IsActorQueued);
+            Assert.AreEqual(1, session.DirtyCountForTest(), "the newly staged bytes are queued for the next turn");
+        }
+        finally
+        {
+            stream.ClearQueued();
+        }
+    }
+
+    private static int ActorState(ManagedQuicStream stream) =>
+        (int)typeof(ManagedQuicStream)
+            .GetField("_actorQueued", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(stream)!;
+
+    private static void SetField(ManagedQuicStream stream, string name, object? value) =>
+        typeof(ManagedQuicStream)
+            .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(stream, value);
+
+    private static ManagedQuicStream? AcceptOneDirty(QuicConnectionSession session, ManagedQuicStream stream) =>
+        (ManagedQuicStream?)typeof(QuicConnectionSession)
+            .GetMethod("AcceptOneDirty", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(session, new object?[] { stream });
+
     private static QuicConnectionSession NewSession()
     {
         var core = new QuicConnectionCore();
