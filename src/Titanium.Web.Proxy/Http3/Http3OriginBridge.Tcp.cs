@@ -36,6 +36,8 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal static partial class Http3OriginBridge
 {
+    private const string ServerClosedBeforeResponseMessage = "Server connection was closed before any response was received.";
+
     internal static async Task ForwardOverTcpFastAsync( // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         H3H2FastForward fwd,
         ProxyServer server,
@@ -176,7 +178,7 @@ internal static partial class Http3OriginBridge
                     }
 
                     throw new RetryableServerConnectionException(
-                        "Server connection was closed before any response was received.");
+                        ServerClosedBeforeResponseMessage);
                 }
 
             // One-pass H1 headers → QPACK (no Response/HeaderCollection) for the interception-off
@@ -916,7 +918,7 @@ internal static partial class Http3OriginBridge
                             throw new ProxyHttpException(
                                 "Server connection was closed after the request body was written.", null, null);
                         throw new RetryableServerConnectionException(
-                            "Server connection was closed before any response was received.");
+                            ServerClosedBeforeResponseMessage);
                     }
 
                     ResponseStatusInfo? httpStatus = null;
@@ -934,7 +936,7 @@ internal static partial class Http3OriginBridge
                                 throw new ProxyHttpException(
                                     "Server connection was closed after the request body was written.", null, null);
                             throw new RetryableServerConnectionException(
-                                "Server connection was closed before any response was received.");
+                                ServerClosedBeforeResponseMessage);
                         }
 
                         parsed = await H3H1QpackResponseReader.TryReadAsync(
@@ -1123,7 +1125,7 @@ internal static partial class Http3OriginBridge
 
             if (!produced)
                 throw new RetryableServerConnectionException(
-                    "Server connection was closed before any response was received.");
+                    ServerClosedBeforeResponseMessage);
 
             if (respondOn == null)
             {
@@ -1174,7 +1176,7 @@ internal static partial class Http3OriginBridge
         {
             closeConnection = true;
             if (logger.IsEnabled(LogLevel.Debug))
-                logger.LogDebug("HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
+                logger.LogDebug(ex, "HTTP/3 flat H1 stream {StreamId} write aborted by peer", respondOn.Id);
             return default;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1188,14 +1190,14 @@ internal static partial class Http3OriginBridge
                 FreeHeldFlat(server, ref qpack, ref qpackRented, ref bodyBytes, ref bodyRented);
             if (connection != null)
                 ReleaseFlatOrigin(server, connection, closeConnection);
-            link.Dispose();
+            await link.DisposeAsync().ConfigureAwait(false);
             if (cts != null && streamState != null
                 && Interlocked.CompareExchange(ref streamState.FinalizedFlag, 1, 0) == 0)
             {
                 try
                 {
                     if (!cts.IsCancellationRequested)
-                        cts.Cancel();
+                        await cts.CancelAsync().ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException)
                 {

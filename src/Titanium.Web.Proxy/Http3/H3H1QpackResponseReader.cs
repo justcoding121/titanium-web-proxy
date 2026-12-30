@@ -19,6 +19,14 @@ internal static class H3H1QpackResponseReader
     private const string KeepAliveHeaderName = "keep-alive";
     private const string ProxyConnectionHeaderName = "proxy-connection";
     private const string UpgradeHeaderName = "upgrade";
+    private const string ContentLengthHeaderName = "content-length";
+
+    private struct ReadState
+    {
+        public long ContentLength;
+        public bool IsChunked;
+        public bool ConnectionClose;
+    }
 
     internal readonly struct Result
     {
@@ -43,10 +51,8 @@ internal static class H3H1QpackResponseReader
     internal static bool TryReadBuffered(HttpStream reader, int statusCode, QpackContext? qpackContext, out Result? result)
     {
         using var builder = QpackEncoder.RentResponseBlockBuilder(statusCode, qpackContext);
-        long contentLength = -1;
-        var isChunked = false;
-        var connectionClose = false;
-        if (!TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
+        var state = new ReadState { ContentLength = -1 };
+        if (!TryFinishFromBuffer(reader, builder, ref state,
                 alsoPopulate: null, responsePatch: default, used: null, out result))
         {
             result = null;
@@ -65,18 +71,16 @@ internal static class H3H1QpackResponseReader
         HeaderWirePatch responsePatch = default)
     {
         using var builder = QpackEncoder.RentResponseBlockBuilder(statusCode, qpackContext);
-        long contentLength = -1;
-        var isChunked = false;
-        var connectionClose = false;
+        var state = new ReadState { ContentLength = -1 };
         var used = responsePatch.Count == 0 ? null : new bool[responsePatch.Count];
 
-        if (TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
+        if (TryFinishFromBuffer(reader, builder, ref state,
                 alsoPopulate, responsePatch, used, out var buffered))
             return buffered;
 
         while (true)
         {
-            if (TryFinishFromBuffer(reader, builder, ref contentLength, ref isChunked, ref connectionClose,
+            if (TryFinishFromBuffer(reader, builder, ref state,
                     alsoPopulate, responsePatch, used, out buffered))
                 return buffered;
 
@@ -89,24 +93,21 @@ internal static class H3H1QpackResponseReader
                 continue;
 
             if (reader.Available == 0)
-                return Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
+                return Finish(builder, in state, responsePatch, used);
 
             var (tmpLine, cancelled) = await reader.ReadLineWithResultAsync(cancellationToken);
             if (cancelled)
                 return null;
             if (string.IsNullOrEmpty(tmpLine))
-                return Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
-            ConsumeLine(tmpLine, builder, ref contentLength, ref isChunked, ref connectionClose,
-                alsoPopulate, responsePatch, used);
+                return Finish(builder, in state, responsePatch, used);
+            ConsumeLine(tmpLine, builder, ref state, alsoPopulate, responsePatch, used);
         }
     }
 
     private static bool TryFinishFromBuffer(
         HttpStream reader,
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        ref long contentLength,
-        ref bool isChunked,
-        ref bool connectionClose,
+        ref ReadState state,
         HeaderCollection? alsoPopulate,
         HeaderWirePatch responsePatch,
         bool[]? used,
@@ -116,12 +117,11 @@ internal static class H3H1QpackResponseReader
         {
             if (emptyLine)
             {
-                result = Finish(builder, contentLength, isChunked, connectionClose, responsePatch, used);
+                result = Finish(builder, in state, responsePatch, used);
                 return true;
             }
 
-            ConsumeLine(lineBytes, builder, ref contentLength, ref isChunked, ref connectionClose,
-                alsoPopulate, responsePatch, used);
+            ConsumeLine(lineBytes, builder, ref state, alsoPopulate, responsePatch, used);
         }
 
         result = null;
@@ -130,9 +130,7 @@ internal static class H3H1QpackResponseReader
 
     private static Result Finish(
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        long contentLength,
-        bool isChunked,
-        bool connectionClose,
+        in ReadState state,
         in HeaderWirePatch responsePatch,
         bool[]? used)
     {
@@ -144,18 +142,16 @@ internal static class H3H1QpackResponseReader
             QpackHeaders = pooled.Buffer,
             QpackLength = pooled.Length,
             QpackRented = true,
-            ContentLength = contentLength,
-            IsChunked = isChunked,
-            ConnectionClose = connectionClose
+            ContentLength = state.ContentLength,
+            IsChunked = state.IsChunked,
+            ConnectionClose = state.ConnectionClose
         };
     }
 
     private static void ConsumeLine(
         ReadOnlySpan<byte> tmpLine,
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        ref long contentLength,
-        ref bool isChunked,
-        ref bool connectionClose,
+        ref ReadState state,
         HeaderCollection? alsoPopulate,
         in HeaderWirePatch responsePatch,
         bool[]? used)
@@ -171,22 +167,22 @@ internal static class H3H1QpackResponseReader
         if (lowerName is ConnectionHeaderName or KeepAliveHeaderName or ProxyConnectionHeaderName or UpgradeHeaderName)
         {
             if (lowerName == ConnectionHeaderName && AsciiEqualsIgnoreCase(valueSpan, "close"))
-                connectionClose = true;
+                state.ConnectionClose = true;
             return;
         }
 
         if (lowerName == "transfer-encoding")
         {
             if (AsciiContainsIgnoreCase(valueSpan, "chunked"))
-                isChunked = true;
+                state.IsChunked = true;
             return; // hop-by-hop — omit from QPACK
         }
 
-        if (lowerName == "content-length"
+        if (lowerName == ContentLengthHeaderName
             && Utf8Parser.TryParse(valueSpan, out long cl, out _) && cl >= 0)
-            contentLength = cl;
+            state.ContentLength = cl;
 
-        if (used != null && TryApplyResponsePatch(responsePatch, used, lowerName, valueSpan, builder, ref contentLength))
+        if (used != null && TryApplyResponsePatch(responsePatch, used, lowerName, valueSpan, builder, ref state))
             return;
 
         builder.AddHeader(lowerName, valueSpan);
@@ -200,9 +196,7 @@ internal static class H3H1QpackResponseReader
     private static void ConsumeLine(
         string tmpLine,
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        ref long contentLength,
-        ref bool isChunked,
-        ref bool connectionClose,
+        ref ReadState state,
         HeaderCollection? alsoPopulate,
         in HeaderWirePatch responsePatch,
         bool[]? used)
@@ -219,24 +213,24 @@ internal static class H3H1QpackResponseReader
         {
             if (lowerName == ConnectionHeaderName
                 && valueSpan.Equals("close", StringComparison.OrdinalIgnoreCase))
-                connectionClose = true;
+                state.ConnectionClose = true;
             return;
         }
 
         if (lowerName == "transfer-encoding")
         {
             if (valueSpan.Contains("chunked", StringComparison.OrdinalIgnoreCase))
-                isChunked = true;
+                state.IsChunked = true;
             return;
         }
 
-        if (lowerName == "content-length"
+        if (lowerName == ContentLengthHeaderName
             && long.TryParse(valueSpan, out var cl) && cl >= 0)
-            contentLength = cl;
+            state.ContentLength = cl;
 
         var value = valueSpan.ToString();
         if (used != null
-            && TryApplyResponsePatch(responsePatch, used, lowerName, value, builder, ref contentLength))
+            && TryApplyResponsePatch(responsePatch, used, lowerName, value, builder, ref state))
             return;
 
         builder.AddHeader(lowerName, value);
@@ -249,7 +243,7 @@ internal static class H3H1QpackResponseReader
         string lowerName,
         ReadOnlySpan<byte> value,
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        ref long contentLength)
+        ref ReadState state)
     {
         for (var i = 0; i < patch.Count && i < used.Length; i++)
         {
@@ -266,7 +260,7 @@ internal static class H3H1QpackResponseReader
                 if (!string.IsNullOrEmpty(op.Value))
                 {
                     builder.AddHeader(lowerName, op.Value);
-                    NotePatchedLength(lowerName, op.Value, ref contentLength);
+                    NotePatchedLength(lowerName, op.Value, ref state);
                 }
 
                 return true;
@@ -287,7 +281,7 @@ internal static class H3H1QpackResponseReader
         string lowerName,
         string value,
         Titanium.Http3.QpackEncoder.ResponseBlockBuilder builder,
-        ref long contentLength)
+        ref ReadState state)
     {
         for (var i = 0; i < patch.Count && i < used.Length; i++)
         {
@@ -304,7 +298,7 @@ internal static class H3H1QpackResponseReader
                 if (!string.IsNullOrEmpty(op.Value))
                 {
                     builder.AddHeader(lowerName, op.Value);
-                    NotePatchedLength(lowerName, op.Value, ref contentLength);
+                    NotePatchedLength(lowerName, op.Value, ref state);
                 }
 
                 return true;
@@ -336,12 +330,12 @@ internal static class H3H1QpackResponseReader
         }
     }
 
-    private static void NotePatchedLength(string name, string value, ref long contentLength)
+    private static void NotePatchedLength(string name, string value, ref ReadState state)
     {
-        if (!string.Equals(name, "content-length", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(name, ContentLengthHeaderName, StringComparison.OrdinalIgnoreCase))
             return;
         if (long.TryParse(value, out var parsed) && parsed >= 0)
-            contentLength = parsed;
+            state.ContentLength = parsed;
     }
 
     private static string LowerAsciiName(ReadOnlySpan<byte> name)
@@ -378,7 +372,7 @@ internal static class H3H1QpackResponseReader
         // Title-Case KnownHeaders → lowercase QPACK (interned).
         if (ReferenceEquals(known, KnownHeaders.ContentLength)
             || ReferenceEquals(known, KnownHeaders.ContentLengthHttp2))
-            return "content-length";
+            return ContentLengthHeaderName;
         if (ReferenceEquals(known, KnownHeaders.ContentType))
             return "content-type";
         if (ReferenceEquals(known, KnownHeaders.Date))
