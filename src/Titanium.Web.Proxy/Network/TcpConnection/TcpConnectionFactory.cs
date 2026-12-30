@@ -21,6 +21,7 @@ using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
+using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Upstream;
@@ -2445,7 +2446,8 @@ internal partial class TcpConnectionFactory : IDisposable
             !connection.Http2SessionStarted;
         // A shard-pinned origin socket belongs to one loop-affine client connection's shard; pooling it would
         // hand that socket to another client connection on a different shard and break single-shard affinity.
-        bool shardPinnedOrigin = connection.Stream.TransportStream is LinuxEpollStream { IsShardPinned: true };
+        bool shardPinnedOrigin = connection.Stream.TransportStream is LinuxEpollStream { IsShardPinned: true }
+            or H2H1LoopOriginStream;
         return Server.EnableConnectionPool
             && !connection.IsWinAuthenticated
             && !connection.IsAuthenticationPinned

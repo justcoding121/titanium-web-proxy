@@ -245,6 +245,7 @@ internal static partial class LinuxEpollEngine
         /// <summary>1 while the fd is in the shard's epoll set, 0 after a hangup edge removed it.</summary>
         private int _watched = 1;
         private Action? _readReadyCallback;
+        private Action? _writeReadyCallback;
 
         /// <summary>The reactor shard index that owns this registration, or -1 for a scripted test registration.</summary>
         internal int ShardIndex => _shardIndex;
@@ -422,6 +423,7 @@ internal static partial class LinuxEpollEngine
             WaitOp? readOp = null;
             WaitOp? writeOp = null;
             Action? readReady = null;
+            Action? writeReady = null;
             bool direct = false;
             lock (_gate)
             {
@@ -447,6 +449,8 @@ internal static partial class LinuxEpollEngine
                     _writable = true;
                     writeOp = _writeWaiter;
                     _writeWaiter = null;
+                    if (writeOp == null)
+                        writeReady = _writeReadyCallback;
                 }
             }
 
@@ -456,6 +460,7 @@ internal static partial class LinuxEpollEngine
             _reads.FinishIf(direct, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe);
             readReady?.Invoke();
             writeOp?.Succeed();
+            writeReady?.Invoke();
             // EPOLLHUP and EPOLLERR stay level-triggered even with EPOLLET. Drop the fd so a closed
             // socket cannot spin the reactor; the next park re-arms it if recv shows it is still open.
             if (hangupOnly && Interlocked.CompareExchange(ref _watched, 0, 1) == 1)
@@ -473,6 +478,17 @@ internal static partial class LinuxEpollEngine
         {
             lock (_gate)
                 _readReadyCallback = callback;
+        }
+
+        /// <summary>
+        ///     Installs a callback invoked on this registration's reactor shard when a write edge arrives and
+        ///     no async write waiter is parked. The origin-loop writer uses this to turn EPOLLOUT into a shard
+        ///     turn. Pass <see langword="null" /> to clear it.
+        /// </summary>
+        internal void SetWriteReadyCallback(Action? callback)
+        {
+            lock (_gate)
+                _writeReadyCallback = callback;
         }
 
         /// <summary>

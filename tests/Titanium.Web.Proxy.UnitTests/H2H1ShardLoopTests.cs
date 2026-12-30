@@ -638,6 +638,104 @@ public sealed class H2H1ShardLoopTests
         Assert.AreEqual(0, loop.BufferedInboundBytes);
     }
 
+    [TestMethod]
+    public async Task OriginLoop_RequestWrite_CompletesOnTheShardTurnWithoutTouchingRawTransport()
+    {
+        var sink = new ScriptedOriginSink();
+        using var loop = new H2H1OriginLoop(sink);
+        var inner = new ThrowingStream();
+        var facade = new H2H1LoopOriginStream(inner, loop);
+        byte[] request = "GET / HTTP/1.1\r\nHost: origin.test\r\n\r\n"u8.ToArray();
+
+        var write = facade.WriteAsync(request, CancellationToken.None);
+        Assert.IsFalse(write.IsCompleted, "origin write must wait for the shard turn, not run inline");
+        bool continuedInTurn = false;
+        var observed = ObserveWrite(write, () => sink.InTurn, value => continuedInTurn = value);
+
+        sink.RunNextPosted();
+        await observed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsTrue(continuedInTurn, "write continuation must resume inline on the shard turn");
+        CollectionAssert.AreEqual(request, sink.Written.ToArray());
+        Assert.AreEqual(0, inner.WriteCalls, "raw transport write must not run off the shard turn");
+        Assert.IsTrue(sink.WriteTurnCount > 0);
+    }
+
+    [TestMethod]
+    public async Task OriginLoop_ResponseRead_CompletesOnTheShardTurnAndRepostsOnReadEdge()
+    {
+        var sink = new ScriptedOriginSink();
+        using var loop = new H2H1OriginLoop(sink);
+        var inner = new ThrowingStream();
+        var facade = new H2H1LoopOriginStream(inner, loop);
+        byte[] response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        sink.EnqueueWouldBlock();
+        sink.EnqueueRead(response);
+        var buffer = new byte[response.Length];
+
+        var read = facade.ReadAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted);
+        sink.RunNextPosted();
+        Assert.IsFalse(read.IsCompleted, "wouldBlock must park until the epoll read edge arrives");
+        Assert.IsNotNull(sink.ReadReadyCallback, "origin loop must install a read-edge callback");
+
+        bool continuedInTurn = false;
+        var observed = ObserveRead(read, () => sink.InTurn, value => continuedInTurn = value);
+        sink.RaiseReadReady();
+        sink.RunNextPosted();
+        int count = await observed.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsTrue(continuedInTurn, "read continuation must resume inline on the shard turn");
+        Assert.AreEqual(response.Length, count);
+        CollectionAssert.AreEqual(response, buffer);
+        Assert.AreEqual(0, inner.ReadCalls, "raw transport read must not run off the shard turn");
+    }
+
+    [TestMethod]
+    public async Task OriginLoop_WriteWouldBlock_RepostsOnWriteEdgeUntilComplete()
+    {
+        var sink = new ScriptedOriginSink { MaxPerWrite = 5, BlockFirstWrite = true };
+        using var loop = new H2H1OriginLoop(sink);
+        byte[] request = "PUT /upload HTTP/1.1\r\nContent-Length: 12\r\n\r\n0123456789ab"u8.ToArray();
+
+        var write = loop.WriteAsync(request, CancellationToken.None);
+        sink.RunNextPosted();
+        Assert.IsFalse(write.IsCompleted, "a wouldBlock send parks until the write edge");
+
+        int guard = 0;
+        while (!write.IsCompleted && guard++ < 8)
+        {
+            sink.RaiseWriteReady();
+            sink.RunNextPosted();
+        }
+
+        await write.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        CollectionAssert.AreEqual(request, sink.Written.ToArray());
+        Assert.IsTrue(guard <= 8, "partial writes must complete through re-posted shard turns");
+        Assert.IsTrue(sink.WriteTurnCount > 1);
+    }
+
+    [TestMethod]
+    public void OriginStream_TryWrap_RejectsNonPinnedTransport()
+    {
+        var inner = new ThrowingStream();
+        Assert.IsFalse(H2H1LoopOriginStream.TryWrap(inner, out _, out var loop));
+        Assert.IsNull(loop);
+    }
+
+    private static async Task ObserveWrite(ValueTask pending, Func<bool> inTurn, Action<bool> record)
+    {
+        await pending;
+        record(inTurn());
+    }
+
+    private static async Task<int> ObserveRead(ValueTask<int> pending, Func<bool> inTurn, Action<bool> record)
+    {
+        int value = await pending;
+        record(inTurn());
+        return value;
+    }
+
     private static byte[] WindowUpdateFrame(int streamId, int increment)
     {
         var frame = new byte[13];
@@ -793,6 +891,153 @@ public sealed class H2H1ShardLoopTests
             for (int i = 0; i < plaintext.Length; i++)
                 destination[i] = (byte)(plaintext[i] ^ 0xFF);
             return plaintext.Length;
+        }
+    }
+
+    private sealed class ScriptedOriginSink : IH2H1LoopOriginSink
+    {
+        private readonly Queue<OriginRead> _reads = new();
+        private bool _blockFirstWrite;
+        internal List<byte> Written { get; } = new();
+        internal int MaxPerWrite { get; init; } = int.MaxValue;
+        internal bool BlockFirstWrite
+        {
+            get => _blockFirstWrite;
+            init => _blockFirstWrite = value;
+        }
+        internal int WriteTurnCount { get; private set; }
+        internal bool InTurn { get; private set; }
+        internal Action? ReadReadyCallback { get; private set; }
+        internal Action? WriteReadyCallback { get; private set; }
+        private readonly List<Action> _posted = new();
+
+        internal void EnqueueRead(byte[] data) => _reads.Enqueue(new OriginRead { Data = data });
+        internal void EnqueueWouldBlock() => _reads.Enqueue(new OriginRead { WouldBlock = true });
+        internal void EnqueueEof() => _reads.Enqueue(new OriginRead { Eof = true });
+        internal void EnqueueError(Exception error) => _reads.Enqueue(new OriginRead { Error = error });
+
+        internal void RaiseReadReady() => ReadReadyCallback?.Invoke();
+        internal void RaiseWriteReady() => WriteReadyCallback?.Invoke();
+
+        internal void RunNextPosted()
+        {
+            Assert.IsTrue(_posted.Count > 0, "expected a posted shard turn");
+            Action work = _posted[0];
+            _posted.RemoveAt(0);
+            InTurn = true;
+            try
+            {
+                work();
+            }
+            finally
+            {
+                InTurn = false;
+            }
+        }
+
+        public bool TryPost(Action work)
+        {
+            _posted.Add(work);
+            return true;
+        }
+
+        public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+            out Exception? error)
+        {
+            count = 0;
+            wouldBlock = false;
+            eof = false;
+            error = null;
+            if (_reads.Count == 0)
+            {
+                wouldBlock = true;
+                return true;
+            }
+
+            OriginRead next = _reads.Dequeue();
+            if (next.Error != null)
+            {
+                error = next.Error;
+                return true;
+            }
+
+            if (next.WouldBlock)
+            {
+                wouldBlock = true;
+                return true;
+            }
+
+            if (next.Eof)
+            {
+                eof = true;
+                return true;
+            }
+
+            count = Math.Min(next.Data!.Length, destination.Length);
+            next.Data.AsSpan(0, count).CopyTo(destination);
+            return true;
+        }
+
+        public bool TryWriteNonBlocking(ReadOnlySpan<byte> buffer, out int count, out bool wouldBlock,
+            out Exception? error)
+        {
+            count = 0;
+            wouldBlock = false;
+            error = null;
+            WriteTurnCount++;
+            if (_blockFirstWrite)
+            {
+                _blockFirstWrite = false;
+                wouldBlock = true;
+                return true;
+            }
+
+            count = Math.Min(buffer.Length, MaxPerWrite);
+            for (int i = 0; i < count; i++)
+                Written.Add(buffer[i]);
+            return true;
+        }
+
+        public void SetReadReadyCallback(Action? callback) => ReadReadyCallback = callback;
+
+        public void SetWriteReadyCallback(Action? callback) => WriteReadyCallback = callback;
+
+        private sealed class OriginRead
+        {
+            internal byte[]? Data { get; init; }
+            internal bool WouldBlock { get; init; }
+            internal bool Eof { get; init; }
+            internal Exception? Error { get; init; }
+        }
+    }
+
+    private sealed class ThrowingStream : Stream
+    {
+        internal int ReadCalls { get; private set; }
+        internal int WriteCalls { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidOperationException("raw read");
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new InvalidOperationException("raw write");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ReadCalls++;
+            throw new InvalidOperationException("raw read must not run off the shard turn");
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteCalls++;
+            throw new InvalidOperationException("raw write must not run off the shard turn");
         }
     }
 }

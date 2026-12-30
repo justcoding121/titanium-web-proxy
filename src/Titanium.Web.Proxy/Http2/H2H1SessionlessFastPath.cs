@@ -380,6 +380,7 @@ internal static partial class H2H1SessionlessFastPath
                     skipRead = resumeBuffered;
                     resumeOrigin = null;
                     resumeBuffered = false;
+                    PrepareLoopOrigin(connectionState, context, origin);
                 }
                 else
                 {
@@ -391,6 +392,8 @@ internal static partial class H2H1SessionlessFastPath
                             ?? throw new IOException("HTTP/1 origin connection was not established.");
                         RememberPoolKey(context, work.Target, origin);
                     }
+
+                    PrepareLoopOrigin(connectionState, context, origin);
                 }
 
                 var stale = false;
@@ -1452,9 +1455,24 @@ internal static partial class H2H1SessionlessFastPath
         return false;
     }
 
+    private static void PrepareLoopOrigin(
+        Http2ConnectionState connectionState,
+        H2H1BridgeContext context,
+        TcpServerConnection origin)
+    {
+        if (context.LoopShardIndex < 0 || connectionState.ShardLoop == null)
+            return;
+        if (origin.Stream.Transport is not LinuxEpollStream)
+            return;
+        if (H2H1LoopOriginStream.TryWrap(origin.Stream.Transport, out Stream wrapped, out _))
+            origin.Stream.AdoptTransport(wrapped);
+    }
+
     private static TcpServerConnection? TryRent(H2H1BridgeContext context, in Target target, bool noCache)
     {
-        if (noCache)
+        // A loop-affine connection must use an origin socket pinned to its own shard, so pooled (unpinned)
+        // keep-alive sockets are never handed to it; the dial path pins the origin instead.
+        if (noCache || context.LoopShardIndex >= 0)
             return null;
 
         var server = context.Server;
