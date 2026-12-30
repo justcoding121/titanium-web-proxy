@@ -90,13 +90,13 @@ internal static class H2H1HpackResponseReader
 
         if (origin.UnreadCount >= length)
         {
-            var rented = ArrayPool<byte>.Shared.Rent(length);
+            var rented = Http2WireBufferPool.Shared.Rent(length);
             origin.UnreadSpan.Slice(0, length).CopyTo(rented);
             origin.ConsumeUnread(length);
             return new BodyCapture { Complete = true, Buffer = rented, Length = length, Pooled = true };
         }
 
-        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        var buffer = Http2WireBufferPool.Shared.Rent(length);
         var filled = 0;
         var already = Math.Min(origin.UnreadCount, length);
         if (already > 0)
@@ -112,7 +112,7 @@ internal static class H2H1HpackResponseReader
                 .ConfigureAwait(false);
             if (n == 0)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                Http2WireBufferPool.Shared.Return(buffer);
                 return default;
             }
 
@@ -125,13 +125,13 @@ internal static class H2H1HpackResponseReader
     internal static void ReturnBody(in BodyCapture capture)
     {
         if (capture.Pooled && capture.Buffer != null)
-            ArrayPool<byte>.Shared.Return(capture.Buffer);
+            Http2WireBufferPool.Shared.Return(capture.Buffer);
     }
 
     internal static void ReturnHpack(in HeaderRead read)
     {
         if (read.Hpack != null)
-            ArrayPool<byte>.Shared.Return(read.Hpack);
+            Http2WireBufferPool.Shared.Return(read.Hpack);
     }
 
     internal enum InlineKind : byte
@@ -204,7 +204,7 @@ internal static class H2H1HpackResponseReader
             return ParseKind.NeedMore;
 
         var size = Math.Max(256, window.Length + 128);
-        var buffer = ArrayPool<byte>.Shared.Rent(size);
+        var buffer = Http2WireBufferPool.Shared.Rent(size);
         while (true)
         {
             var writer = new SpanBlockWriter(buffer, 0, buffer.Length);
@@ -212,15 +212,15 @@ internal static class H2H1HpackResponseReader
                 out var contentLength, out var isInterim, out var isChunked, out var connectionClose, out var error);
             if (kind == ParseKind.Overflow || writer.Overflow)
             {
-                var bigger = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
-                ArrayPool<byte>.Shared.Return(buffer);
+                var bigger = Http2WireBufferPool.Shared.Rent(buffer.Length * 2);
+                Http2WireBufferPool.Shared.Return(buffer);
                 buffer = bigger;
                 continue;
             }
 
             if (kind != ParseKind.Ok)
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                Http2WireBufferPool.Shared.Return(buffer);
                 if (kind == ParseKind.Error)
                     read = Error(error ?? "HTTP/1 origin response was not usable.");
                 return kind;

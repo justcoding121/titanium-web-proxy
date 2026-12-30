@@ -285,7 +285,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     private void ReturnRent(byte[] rented)
     {
-        ArrayPool<byte>.Shared.Return(rented);
+        Http2WireBufferPool.Shared.Return(rented);
         Interlocked.Increment(ref rentReturns);
     }
 
@@ -296,7 +296,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     public void EnqueueCopiedPair(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second, bool flushImmediately = false)
     {
         var length = first.Length + second.Length;
-        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+        var rented = Http2WireBufferPool.Shared.Rent(Math.Max(length, 1));
         first.CopyTo(rented);
         second.CopyTo(rented.AsSpan(first.Length));
         EnqueueRented(rented, length, flushImmediately);
@@ -338,7 +338,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private async ValueTask EnqueueCopyAsync(ReadOnlyMemory<byte> framed, bool flush,
         CancellationToken cancellationToken)
     {
-        var copy = ArrayPool<byte>.Shared.Rent(framed.Length);
+        var copy = Http2WireBufferPool.Shared.Rent(framed.Length);
         framed.Span.CopyTo(copy);
 
         bool queued;
@@ -632,7 +632,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private async ValueTask WriteFlattenedAsync(FrameItem[] items, int count, int total,
         CancellationToken cancellationToken)
     {
-        var coalesced = ArrayPool<byte>.Shared.Rent(total);
+        var coalesced = Http2WireBufferPool.Shared.Rent(total);
         try
         {
             var pos = 0;

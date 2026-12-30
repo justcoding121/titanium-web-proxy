@@ -1289,7 +1289,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                                         // return stream credit until the consumer reads. Connection credit stays
                                         // on receipt so one slow stream cannot shrink the connection window.
                                         withholdStreamCredit = true;
-                                        rented = ArrayPool<byte>.Shared.Rent(length);
+                                        rented = Http2WireBufferPool.Shared.Rent(length);
                                         payloadSpan.CopyTo(rented);
                                         intake.Advance(length);
                                         var bodyData = StripDataFramingMemory(rented, length, flags);
@@ -1346,7 +1346,7 @@ internal sealed partial class Http2OriginConnection : IDisposable
                             finally
                             {
                                 if (rented != null)
-                                    ArrayPool<byte>.Shared.Return(rented);
+                                    Http2WireBufferPool.Shared.Return(rented);
                             }
 
                             if (withholdStreamCredit)
