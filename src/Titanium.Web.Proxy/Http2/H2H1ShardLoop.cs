@@ -288,6 +288,31 @@ internal interface IH2H1LoopTlsCodec
     int Encrypt(ReadOnlySpan<byte> plaintext, Span<byte> destination);
 }
 
+/// <summary>Loop-local TLS record codec that also decrypts inbound ciphertext records on the shard turn.</summary>
+internal interface IH2H1LoopTlsInbound
+{
+    /// <summary>Free ciphertext buffer space for the next non-blocking socket read.</summary>
+    Span<byte> GetCipherWriteSpan();
+
+    /// <summary>Commits ciphertext bytes read from the socket into the decoder buffer.</summary>
+    void CommitCipher(int count);
+
+    /// <summary>
+    ///     Decrypts complete buffered records into <paramref name="destination" />. Returns the plaintext bytes
+    ///     written; <paramref name="error" /> is set on a TLS record failure.
+    /// </summary>
+    int DecryptInto(Span<byte> destination, out Exception? error);
+}
+
+/// <summary>Loop-local TLS control-record support, such as answering a KeyUpdate request.</summary>
+internal interface IH2H1LoopTlsControl
+{
+    bool HasPendingControl { get; }
+
+    /// <summary>Seals the pending control record into <paramref name="destination" /> and applies any key rotation.</summary>
+    int SealPendingControl(Span<byte> destination);
+}
+
 /// <summary>
 ///     Connection-affine H2-to-H1 turn state machine state for one admitted connection. It owns the loop-local
 ///     writer queue and the deferred grant list: frames appended by the async frame reader are flushed on the
@@ -303,6 +328,8 @@ internal sealed class H2H1ShardLoop : IDisposable
     private readonly H2H1LoopWriterQueue _frames;
     private readonly IH2H1LoopClientSink _sink;
     private readonly IH2H1LoopTlsCodec? _tls;
+    private readonly IH2H1LoopTlsInbound? _tlsInbound;
+    private readonly IH2H1LoopTlsControl? _tlsControl;
     private readonly Http2WireBufferPool _wirePool = Http2WireBufferPool.Shared;
     private readonly H2H1TurnReadyList<Action> _grants = new();
     private readonly System.Threading.Lock _grantGate = new();
@@ -343,6 +370,8 @@ internal sealed class H2H1ShardLoop : IDisposable
         ArgumentNullException.ThrowIfNull(sink);
         _sink = sink;
         _tls = tls;
+        _tlsInbound = tls as IH2H1LoopTlsInbound;
+        _tlsControl = tls as IH2H1LoopTlsControl;
         _frames = frames ?? new H2H1LoopWriterQueue(Http2WireBufferPool.Shared);
         _sink.SetReadReadyCallback(ScheduleInboundRead);
     }
@@ -435,6 +464,88 @@ internal sealed class H2H1ShardLoop : IDisposable
             if (_inboundEnd == _inbound.Length)
                 break;
 
+            if (_tlsInbound is { } tlsInbound)
+            {
+                int produced = DecryptTlsInbound(tlsInbound, out Exception? decryptError);
+                if (decryptError != null)
+                {
+                    CompletePendingRead(0, decryptError);
+                    return;
+                }
+
+                if (produced > 0)
+                {
+                    RunInboundReadyPhase();
+                    if (HasDeliverable)
+                    {
+                        CompletePendingRead(CopyInboundOut(_pendingRead.Span), null);
+                        RunGrantPhase();
+                        _ = FlushAsync();
+                        return;
+                    }
+                }
+
+                if (_inboundEnd == _inbound.Length)
+                    break;
+
+                Span<byte> cipherSpan = tlsInbound.GetCipherWriteSpan();
+                if (cipherSpan.IsEmpty)
+                    break;
+                if (!_sink.TryReadNonBlocking(cipherSpan, out int cipherCount, out bool cipherWouldBlock,
+                        out bool cipherEof, out Exception? cipherError))
+                {
+                    CompletePendingRead(0, new IOException("The client leg does not support loop-affine intake."));
+                    return;
+                }
+
+                if (cipherError != null)
+                {
+                    CompletePendingRead(0, cipherError);
+                    return;
+                }
+
+                if (cipherCount > 0)
+                {
+                    tlsInbound.CommitCipher(cipherCount);
+                    int delivered = DecryptTlsInbound(tlsInbound, out decryptError);
+                    if (decryptError != null)
+                    {
+                        CompletePendingRead(0, decryptError);
+                        return;
+                    }
+
+                    if (delivered > 0)
+                    {
+                        RunInboundReadyPhase();
+                        if (HasDeliverable)
+                        {
+                            CompletePendingRead(CopyInboundOut(_pendingRead.Span), null);
+                            RunGrantPhase();
+                            _ = FlushAsync();
+                            return;
+                        }
+                    }
+
+                    if (cipherWouldBlock)
+                        break;
+                    continue;
+                }
+
+                if (cipherEof)
+                {
+                    CompletePendingRead(0, null);
+                    return;
+                }
+
+                if (!cipherWouldBlock)
+                {
+                    CompletePendingRead(0, null);
+                    return;
+                }
+
+                break;
+            }
+
             if (!_sink.TryReadNonBlocking(_inbound.AsSpan(_inboundEnd), out int count, out bool wouldBlock,
                     out bool eof, out Exception? error))
             {
@@ -483,6 +594,27 @@ internal sealed class H2H1ShardLoop : IDisposable
             break;
             // wouldBlock: the epoll read-edge callback re-schedules this turn when bytes arrive.
         }
+    }
+
+    private int DecryptTlsInbound(IH2H1LoopTlsInbound tlsInbound, out Exception? error)
+    {
+        error = null;
+        int total = 0;
+        while (_inboundEnd < _inbound.Length)
+        {
+            int written = tlsInbound.DecryptInto(_inbound.AsSpan(_inboundEnd), out error);
+            if (error != null)
+                return total;
+            if (written <= 0)
+                break;
+            _inboundEnd += written;
+            _inboundReady.Add(written);
+            if (_rawFrameRemaining == 0)
+                ParseInboundFrames();
+            total += written;
+        }
+
+        return total;
     }
 
     private void CompactInbound()
@@ -807,6 +939,16 @@ internal sealed class H2H1ShardLoop : IDisposable
                         _cipherLength = 0;
                     }
 
+                    if (_tlsControl is { HasPendingControl: true } control)
+                    {
+                        int controlLength = control.SealPendingControl(_cipher);
+                        if (controlLength <= 0)
+                            return;
+                        _cipherSent = 0;
+                        _cipherLength = controlLength;
+                        continue;
+                    }
+
                     if (_frames.PendingBytes == 0)
                         return;
 
@@ -865,6 +1007,7 @@ internal sealed class H2H1ShardLoop : IDisposable
         _inboundEnd = 0;
         _rawFrameRemaining = 0;
         _frames.ReturnAll();
+        (_tls as IDisposable)?.Dispose();
     }
 
     /// <summary>Single-slot pooled value-task source for the one parked loop-affine inbound read.</summary>
@@ -940,15 +1083,30 @@ internal sealed class H2H1LoopClientStream : Stream
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+    public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
-    public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.IsEmpty)
+            return;
+        if (!_loop.TryEnqueueClientFrame(buffer))
+            throw new IOException("The loop-affine client writer queue rejected a direct write.");
+    }
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        => _inner.WriteAsync(buffer, cancellationToken);
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+        if (buffer.IsEmpty)
+            return default;
+        if (!_loop.TryEnqueueClientFrame(buffer.Span))
+            return ValueTask.FromException(new IOException(
+                "The loop-affine client writer queue rejected a direct write."));
+        return default;
+    }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+        => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
     protected override void Dispose(bool disposing)
     {

@@ -274,31 +274,48 @@ namespace Titanium.Web.Proxy.Http2
             H2H1ShardLoop? shardLoop = null;
             if (sessionlessH2H1 != null)
             {
-                var clientConnection = clientStream is HttpClientStream httpClientStream
-                    ? httpClientStream.Connection
-                    : null;
+                var httpClientStream = clientStream as HttpClientStream;
+                var clientConnection = httpClientStream?.Connection;
                 var descriptor = clientConnection?.ClientSocket is { } socket
                     ? (int)socket.Handle
                     : -1;
-                H2H1ShardAdmission.TryAdmit(
+                bool clientCleartext = clientConnection?.Http2CleartextClient == true;
+                bool tlsDetachable = !clientCleartext && clientTlsDetachable
+                    && H2H1ClientTlsHandoff.CanAdmit(httpClientStream);
+                if (H2H1ShardAdmission.TryAdmit(
                     connectionState,
                     sessionlessH2H1,
-                    clientCleartext: clientConnection?.Http2CleartextClient == true,
-                    clientTlsDetachable: clientTlsDetachable,
+                    clientCleartext: clientCleartext,
+                    clientTlsDetachable: tlsDetachable,
                     originCleartext: originCleartext,
                     clientDescriptor: descriptor,
                     linuxEpollEnabled: LinuxEpollEngine.IsEnabled,
-                    shardCount: LinuxEpollEngine.ReactorCount);
-
-                if (connectionState.LoopAffine
-                    && clientConnection?.Http2CleartextClient == true
-                    && clientStream is HttpClientStream { TransportStream: LinuxEpollStream epollClientStream })
+                    shardCount: LinuxEpollEngine.ReactorCount))
                 {
-                    var sink = new H2H1EpollClientSink(epollClientStream);
-                    if (sink.CanPost)
+                    if (clientCleartext
+                        && httpClientStream?.TransportStream is LinuxEpollStream epollClientStream)
                     {
-                        shardLoop = new H2H1ShardLoop(sink);
-                        connectionState.ShardLoop = shardLoop;
+                        var sink = new H2H1EpollClientSink(epollClientStream);
+                        if (sink.CanPost)
+                        {
+                            shardLoop = new H2H1ShardLoop(sink);
+                            connectionState.ShardLoop = shardLoop;
+                        }
+                    }
+                    else if (!clientCleartext && tlsDetachable)
+                    {
+                        shardLoop = await H2H1ClientTlsHandoff.TryAttachAsync(httpClientStream!)
+                            .ConfigureAwait(false);
+                        if (shardLoop != null)
+                        {
+                            connectionState.ShardLoop = shardLoop;
+                        }
+                        else
+                        {
+                            connectionState.LoopAffine = false;
+                            connectionState.LoopShardIndex = -1;
+                            sessionlessH2H1.LoopShardIndex = -1;
+                        }
                     }
                 }
             }
