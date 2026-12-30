@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.StreamExtended.BufferPool;
@@ -721,6 +724,208 @@ public sealed class H2H1ShardLoopTests
         var inner = new ThrowingStream();
         Assert.IsFalse(H2H1LoopOriginStream.TryWrap(inner, out _, out var loop));
         Assert.IsNull(loop);
+    }
+
+    [TestMethod]
+    public void LoopClientTls_EncryptsOutboundAndDecryptsInbound()
+    {
+        using var peerWrite = NewProtector(0x11);
+        using var peerRead = NewProtector(0x22);
+        var keys = new TlsTrafficKeys(NewProtector(0x11), NewProtector(0x22), isTls12: false,
+            TlsAeadSuite.Aes128Gcm);
+        using var codec = H2H1LoopClientTls.TryCreate(keys, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty);
+        Assert.IsNotNull(codec);
+
+        byte[] plaintext = "hello h2tls shard loop"u8.ToArray();
+        byte[] inboundCipher = new byte[128];
+        int cipherLength = peerWrite.Protect(23, plaintext, inboundCipher);
+        inboundCipher.AsSpan(0, cipherLength).CopyTo(codec.GetCipherWriteSpan());
+        codec.CommitCipher(cipherLength);
+
+        byte[] inboundPlain = new byte[plaintext.Length];
+        int read = codec.DecryptInto(inboundPlain, out Exception? error);
+        Assert.IsNull(error);
+        Assert.AreEqual(plaintext.Length, read);
+        CollectionAssert.AreEqual(plaintext, inboundPlain);
+
+        byte[] outboundCipher = new byte[128];
+        int outboundLength = codec.Encrypt(plaintext, outboundCipher);
+        var result = peerRead.TryUnprotect(outboundCipher.AsSpan(0, outboundLength));
+        Assert.IsTrue(result.Success);
+        Assert.AreEqual((byte)23, result.ContentType);
+        Assert.AreEqual(plaintext.Length, result.ContentLength);
+        CollectionAssert.AreEqual(plaintext,
+            outboundCipher.AsSpan(result.ContentOffset, result.ContentLength).ToArray());
+    }
+
+    [TestMethod]
+    public void LoopClientTls_ReplaysPlaintextAndCiphertextTailsBeforeFirstTurn()
+    {
+        using var peerWrite = NewProtector(0x11);
+        var keys = new TlsTrafficKeys(NewProtector(0x11), NewProtector(0x22), isTls12: false,
+            TlsAeadSuite.Aes128Gcm);
+        byte[] plainTail = new byte[] { 1, 2, 3 };
+        byte[] cipherPlain = new byte[] { 4, 5, 6, 7, 8 };
+        byte[] cipherTail = new byte[128];
+        int cipherLength = peerWrite.Protect(23, cipherPlain, cipherTail);
+        using var codec = H2H1LoopClientTls.TryCreate(keys, cipherTail.AsSpan(0, cipherLength), plainTail);
+        Assert.IsNotNull(codec);
+
+        byte[] destination = new byte[plainTail.Length + cipherPlain.Length];
+        int written = codec.DecryptInto(destination, out Exception? error);
+        Assert.IsNull(error);
+        Assert.AreEqual(destination.Length, written);
+        CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, destination);
+    }
+
+    [TestMethod]
+    public void LoopClientTls_PartialDecryptRetainsRecordRemainder()
+    {
+        using var peerWrite = NewProtector(0x11);
+        var keys = new TlsTrafficKeys(NewProtector(0x11), NewProtector(0x22), isTls12: false,
+            TlsAeadSuite.Aes128Gcm);
+        byte[] plaintext = new byte[300];
+        for (int i = 0; i < plaintext.Length; i++)
+            plaintext[i] = (byte)i;
+        byte[] cipher = new byte[400];
+        int cipherLength = peerWrite.Protect(23, plaintext, cipher);
+        using var codec = H2H1LoopClientTls.TryCreate(keys, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty);
+        Assert.IsNotNull(codec);
+        cipher.AsSpan(0, cipherLength).CopyTo(codec.GetCipherWriteSpan());
+        codec.CommitCipher(cipherLength);
+
+        byte[] first = new byte[100];
+        int firstRead = codec.DecryptInto(first, out Exception? error);
+        Assert.IsNull(error);
+        Assert.AreEqual(100, firstRead);
+        CollectionAssert.AreEqual(plaintext.AsSpan(0, 100).ToArray(), first);
+
+        byte[] rest = new byte[200];
+        int restRead = codec.DecryptInto(rest, out error);
+        Assert.IsNull(error);
+        Assert.AreEqual(200, restRead);
+        CollectionAssert.AreEqual(plaintext.AsSpan(100, 200).ToArray(), rest);
+    }
+
+    [TestMethod]
+    public void LoopClientTls_HandlesKeyUpdateAndAnswersUnderOldWriteKey()
+    {
+        const string secret = "0123456789abcdef0123456789abcdef";
+        using var peerWrite = NewProtector(0x11);
+        using var peerRead = NewProtector(0x22);
+        var clientRead = NewProtector(0x11);
+        var clientWrite = NewProtector(0x22);
+        byte[] secretBytes = System.Text.Encoding.ASCII.GetBytes(secret);
+        peerWrite.AttachKeyUpdateState(secretBytes, HashAlgorithmName.SHA256);
+        peerRead.AttachKeyUpdateState(secretBytes, HashAlgorithmName.SHA256);
+        clientRead.AttachKeyUpdateState(secretBytes, HashAlgorithmName.SHA256);
+        clientWrite.AttachKeyUpdateState(secretBytes, HashAlgorithmName.SHA256);
+        var keys = new TlsTrafficKeys(clientRead, clientWrite, isTls12: false, TlsAeadSuite.Aes128Gcm);
+        using var codec = H2H1LoopClientTls.TryCreate(keys, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty);
+        Assert.IsNotNull(codec);
+
+        byte[] keyUpdate = new byte[] { 24, 0, 0, 1, 1 };
+        byte[] record = new byte[128];
+        int recordLength = peerWrite.Protect(22, keyUpdate, record);
+        byte[] scratch = new byte[1];
+        record.AsSpan(0, recordLength).CopyTo(codec.GetCipherWriteSpan());
+        codec.CommitCipher(recordLength);
+        int decrypted = codec.DecryptInto(scratch, out Exception? error);
+        Assert.IsNull(error);
+        Assert.AreEqual(0, decrypted);
+        Assert.IsTrue(codec.HasPendingControl);
+        Assert.IsTrue(peerWrite.TryRotateKey());
+
+        byte[] response = new byte[128];
+        int responseLength = codec.SealPendingControl(response);
+        Assert.IsFalse(codec.HasPendingControl);
+        var responseResult = peerRead.TryUnprotect(response.AsSpan(0, responseLength));
+        Assert.IsTrue(responseResult.Success);
+        Assert.AreEqual((byte)22, responseResult.ContentType);
+        CollectionAssert.AreEqual(new byte[] { 24, 0, 0, 1, 0 },
+            response.AsSpan(responseResult.ContentOffset, responseResult.ContentLength).ToArray());
+        Assert.IsTrue(peerRead.TryRotateKey());
+
+        byte[] outboundPlain = new byte[] { 9, 8, 7 };
+        byte[] outboundCipher = new byte[128];
+        int outboundLength = codec.Encrypt(outboundPlain, outboundCipher);
+        var outboundResult = peerRead.TryUnprotect(outboundCipher.AsSpan(0, outboundLength));
+        Assert.IsTrue(outboundResult.Success);
+        CollectionAssert.AreEqual(outboundPlain,
+            outboundCipher.AsSpan(outboundResult.ContentOffset, outboundResult.ContentLength).ToArray());
+
+        byte[] inboundPlain = new byte[] { 6, 5, 4 };
+        int nextLength = peerWrite.Protect(23, inboundPlain, record);
+        record.AsSpan(0, nextLength).CopyTo(codec.GetCipherWriteSpan());
+        codec.CommitCipher(nextLength);
+        byte[] plainDestination = new byte[inboundPlain.Length];
+        int inboundRead = codec.DecryptInto(plainDestination, out error);
+        Assert.IsNull(error);
+        Assert.AreEqual(inboundPlain.Length, inboundRead);
+        CollectionAssert.AreEqual(inboundPlain, plainDestination);
+        Assert.AreEqual(0, codec.SealPendingControl(response), "no pending control returns zero");
+    }
+
+    [TestMethod]
+    public void LoopClientTls_TryCreate_RejectsInvalidKeysAndOversizedTails()
+    {
+        Assert.IsNull(H2H1LoopClientTls.TryCreate(default, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty));
+        using var read = NewProtector(0x11);
+        using var write = NewProtector(0x22);
+        var keys = new TlsTrafficKeys(read, write, isTls12: false, TlsAeadSuite.Aes128Gcm);
+        Assert.IsNull(H2H1LoopClientTls.TryCreate(keys,
+            new byte[H2H1LoopClientTls.CipherCapacity + 1], ReadOnlySpan<byte>.Empty));
+        Assert.IsNull(H2H1LoopClientTls.TryCreate(keys,
+            ReadOnlySpan<byte>.Empty, new byte[TlsRecordProtector.MaxPlaintext + 1]));
+    }
+
+    [TestMethod]
+    public async Task Loop_DecryptsInboundAndEncryptsOutboundOnShardTurnWithDetachedTls()
+    {
+        using var peerWrite = NewProtector(0x11);
+        using var peerRead = NewProtector(0x22);
+        var keys = new TlsTrafficKeys(NewProtector(0x11), NewProtector(0x22), isTls12: false,
+            TlsAeadSuite.Aes128Gcm);
+        var codec = H2H1LoopClientTls.TryCreate(keys, ReadOnlySpan<byte>.Empty, ReadOnlySpan<byte>.Empty);
+        Assert.IsNotNull(codec);
+        var sink = new ScriptedSink();
+        using var loop = new H2H1ShardLoop(sink, codec);
+
+        byte[] inboundFrame = SettingsFrame(false);
+        byte[] inboundCipher = new byte[128];
+        int inboundCipherLength = peerWrite.Protect(23, inboundFrame, inboundCipher);
+        sink.EnqueueRead(inboundCipher.AsSpan(0, inboundCipherLength).ToArray());
+
+        byte[] inboundPlain = new byte[inboundFrame.Length];
+        ValueTask<int> pending = loop.ReadClientAsync(inboundPlain, CancellationToken.None);
+        Assert.IsTrue(sink.PostedWork.Count > 0, "inbound read must schedule a shard turn");
+        sink.RunNextPosted();
+        int read = await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(inboundFrame.Length, read);
+        CollectionAssert.AreEqual(inboundFrame, inboundPlain);
+
+        byte[] outboundFrame = WindowUpdateFrame(1, 1024);
+        Assert.IsTrue(loop.TryEnqueueClientFrame(outboundFrame));
+        int guard = 0;
+        while (sink.PostedWork.Count > 0 && guard++ < 8)
+            sink.RunNextPosted();
+
+        byte[] written = sink.Written.ToArray();
+        var result = peerRead.TryUnprotect(written);
+        Assert.IsTrue(result.Success);
+        Assert.AreEqual((byte)23, result.ContentType);
+        CollectionAssert.AreEqual(outboundFrame,
+            written.AsSpan(result.ContentOffset, result.ContentLength).ToArray());
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    private static TlsRecordProtector NewProtector(byte fill)
+    {
+        var key = new byte[16];
+        var iv = new byte[12];
+        Array.Fill(key, fill);
+        Array.Fill(iv, (byte)(fill + 1));
+        return new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
     }
 
     private static async Task ObserveWrite(ValueTask pending, Func<bool> inTurn, Action<bool> record)
