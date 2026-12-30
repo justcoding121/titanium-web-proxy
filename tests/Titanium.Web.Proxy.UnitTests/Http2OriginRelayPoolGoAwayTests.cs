@@ -195,6 +195,117 @@ public class Http2OriginRelayPoolGoAwayTests
         }
     }
 
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task OriginGoAway_WithoutClientWriter_StillReleasesUnprocessedStream()
+    {
+        var limits = ProxyResourceLimits.Default.WithMaxOriginHttp2ConnectionsPerAuthority(4);
+        var (primaryConnection, primaryPeer) = await CreateLoopbackPairAsync();
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts);
+        state.ClientFrameWriter = null;
+        state.ServerFrameWriter = null;
+
+        var pool = new Http2OriginRelayPool(
+            primaryConnection,
+            static _ => throw new InvalidOperationException("no new leg expected"),
+            limits,
+            NullLogger.Instance,
+            state.ServerWriteLock);
+        state.OriginRelayPool = pool;
+        using var peerLifetime = primaryPeer;
+
+        try
+        {
+            var primaryLeg = pool.PrimaryLeg;
+            var assignment = await pool.AssignStreamAsync(1, CancellationToken.None);
+            Assert.AreSame(primaryLeg, assignment.Leg);
+            state.RegisterCompressedRelayStream(1);
+
+            var goAway = new byte[17];
+            goAway[2] = 8;
+            goAway[3] = (byte)Http2FrameType.GoAway;
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(9, 4), 0);
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(13, 4), (int)Http2ErrorCode.NoError);
+            using var originInput = new MemoryStream(goAway, writable: false);
+
+            await Http2Helper.CopyHttp2FrameAsync(
+                originInput,
+                new MemoryStream(),
+                state,
+                static () => throw new InvalidOperationException("compressed relay must not build a session"),
+                static (_, _) => Task.CompletedTask,
+                static _ => Task.CompletedTask,
+                null,
+                false,
+                CancellationToken.None,
+                NullLogger.Instance,
+                httpInterceptionEnabled: false,
+                originReceiveLeg: primaryLeg).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.IsFalse(pool.TryGetAssignment(1, out _));
+            Assert.AreEqual(0, primaryLeg.OriginToClient.Count);
+            Assert.IsFalse(state.Streams.ContainsKey(1));
+            Assert.IsTrue(primaryLeg.IsDead);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public async Task OriginGoAway_WithoutRelayPool_RetiresLegWithoutThrowing()
+    {
+        var limits = ProxyResourceLimits.Default.WithMaxOriginHttp2ConnectionsPerAuthority(4);
+        var (primaryConnection, primaryPeer) = await CreateLoopbackPairAsync();
+        using var cts = new CancellationTokenSource();
+        var state = new Http2ConnectionState(1, cts);
+        state.ClientFrameWriter = null;
+        state.ServerFrameWriter = null;
+
+        var pool = new Http2OriginRelayPool(
+            primaryConnection,
+            static _ => throw new InvalidOperationException("no new leg expected"),
+            limits,
+            NullLogger.Instance,
+            state.ServerWriteLock);
+        using var peerLifetime = primaryPeer;
+
+        try
+        {
+            var primaryLeg = pool.PrimaryLeg;
+            var goAway = new byte[17];
+            goAway[2] = 8;
+            goAway[3] = (byte)Http2FrameType.GoAway;
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(9, 4), 0);
+            BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(13, 4), (int)Http2ErrorCode.NoError);
+            using var originInput = new MemoryStream(goAway, writable: false);
+
+            await Http2Helper.CopyHttp2FrameAsync(
+                originInput,
+                new MemoryStream(),
+                state,
+                static () => throw new InvalidOperationException("compressed relay must not build a session"),
+                static (_, _) => Task.CompletedTask,
+                static _ => Task.CompletedTask,
+                null,
+                false,
+                CancellationToken.None,
+                NullLogger.Instance,
+                httpInterceptionEnabled: false,
+                originReceiveLeg: primaryLeg).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.IsTrue(primaryLeg.IsDead);
+            Assert.IsTrue(primaryLeg.ReceivedGoAway);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
     private static (bool AnyGoAway, int RstCount, int RstStreamId, int RstErrorCode) ParseFrames(byte[] wire)
     {
         var anyGoAway = false;
