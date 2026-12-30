@@ -2263,6 +2263,170 @@ public class H1InlineReactorTests
         }
     }
 
+    [TestMethod]
+    public void ClientConnectionClose_ReusesOriginDescriptorAcrossTwoClientConnections()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endPoint, IPAddress.Loopback, 8080, lane);
+
+        var dials = 0;
+        var closed = new List<int>();
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint,
+            () =>
+            {
+                dials++;
+                return 30;
+            },
+            closeOrigin: fd => closed.Add(fd));
+
+        const int firstClient = 10;
+        const int secondClient = 20;
+        const int origin = 30;
+        const string request = "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+        const string response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi";
+        var kernel = new PoolingInlineKernel();
+
+        var first = new H1InlineConnection(kernel, proxy, target, firstClient);
+        kernel.EnqueueRecv(firstClient, Encoding.ASCII.GetBytes(request));
+        kernel.EnqueueRecv(origin, Encoding.ASCII.GetBytes(response));
+        Assert.IsTrue(first.Register());
+        first.OnEvent(firstClient, H1InlineReady.Read);
+        Assert.AreEqual(origin, first.Origin, "the first exchange dials a fresh origin descriptor");
+        Assert.AreEqual(1, dials);
+        first.OnEvent(origin, H1InlineReady.Read);
+
+        Assert.AreEqual(-1, first.Client, "a client Connection: close ends the client side");
+        Assert.AreEqual(1, dials, "the closed origin descriptor is returned instead of redialed");
+        Assert.AreEqual(1, target.IdleOriginCount, "the clean origin descriptor is held for reuse");
+        CollectionAssert.DoesNotContain(closed, origin, "a pooled origin descriptor is not closed");
+
+        var second = new H1InlineConnection(kernel, proxy, target, secondClient);
+        kernel.EnqueueRecv(secondClient, Encoding.ASCII.GetBytes(request));
+        kernel.EnqueueRecv(origin, Encoding.ASCII.GetBytes(response));
+        Assert.IsTrue(second.Register());
+        second.OnEvent(secondClient, H1InlineReady.Read);
+        Assert.AreEqual(origin, second.Origin, "the second client rents the pooled origin descriptor");
+        Assert.AreEqual(1, dials, "the origin descriptor is reused, not dialed a second time");
+        Assert.AreEqual(0, target.IdleOriginCount, "the rented descriptor leaves the idle pool");
+
+        second.OnEvent(origin, H1InlineReady.Read);
+        Assert.AreEqual(1, dials);
+        CollectionAssert.DoesNotContain(closed, origin, "the reused origin stays open across both requests");
+
+        target.DrainIdleOrigins();
+        CollectionAssert.Contains(closed, origin, "reactor stop drains and closes idle origin descriptors");
+    }
+
+    private sealed class PoolingInlineKernel : IH1InlineKernel
+    {
+        private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
+        private readonly Dictionary<int, List<byte[]>> _sent = new();
+
+        internal void EnqueueRecv(int descriptor, byte[] data)
+        {
+            if (!_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue))
+            {
+                queue = new Queue<RecvStep>();
+                _recv[descriptor] = queue;
+            }
+
+            queue.Enqueue(new RecvStep { Data = data });
+        }
+
+        public bool WriteInterestIsOneShot => false;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0x02;
+
+        public int RecvFlags => 0;
+
+        public bool RegisterRead(int descriptor) => true;
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted) => true;
+
+        public void Detach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public void Release(int descriptor)
+        {
+        }
+
+        public void ShutdownWrite(int descriptor)
+        {
+        }
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+            true;
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            if (_recv.TryGetValue(descriptor, out Queue<RecvStep>? queue) && queue.Count > 0)
+            {
+                RecvStep step = queue.Peek();
+                int remaining = step.Data.Length - step.Offset;
+                if (remaining <= 0)
+                {
+                    queue.Dequeue();
+                    return new H1InlineIoResult(0, 0);
+                }
+
+                int count = Math.Min(remaining, buffer.Length);
+                step.Data.AsSpan(step.Offset, count).CopyTo(buffer);
+                if ((flags & PeekFlags) == 0)
+                {
+                    step.Offset += count;
+                    if (step.Offset >= step.Data.Length)
+                    {
+                        queue.Dequeue();
+                    }
+                }
+
+                return new H1InlineIoResult(count, 0);
+            }
+
+            return new H1InlineIoResult(0, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            if (!_sent.TryGetValue(descriptor, out List<byte[]>? captured))
+            {
+                captured = new List<byte[]>();
+                _sent[descriptor] = captured;
+            }
+
+            captured.Add(buffer.ToArray());
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int Close(int descriptor) => 0;
+
+        private sealed class RecvStep
+        {
+            internal byte[] Data = Array.Empty<byte>();
+            internal int Offset;
+        }
+    }
+
     private sealed class FakeInlineKernel : IH1InlineKernel
     {
         internal int RecvCount;

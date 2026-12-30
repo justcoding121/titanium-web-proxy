@@ -174,6 +174,8 @@ internal sealed class H1InlineConnection
     private int _toClientLength;
     private int _toClientOffset;
     private bool _clientCloseAfter;
+    private bool _originCloseAfter;
+    private bool _cleanClose;
 
     private bool _lingerArmed;
     private bool _requestPending;
@@ -439,15 +441,23 @@ internal sealed class H1InlineConnection
 
         if (_origin >= 0)
         {
-            if (originTls)
+            if (TryReturnOrigin())
             {
-                // The origin-TLS dial shares the session path's socket disposal, which sets SO_LINGER(0); clear it
-                // before the last descriptor closes so the origin reads a FIN rather than a reset.
-                ClearLinger(_origin);
+                _target.ReturnOrigin(_origin);
+                _origin = -1;
             }
+            else
+            {
+                if (originTls)
+                {
+                    // The origin-TLS dial shares the session path's socket disposal, which sets SO_LINGER(0); clear it
+                    // before the last descriptor closes so the origin reads a FIN rather than a reset.
+                    ClearLinger(_origin);
+                }
 
-            _kernel.Close(_origin);
-            _origin = -1;
+                _kernel.Close(_origin);
+                _origin = -1;
+            }
         }
 
         if (Interlocked.Exchange(ref _tlsDisposed, 1) == 0 && !_tlsKeysTransferred)
@@ -2362,6 +2372,8 @@ internal sealed class H1InlineConnection
         // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
+        _originCloseAfter = false;
+        _cleanClose = false;
         _requestPending = true;
         _requestIsHead = head.IsHead;
         _requestIsWebSocketUpgrade = head.IsWebSocketUpgrade;
@@ -2408,6 +2420,32 @@ internal sealed class H1InlineConnection
     ///     single-send shape. Only a length change needs the staging buffer, and it is still one copy, not a head
     ///     reassembly.
     /// </remarks>
+    /// <summary>
+    ///     True when the origin descriptor can be handed back to the shared pool: cleartext, no pending framing on either
+    ///     side, an origin response that stays keep-alive, and an exchange that completed cleanly. The client's own
+    ///     <c>Connection: close</c> is deliberately not part of this decision.
+    /// </summary>
+    private bool TryReturnOrigin()
+    {
+        if (_origin < 0 || _originTlsRead is not null || _tunnel)
+        {
+            return false;
+        }
+
+        if (!_cleanClose || _originCloseAfter || _requestPending || _requestBodyStreaming || _requestBodyAborted)
+        {
+            return false;
+        }
+
+        if (_bodyMode != H1InlineBodyMode.None || _pendingOriginStart != 0)
+        {
+            return false;
+        }
+
+        return _toOriginLength == _toOriginOffset && _originPlainLength == 0
+            && _originCipherLength == _originCipherOffset;
+    }
+
     /// <summary>
     ///     Releases the origin descriptor after the origin closed it while idle, leaving the client side untouched.
     ///     The next request dials a replacement, so a keep-alive client survives an origin idle timeout exactly as it
@@ -2871,6 +2909,7 @@ internal sealed class H1InlineConnection
         TrailerIndex = 0;
         if (head.CloseAfter)
         {
+            _originCloseAfter = true;
             _clientCloseAfter = true;
         }
 
@@ -3329,10 +3368,14 @@ internal sealed class H1InlineConnection
             return StartOriginTlsDial(originTlsHost);
         }
 
-        var fresh = _target.DialOrigin();
+        var fresh = _target.TryRentOrigin();
         if (fresh < 0)
         {
-            return OriginDialOutcome.Failed;
+            fresh = _target.DialOrigin();
+            if (fresh < 0)
+            {
+                return OriginDialOutcome.Failed;
+            }
         }
 
         _kernel.PrepareDescriptor(fresh);
@@ -3627,6 +3670,10 @@ internal sealed class H1InlineConnection
         if (requestBodyIncomplete)
         {
             _clientCloseAfter = true;
+        }
+        else
+        {
+            _cleanClose = true;
         }
 
         if (!_requestBodyStreaming)
