@@ -12,9 +12,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Tls;
+using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.RpsLoadProbe;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -274,6 +276,179 @@ public class H2H1InlineAdmissionTests
             Assert.AreEqual(payload.Length, filled, "the fallback must decrypt the client bytes after a declined offer");
             CollectionAssert.AreEqual(payload, got);
             await fallback!.DisposeAsync();
+        }
+        finally
+        {
+            if (acceptedClient is not null && !handedOff)
+            {
+                acceptedClient.Dispose();
+            }
+
+            server.Stop();
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public void StaticTranslationProperties_ApplyHttp11TranslationWithoutAuthenticateHandler()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var endpoint = EligibleEndpoint();
+        endpoint.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+        endpoint.AllowHttpProtocolTranslation = true;
+        Assert.IsFalse(endpoint.HasBeforeSslAuthenticateHandlers, "no authenticate handler is attached");
+
+        using var cts = new CancellationTokenSource();
+        var sslArgs = new BeforeSslAuthenticateEventArgs(server, null!, cts, "localhost");
+        endpoint.ApplyProtocolDefaults(sslArgs);
+        Assert.AreEqual(UpstreamHttpProtocol.Http11, sslArgs.UpstreamHttpProtocol);
+        Assert.IsTrue(sslArgs.AllowHttpProtocolTranslation);
+
+        var httpArgs = new BeforeHttpAuthenticateEventArgs(server, null!, cts, "localhost", 80);
+        endpoint.ApplyProtocolDefaults(httpArgs);
+        Assert.AreEqual(UpstreamHttpProtocol.Http11, httpArgs.UpstreamHttpProtocol);
+        Assert.IsTrue(httpArgs.AllowHttpProtocolTranslation);
+    }
+
+    [TestMethod]
+    public void InlineListenerBlocked_StillDeclinesSubscribedBeforeSslAuthenticate()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var endpoint = EligibleEndpoint();
+        endpoint.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+        endpoint.AllowHttpProtocolTranslation = true;
+        Assert.IsFalse(server.InlineListenerBlocked(endpoint));
+
+        endpoint.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+        Assert.IsTrue(server.InlineListenerBlocked(endpoint),
+            "a subscribed BeforeSslAuthenticate must still take the listener off the inline path");
+    }
+
+    [TestMethod]
+    public void StaticTranslationProperties_UnsetKeepCurrentDefaults()
+    {
+        using var server = new ProxyServer(false, false, false);
+        var endpoint = EligibleEndpoint();
+        Assert.IsFalse(endpoint.HasBeforeSslAuthenticateHandlers);
+
+        using var cts = new CancellationTokenSource();
+        var sslArgs = new BeforeSslAuthenticateEventArgs(server, null!, cts, "localhost");
+        endpoint.ApplyProtocolDefaults(sslArgs);
+        Assert.AreEqual(UpstreamHttpProtocol.Auto, sslArgs.UpstreamHttpProtocol);
+        Assert.IsFalse(sslArgs.AllowHttpProtocolTranslation);
+
+        var httpArgs = new BeforeHttpAuthenticateEventArgs(server, null!, cts, "localhost", 80);
+        endpoint.ApplyProtocolDefaults(httpArgs);
+        Assert.AreEqual(UpstreamHttpProtocol.Auto, httpArgs.UpstreamHttpProtocol);
+        Assert.IsFalse(httpArgs.AllowHttpProtocolTranslation);
+    }
+
+    [TestMethod]
+    public void StartReverseHttp2Cleartext_ConfiguresStaticTranslationWithoutBeforeSslAuthenticate()
+    {
+        using var host = TwpProxyHost.StartReverseHttp2Cleartext(80);
+        var endpoint = (TransparentProxyEndPoint)host.Server.ProxyEndPoints[0];
+        Assert.IsFalse(endpoint.HasBeforeSslAuthenticateHandlers,
+            "the probe host must not subscribe BeforeSslAuthenticate");
+        Assert.AreEqual(UpstreamHttpProtocol.Http11, endpoint.UpstreamHttpProtocol);
+        Assert.IsTrue(endpoint.AllowHttpProtocolTranslation);
+    }
+
+    [TestMethod]
+    public void FlagOn_StaticTranslationListener_IsNotDeclinedForMissingAuthenticateHandler()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 shard admission is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        try
+        {
+            using var server = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = true,
+            };
+            var endpoint = EligibleEndpoint();
+            endpoint.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
+            endpoint.AllowHttpProtocolTranslation = true;
+
+            Assert.IsFalse(endpoint.HasBeforeSslAuthenticateHandlers);
+            Assert.IsFalse(server.InlineListenerBlocked(endpoint),
+                "a static translation listener without an authenticate callback must not be blocked");
+            Assert.IsTrue(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2),
+                "an eligible h2 listener with static translation must still be admitted");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FlagOn_SuccessfulInlineH2HandoffIncrementsAdmissionMarker()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 handoff is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        using var cert = CreateCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint(cert);
+        server.AddEndPoint(endpoint);
+        server.Start();
+        Socket? acceptedClient = null;
+        var handedOff = false;
+        try
+        {
+            Assert.IsTrue(server.HasInlineH2ReactorFor(endpoint), "an eligible listener must start its H2 shard registry");
+            Assert.AreEqual(0, server.InlineH2AdmittedConnectionCount);
+
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            var acceptedSocket = pairListener.AcceptSocket();
+            acceptedClient = acceptedSocket;
+            using var connection = new TcpClientConnection(server, acceptedSocket);
+            var transport = connection.GetStream();
+            using var managed = new TlsStream(transport, leaveInnerStreamOpen: false);
+            using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            });
+            var clientAuth = clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            byte[] payload = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8.ToArray();
+            await clientTls.WriteAsync(payload);
+            await clientTls.FlushAsync();
+
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http2;
+            handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out var fallback);
+            Assert.IsTrue(handedOff, "an eligible h2 connection must hand off to the inline H2 shard");
+            Assert.IsNull(fallback, "a successful handoff must not return a session fallback stream");
+            Assert.AreEqual(1, server.InlineH2AdmittedConnectionCount,
+                "the proof marker must count the successful inline H2 handoff");
         }
         finally
         {

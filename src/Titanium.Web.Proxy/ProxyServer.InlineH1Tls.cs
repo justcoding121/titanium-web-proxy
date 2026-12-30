@@ -146,6 +146,10 @@ public partial class ProxyServer
                 : reactor is not null
                     ? reactor.OfferTls(fd, handoff)
                     : macReactor!.OfferTls(fd, handoff);
+            if (offered && admitsH2)
+            {
+                Interlocked.Increment(ref inlineH2AdmittedConnections);
+            }
         }
 
         if (!offered)

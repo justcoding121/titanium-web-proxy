@@ -22,6 +22,12 @@ public partial class ProxyServer
     /// <summary>Inline pairs holding an admission slot, so a drain can exclude them from the handler wait.</summary>
     private int inlineAdmittedConnections;
 
+    /// <summary>
+    ///     Proof-only counter for the temporary H2 inline admission gate: incremented on each successful inline H2
+    ///     handoff while <c>TITANIUM_H2_INLINE_ADMISSION</c> admits the lane. Delete with the gate.
+    /// </summary>
+    private int inlineH2AdmittedConnections;
+
     private readonly ConcurrentDictionary<ProxyEndPoint, Network.H1InlineReactor> inlineReactors = new();
 
     private readonly ConcurrentDictionary<ProxyEndPoint, Http2.H2H1InlineReactor> inlineH2Reactors = new();
@@ -176,6 +182,12 @@ public partial class ProxyServer
     ///     <c>ClientHandlersRunning</c>, because an inline pair is drained by its own in-flight accounting instead.
     /// </summary>
     internal int InlineAdmittedConnectionCount => Volatile.Read(ref inlineAdmittedConnections);
+
+    /// <summary>
+    ///     Successful inline H2 handoffs recorded while the temporary H2 admission flag is on. Separate from
+    ///     <see cref="InlineAdmittedConnectionCount" /> so the proof marker cannot be satisfied by an H1 handoff.
+    /// </summary>
+    internal int InlineH2AdmittedConnectionCount => Volatile.Read(ref inlineH2AdmittedConnections);
 
     /// <summary>
     ///     Gives up the inline side of an admission slot while the session path takes over the connection. The global
