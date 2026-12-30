@@ -54,6 +54,21 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         }
     }
 
+    /// <summary>True once the stream is bound to a reactor shard so work can be posted onto it.</summary>
+    internal bool CanPostToShard => TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback)
+                                    && fallback == null && registration != null;
+
+    /// <summary>Posts <paramref name="work" /> onto the reactor shard that owns this socket.</summary>
+    internal bool TryPostToShard(Action work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+            return false;
+        if (fallback != null || registration == null)
+            return false;
+        return registration.TryPost(work);
+    }
+
     public bool HasPendingBytes()
     {
         if (Volatile.Read(ref _mode) == 3)

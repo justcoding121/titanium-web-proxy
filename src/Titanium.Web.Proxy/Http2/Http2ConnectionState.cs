@@ -102,6 +102,9 @@ internal sealed class Http2ConnectionState
     /// <summary>Set for an H2→H1 reverse bridge that may serve eligible streams without a session.</summary>
     internal H2H1BridgeContext? SessionlessH2H1 { get; set; }
 
+    /// <summary>Loop-owned client writer/flush state when the connection is admitted and the sink is attached.</summary>
+    internal H2H1ShardLoop? ShardLoop { get; set; }
+
     /// <summary>
     ///     True once this connection was admitted to the connection-affine shard loop, so the shard thread is the
     ///     sole client-leg writer and the async lock paths stay unused.
@@ -361,6 +364,12 @@ internal sealed class Http2ConnectionState
     public void EnqueueWriteRented(bool towardServer, SemaphoreSlim writeLock, Stream output, byte[] rented,
         int length)
     {
+        if (!towardServer && ShardLoop is { } loop && loop.TryEnqueueClientFrame(rented.AsSpan(0, length)))
+        {
+            Http2WireBufferPool.Shared.Return(rented);
+            return;
+        }
+
         var dedicated = towardServer ? ServerFrameWriter : ClientFrameWriter;
         if (dedicated != null)
         {

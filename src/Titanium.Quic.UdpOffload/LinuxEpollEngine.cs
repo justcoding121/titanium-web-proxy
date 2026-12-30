@@ -303,6 +303,79 @@ internal static partial class LinuxEpollEngine
         /// <summary>Live view of <see cref="_watched" /> so the shard can flip it under its table lock.</summary>
         internal ref int WatchFlag => ref _watched;
 
+        /// <summary>Queues <paramref name="work" /> to run on this registration's reactor shard thread.</summary>
+        internal bool TryPost(Action work)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            Shard? shard = _shard;
+            if (shard is null || Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            shard.Post(work);
+            return true;
+        }
+
+        /// <summary>
+        ///     Attempts one non-blocking send on the reactor-owned descriptor without parking a waiter.
+        ///     Returns the bytes accepted, 0 when the socket would block (or on EINTR), or sets
+        ///     <paramref name="error" /> on a fatal write error.
+        /// </summary>
+        internal int WriteNonBlocking(ReadOnlySpan<byte> buffer, out bool wouldBlock, out Exception? error)
+        {
+            wouldBlock = false;
+            error = null;
+            if (buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                error = new ObjectDisposedException(EpollStreamName);
+                return 0;
+            }
+
+            if (!_writable)
+            {
+                wouldBlock = true;
+                return 0;
+            }
+
+            int n;
+            try
+            {
+                n = Send(buffer);
+            }
+            catch (ObjectDisposedException ex)
+            {
+                error = ex;
+                return 0;
+            }
+
+            if (n >= 0)
+            {
+                return n;
+            }
+
+            int err = -n;
+            if (err == LinuxEpollNative.EIntr)
+            {
+                return 0;
+            }
+
+            if (err == LinuxEpollNative.EAgain)
+            {
+                _writable = false;
+                wouldBlock = true;
+                return 0;
+            }
+
+            error = Io(WriteDataTo, err);
+            return 0;
+        }
+
         public void Dispose()
         {
             WaitOp? readOp;
@@ -1085,6 +1158,7 @@ internal static partial class LinuxEpollEngine
         private readonly int _wake;
         private readonly int _index;
         private readonly System.Threading.Lock _tableGate = new();
+        private readonly ConcurrentQueue<Action> _postedWork = new();
         private readonly Stack<int> _free = new();
         private Registration?[] _slots = [];
         private int[] _generations = [];
@@ -1134,6 +1208,12 @@ internal static partial class LinuxEpollEngine
             shard._thread = thread;
             thread.Start();
             return shard;
+        }
+
+        internal void Post(Action work)
+        {
+            _postedWork.Enqueue(work);
+            Signal();
         }
 
         internal void CloseReactor()
@@ -1409,7 +1489,19 @@ internal static partial class LinuxEpollEngine
 
                 if (n == 0 || Marshal.GetLastPInvokeError() != LinuxEpollNative.EIntr)
                 {
-                    return;
+                    break;
+                }
+            }
+
+            while (_postedWork.TryDequeue(out Action? work))
+            {
+                try
+                {
+                    work();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    _ = ex;
                 }
             }
         }

@@ -76,6 +76,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         drainTask = Task.Run(() => DrainAsync(cts.Token), cts.Token);
     }
 
+    /// <summary>
+    ///     When set, client-bound frames are handed to the connection-affine shard loop's writer queue and
+    ///     flushed on the reactor thread instead of this writer's drain task. The loop thread is the sole writer.
+    /// </summary>
+    internal H2H1ShardLoop? LoopSink { get; set; }
+
     /// <summary>Frames currently sitting in the channel (approximate; for tests/metrics).</summary>
     public int PendingFrameCount => Volatile.Read(ref pendingFrames);
 
@@ -148,6 +154,13 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (disposed != 0 || Volatile.Read(ref faulted) != 0)
         {
             AbandonBatch(rented, completion);
+            return;
+        }
+
+        if (LoopSink is { } loop && loop.TryEnqueueClientFrame(rented.AsSpan(offset, length)))
+        {
+            Http2WireBufferPool.Shared.Return(rented);
+            completion?.OnBatchWritten();
             return;
         }
 

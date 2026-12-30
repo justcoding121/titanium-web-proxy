@@ -80,6 +80,9 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
 
     private Stream BaseStream { get; set; }
 
+    /// <summary>The current underlying transport (socket stream, TLS stream, or record layer).</summary>
+    internal Stream TransportStream => BaseStream;
+
     /// <summary>
     ///     Swaps the transport after a TLS detach so a later relay can read and write records.
     ///     The previous transport is disposed.
