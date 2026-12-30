@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -474,5 +476,186 @@ public class H2H1InlineAdmissionTests
             server.Stop();
             ProxyServer.SetInlineH2AdmissionForTests(null);
         }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task EligibleLinuxAcceptedClient_FirstBytesWaitUsesEpollNotRuntimeReceive()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline epoll first-bytes wait is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        using var cert = CreateCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint(cert);
+        server.AddEndPoint(endpoint);
+        try
+        {
+            Assert.IsTrue(server.IsLinuxInlineHandoffListener(endpoint),
+                "the loopback listener must be eligible for inline handoff");
+
+            // Identify the runtime socket engine's epoll set by parking one ReceiveAsync on a control socket.
+            using var controlListener = new TcpListener(IPAddress.Loopback, 0);
+            controlListener.Start();
+            using var controlClient = new TcpClient();
+            controlClient.Connect(IPAddress.Loopback, ((IPEndPoint)controlListener.LocalEndpoint).Port);
+            using var controlAccepted = controlListener.AcceptSocket();
+            Task<int> controlReceive = controlAccepted.ReceiveAsync(new byte[1], SocketFlags.None);
+            HashSet<int> runtimeEpolls = await WaitForEpollSetsContainingAsync(
+                (int)controlAccepted.Handle, TimeSpan.FromSeconds(5));
+            Assert.IsTrue(runtimeEpolls.Count > 0,
+                "the control ReceiveAsync must register its socket in the runtime epoll set");
+            controlAccepted.Dispose();
+            try
+            {
+                await controlReceive;
+            }
+            catch (Exception)
+            {
+                // The control receive was only used to locate the runtime epoll set.
+            }
+
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var client = new TcpClient();
+            client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+            using Socket accepted = listener.AcceptSocket();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            var arm = typeof(ProxyServer).GetMethod("TryArmAcceptedClient",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            object?[] armArgs = { accepted, endpoint, timeout.Token, null };
+            Assert.IsTrue((bool)arm.Invoke(server, armArgs)!,
+                "arming the accepted client must succeed");
+            var wait = (Task<int>)armArgs[3]!;
+
+            // A zero-byte runtime ReceiveAsync registers the accepted fd in the runtime epoll set.
+            DateTime quietUntil = DateTime.UtcNow.AddMilliseconds(500);
+            do
+            {
+                HashSet<int> memberships = EpollSetsContaining((int)accepted.Handle);
+                Assert.IsFalse(memberships.Overlaps(runtimeEpolls),
+                    "an inline-eligible accepted client must not be armed with a runtime socket receive");
+                await Task.Delay(10);
+            }
+            while (DateTime.UtcNow < quietUntil);
+
+            byte[] payload = { 1, 2, 3 };
+            await client.GetStream().WriteAsync(payload);
+            Task finished = await Task.WhenAny(wait, Task.Delay(5000));
+            Assert.AreSame(wait, finished, "the epoll first-bytes wait must complete when client data arrives");
+            Assert.AreEqual(0, await wait);
+            Assert.AreEqual(payload.Length, accepted.Available,
+                "the wait must not consume the client bytes");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task EligibleLinuxAcceptedClient_FailedEpollRegistrationDoesNotUseRuntimeReceive()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline epoll first-bytes wait is Linux-only.");
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint();
+        server.AddEndPoint(endpoint);
+        var noHost = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsFalse(server.IsLinuxInlineHandoffListener(noHost),
+            "a listener without an inline lane must keep the runtime wait");
+
+        var accepted = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        accepted.Dispose();
+        var arm = typeof(ProxyServer).GetMethod("TryArmAcceptedClient",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object?[] armArgs = { accepted, endpoint, CancellationToken.None, null };
+        Assert.IsTrue((bool)arm.Invoke(server, armArgs)!,
+            "a failed epoll registration must not reject the accepted client");
+        var wait = (Task<int>)armArgs[3]!;
+        Assert.AreEqual(0, await wait.WaitAsync(TimeSpan.FromSeconds(5)),
+            "a failed epoll registration must finish the wait without a runtime receive");
+    }
+
+    private static async Task<HashSet<int>> WaitForEpollSetsContainingAsync(int descriptor, TimeSpan timeout)
+    {
+        DateTime deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            HashSet<int> sets = EpollSetsContaining(descriptor);
+            if (sets.Count > 0 || DateTime.UtcNow >= deadline)
+            {
+                return sets;
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
+    private static HashSet<int> EpollSetsContaining(int descriptor)
+    {
+        var sets = new HashSet<int>();
+        foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
+        {
+            if (!int.TryParse(Path.GetFileName(entry), NumberStyles.None, CultureInfo.InvariantCulture,
+                    out int epollFd))
+            {
+                continue;
+            }
+
+            string fdInfo = "/proc/self/fdinfo/" + epollFd.ToString(CultureInfo.InvariantCulture);
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(fdInfo);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (string line in lines)
+            {
+                if (!line.StartsWith("tfd:", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string value = line[4..].TrimStart();
+                int separator = value.IndexOf(' ');
+                string token = separator < 0 ? value : value[..separator];
+                if (int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int tfd)
+                    && tfd == descriptor)
+                {
+                    sets.Add(epollFd);
+                    break;
+                }
+            }
+        }
+
+        return sets;
     }
 }
