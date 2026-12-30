@@ -124,7 +124,7 @@ internal sealed class SohSpscRingBuffer : IDisposable
     /// </summary>
     internal bool TryRead(out (byte[] Buffer, int Length) slot)
     {
-        if (Volatile.Read(ref _tail) == Volatile.Read(ref _head) || !_items.Wait(0))
+        if (Volatile.Read(ref _tail) == Volatile.Read(ref _head) || !_items.Wait(0, CancellationToken.None))
         {
             slot = default;
             return false;
