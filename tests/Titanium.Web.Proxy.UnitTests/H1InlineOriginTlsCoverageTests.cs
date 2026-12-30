@@ -2479,4 +2479,56 @@ public class H1InlineOriginTlsCoverageTests
             internal int PartialCount = -1;
         }
     }
+
+    [TestMethod]
+    public void H1InlineEndpoint_H2AuthenticateFlag_And_LaneStillApplies_BlockedBranches()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        server.BeforeRequest += static (_, _) => Task.CompletedTask;
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var h2Endpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 443, lane,
+            allowH2OriginTlsAuthenticate: true);
+        var plainEndpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 443, lane,
+            allowH2OriginTlsAuthenticate: false);
+
+        Assert.IsTrue(h2Endpoint.AllowH2OriginTlsAuthenticate,
+            "the H2 origin-TLS flag must round-trip on the endpoint");
+        Assert.IsFalse(plainEndpoint.AllowH2OriginTlsAuthenticate,
+            "the plain inline endpoint must not advertise H2 origin-TLS authenticate");
+        Assert.IsFalse(h2Endpoint.LaneStillApplies(),
+            "a blocking feature must drop the H2 origin-TLS lane even with the flag set");
+        Assert.IsFalse(plainEndpoint.LaneStillApplies(),
+            "a blocking feature must drop the plain inline lane");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsForInlineAsync_FailedDialOffersNull_OnCurrentPlatform()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 1,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 1, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+        var kernel = new OriginTlsKernel();
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", 1, endpoint, cts);
+
+        var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
+        Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+    }
 }
