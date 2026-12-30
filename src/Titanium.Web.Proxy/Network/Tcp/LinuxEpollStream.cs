@@ -54,6 +54,9 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         }
     }
 
+    /// <summary>True when this stream was created with an explicit shard pin (loop-affine origin socket).</summary>
+    internal bool IsShardPinned => _pinnedShardIndex >= 0;
+
     /// <summary>True once the stream is bound to a reactor shard so work can be posted onto it.</summary>
     internal bool CanPostToShard => TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback)
                                     && fallback == null && registration != null;

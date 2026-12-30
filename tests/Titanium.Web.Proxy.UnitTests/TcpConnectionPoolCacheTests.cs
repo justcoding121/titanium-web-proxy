@@ -124,6 +124,33 @@ public sealed class TcpConnectionPoolCacheTests
     }
 
     [TestMethod]
+    public async Task PinnedOriginSocketIsNeverReturnedToSharedPool()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        proxy.EnableConnectionPool = true;
+        var factory = proxy.TcpConnectionFactory;
+        var (local, peer) = Pair();
+        using (peer)
+        {
+            var pinned = new LinuxEpollStream(local, ownsSocket: true, pinnedShardIndex: 1);
+            Assert.IsTrue(pinned.IsShardPinned);
+            var stream = new HttpServerStream(proxy, pinned, proxy.BufferPool, CancellationToken.None);
+            var connection = new TcpServerConnection(proxy, local, stream, "127.0.0.1", 9, false, default,
+                new Version(1, 1), null, null, "pinned-origin");
+
+            await factory.Release(connection);
+
+            Assert.IsNull(connection.PoolBucket);
+            Assert.IsFalse(factory.TryRentPooled(proxy, "pinned-origin", null, out _));
+            connection.Dispose();
+        }
+
+        var unpinnedLocal = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        using var unpinned = new LinuxEpollStream(unpinnedLocal, ownsSocket: true);
+        Assert.IsFalse(unpinned.IsShardPinned);
+    }
+
+    [TestMethod]
     public void ExchangeAgeUsesTheTickClock()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
