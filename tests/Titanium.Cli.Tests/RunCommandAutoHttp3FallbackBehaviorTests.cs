@@ -235,33 +235,47 @@ public class RunCommandAutoHttp3FallbackBehaviorTests
 
     private static (UdpClient Occupier, int Port) OccupyLoopbackUdpWithFreeTcp()
     {
-        for (var attempt = 0; attempt < 64; attempt++)
+        var held = new List<UdpClient>();
+        try
         {
-            var occupier = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-            var port = ((IPEndPoint)occupier.Client.LocalEndPoint!).Port;
-            if (IsTcpPortFree(port))
+            for (var attempt = 0; attempt < 128; attempt++)
             {
-                return (occupier, port);
+                var occupier = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+                held.Add(occupier);
+                var port = ((IPEndPoint)occupier.Client.LocalEndPoint!).Port;
+                if (IsTcpPortFree(port))
+                {
+                    held.Remove(occupier);
+                    return (occupier, port);
+                }
             }
 
-            occupier.Dispose();
+            throw new InvalidOperationException("Could not find a loopback port that is UDP-busy and TCP-free.");
         }
-
-        throw new InvalidOperationException("Could not find a loopback port that is UDP-busy and TCP-free.");
+        finally
+        {
+            foreach (var socket in held)
+            {
+                socket.Dispose();
+            }
+        }
     }
 
     private static bool IsTcpPortFree(int port)
     {
+        var probe = new TcpListener(IPAddress.Loopback, port);
         try
         {
-            var probe = new TcpListener(IPAddress.Loopback, port);
             probe.Start();
-            probe.Stop();
             return true;
         }
         catch (SocketException)
         {
             return false;
+        }
+        finally
+        {
+            probe.Stop();
         }
     }
 
