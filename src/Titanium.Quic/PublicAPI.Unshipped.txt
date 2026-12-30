@@ -112,3 +112,4 @@ Titanium.Quic.ManagedQuicServerConnectionOptions.EnableEarlyData.set -> void
 Titanium.Quic.QuicEarlyDataSession
 Titanium.Quic.QuicEarlyDataSession.Dispose() -> void
 Titanium.Quic.QuicEarlyDataSession.QuicEarlyDataSession() -> void
+Titanium.Quic.UdpTransportFaultException

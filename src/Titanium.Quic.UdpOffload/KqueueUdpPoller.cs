@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace Titanium.Quic.UdpOffload;
@@ -38,7 +39,7 @@ internal interface IKqueueWaiter
 /// </summary>
 internal sealed class KqueueUdpRegistration : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
 
     // Readers waiting for a report, in the order they parked. A QUIC socket overlaps a few reads, so a registration may
     // hold more than one; each report goes to the reader that has waited longest.
@@ -187,12 +188,9 @@ internal sealed class KqueueUdpRegistration : IDisposable
                 // A later reader unparked first. Rebuild without it, which is a handful of entries at most.
                 IKqueueWaiter[] held = [.. _waiters];
                 _waiters.Clear();
-                foreach (IKqueueWaiter candidate in held)
+                foreach (IKqueueWaiter candidate in held.Where(c => !ReferenceEquals(c, waiter)))
                 {
-                    if (!ReferenceEquals(candidate, waiter))
-                    {
-                        _waiters.Enqueue(candidate);
-                    }
+                    _waiters.Enqueue(candidate);
                 }
 
                 removed = true;
@@ -382,7 +380,7 @@ internal sealed class KqueueUdpPoller : IDisposable
     /// <summary>Longest one queue wait blocks, so a stop is observed even if a wake is missed.</summary>
     private const int WaitMilliseconds = 200;
 
-    private readonly KqueueHook _hook;
+    private readonly IKqueueHook _hook;
 
     private readonly object _gate = new();
 
@@ -396,7 +394,7 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private readonly Thread _thread;
 
-    private int _queue = -1;
+    private int _queue;
 
     private int _parked;
 
@@ -412,7 +410,7 @@ internal sealed class KqueueUdpPoller : IDisposable
 
     private readonly bool _started;
 
-    internal KqueueUdpPoller(KqueueHook hook, int index)
+    internal KqueueUdpPoller(IKqueueHook hook, int index)
     {
         _hook = hook;
         Index = index;
@@ -760,7 +758,20 @@ internal sealed class KqueueUdpPoller : IDisposable
     private void Backoff()
     {
         int faults = Volatile.Read(ref _faults);
-        int milliseconds = faults >= 32 ? 50 : faults >= 8 ? 10 : 1;
+        int milliseconds;
+        if (faults >= 32)
+        {
+            milliseconds = 50;
+        }
+        else if (faults >= 8)
+        {
+            milliseconds = 10;
+        }
+        else
+        {
+            milliseconds = 1;
+        }
+
         Thread.Sleep(milliseconds);
     }
 
@@ -811,13 +822,11 @@ internal sealed class KqueueUdpPoller : IDisposable
 
         Wake();
 
-        if (_started && _thread.IsAlive && _thread != Thread.CurrentThread)
+        if (_started && _thread.IsAlive && _thread != Thread.CurrentThread
+            && !_thread.Join(TimeSpan.FromSeconds(5)))
         {
-            if (!_thread.Join(TimeSpan.FromSeconds(5)))
-            {
-                // A queue that never returned from a wait keeps its descriptor, and the thread is a background thread, so
-                // it cannot hold the process open.
-            }
+            // A queue that never returned from a wait keeps its descriptor, and the thread is a background thread, so
+            // it cannot hold the process open.
         }
     }
 }
@@ -833,7 +842,7 @@ internal sealed class KqueuePollerSet : IDisposable
 
     private readonly KqueueUdpPoller[] _shards;
 
-    private KqueuePollerSet(KqueueHook hook, int shardCount)
+    private KqueuePollerSet(IKqueueHook hook, int shardCount)
     {
         _shards = new KqueueUdpPoller[shardCount];
         for (int i = 0; i < shardCount; i++)
@@ -849,7 +858,7 @@ internal sealed class KqueuePollerSet : IDisposable
     ///     Installs the shared set, or returns the one already installed. Only a Darwin host creates a set unless a
     ///     <paramref name="hook" /> stands in for the kernel, which is how the poller is exercised elsewhere.
     /// </summary>
-    internal static KqueuePollerSet? Install(KqueueHook? hook = null, int shardCount = 0)
+    internal static KqueuePollerSet? Install(IKqueueHook? hook = null, int shardCount = 0)
     {
         KqueuePollerSet? existing = Volatile.Read(ref _shared);
         if (existing is not null)

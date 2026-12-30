@@ -140,6 +140,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int _macWakeIndex;
 
+    // Datagrams the caller took with ReceiveQueued from the kqueue wake batch, held until ReleaseQueued.
+    private PlainReceiveBatch? _macQueuedBatch;
+
+    private int _macQueuedBase;
+
     // 0 not decided, 1 the batch read is on, 2 it is off.
     private int _batchMode;
 
@@ -154,80 +159,132 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // passes one, which is what keeps a non-loopback client off this default.
         IPEndPoint bind = local ?? LoopbackEphemeral();
         _socket = new Socket(bind.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-        if (OperatingSystem.IsWindows())
-        {
-            try
-            {
-                _socket.IOControl(unchecked((int)0x9800000C), new byte[] { 0 }, null);
-            }
-            catch (Exception error) when (error is SocketException or PlatformNotSupportedException or NotSupportedException)
-            {
-                // The platform may refuse the option; the listener also tolerates a reset from the receive.
-            }
-        }
-
-        // Linux reports a readable datagram by queueing a thread-pool item, and the awaited receive then queues another
-        // before the datagram is handled. A 64 KiB cell posted about twelve of those receives and finished about sixteen
-        // items above the platform. Completing on the poll thread removes both hops for this socket only; every other
-        // socket in the process keeps the ordinary completion. The property is internal and absent on Windows.
-        if (OperatingSystem.IsLinux())
-        {
-            PreferInlineCompletions(_socket);
-        }
-
-        if (reusePort)
-        {
-            SocketOptionInterop.SetReusePort(_socket);
-        }
-
-        if (receiveBufferBytes > 0)
-        {
-            TrySetSocketBuffer(() => _socket.ReceiveBufferSize = receiveBufferBytes);
-            TrySetSocketBuffer(() => _socket.SendBufferSize = sendBufferBytes > 0 ? sendBufferBytes : receiveBufferBytes);
-        }
-        bool dontFragment = QuicDatagramSocket.TryEnableDontFragment(_socket);
+        ConfigureWindowsGso(_socket);
+        ConfigureInlineCompletions(_socket);
+        bool dontFragment = ConfigureSocketOptions(_socket, reusePort, receiveBufferBytes, sendBufferBytes);
         _socket.Bind(bind);
         LocalEndpoint = (IPEndPoint)_socket.LocalEndPoint!;
         MaximumDatagramSize = bind.AddressFamily == AddressFamily.InterNetworkV6 ? IPv6Payload : IPv4Payload;
         _family = bind.AddressFamily;
-        _syncSend = false;
-        _syncReceive = false;
-        _windowsSend = false;
+        PlatformSendMode mode = ConfigurePlatformSendPaths(bind.AddressFamily, dontFragment);
+        _syncSend = mode.SyncSend;
+        _syncReceive = mode.SyncReceive;
+        _windowsSend = mode.WindowsSend;
+        _cutSendUsable = mode.CutSendUsable;
+        _macSearch = mode.MacSearch;
+        _kqueue = TryRegisterMacReadFilter(_socket);
+    }
+
+    private readonly struct PlatformSendMode
+    {
+        internal readonly bool SyncSend;
+        internal readonly bool SyncReceive;
+        internal readonly bool WindowsSend;
+        internal readonly bool CutSendUsable;
+        internal readonly bool MacSearch;
+
+        internal PlatformSendMode(bool syncSend, bool syncReceive, bool windowsSend, bool cutSendUsable, bool macSearch)
+        {
+            SyncSend = syncSend;
+            SyncReceive = syncReceive;
+            WindowsSend = windowsSend;
+            CutSendUsable = cutSendUsable;
+            MacSearch = macSearch;
+        }
+    }
+
+    private static void ConfigureWindowsGso(Socket socket)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            socket.IOControl(unchecked((int)0x9800000C), new byte[] { 0 }, null);
+        }
+        catch (Exception error) when (error is SocketException or PlatformNotSupportedException or NotSupportedException)
+        {
+            // The platform may refuse the option; the listener also tolerates a reset from the receive.
+        }
+    }
+
+    // Linux reports a readable datagram by queueing a thread-pool item, and the awaited receive then queues another
+    // before the datagram is handled. A 64 KiB cell posted about twelve of those receives and finished about sixteen
+    // items above the platform. Completing on the poll thread removes both hops for this socket only; every other
+    // socket in the process keeps the ordinary completion. The property is internal and absent on Windows.
+    private static void ConfigureInlineCompletions(Socket socket)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            PreferInlineCompletions(socket);
+        }
+    }
+
+    private static bool ConfigureSocketOptions(Socket socket, bool reusePort, int receiveBufferBytes, int sendBufferBytes)
+    {
+        if (reusePort)
+        {
+            SocketOptionInterop.SetReusePort(socket);
+        }
+
+        if (receiveBufferBytes > 0)
+        {
+            TrySetSocketBuffer(() => socket.ReceiveBufferSize = receiveBufferBytes);
+            TrySetSocketBuffer(() => socket.SendBufferSize = sendBufferBytes > 0 ? sendBufferBytes : receiveBufferBytes);
+        }
+
+        return QuicDatagramSocket.TryEnableDontFragment(socket);
+    }
+
+    private PlatformSendMode ConfigurePlatformSendPaths(AddressFamily family, bool dontFragment)
+    {
+        bool syncSend = false;
+        bool syncReceive = false;
+        bool windowsSend = false;
+        bool cutSendUsable = true;
         // A synchronous SendTo finishes on this thread. SendToAsync posts an IOCP completion for every datagram, including
         // one the kernel has already copied. Both Windows families take it. The receive flag is the same socket: recvfrom copies a
         // datagram the kernel already queued, and an empty queue still waits on the overlapped receive. The Linux batch probe stays
         // off on Windows, so this follows the Windows fast-path switch, cached here so the receive loop does not read it again.
         if (OperatingSystem.IsWindows()
-            && (_family == AddressFamily.InterNetwork || _family == AddressFamily.InterNetworkV6))
+            && (family == AddressFamily.InterNetwork || family == AddressFamily.InterNetworkV6))
         {
             _socket.Blocking = false;
-            _syncSend = true;
-            _syncReceive = UdpOffloadBatch.WindowsFastPathEnabled;
+            syncSend = true;
+            syncReceive = UdpOffloadBatch.WindowsFastPathEnabled;
         }
 
         // The probe may accept UDP_SEND_MSG_SIZE on IPv6, but that cut send stalled a busy IPv6 path, so this socket
         // stays IPv4-only. A family that does not take it keeps one send per datagram.
-        if (_family == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled(_family))
+        if (family == AddressFamily.InterNetwork && UdpOffloadBatch.WindowsSendEnabled(family))
         {
-            _windowsSend = true;
+            windowsSend = true;
         }
         else
         {
-            _cutSendUsable = false;
+            cutSendUsable = false;
         }
 
         // macOS sends one datagram with sendto(MSG_DONTWAIT). The search still needs the don't-fragment flag on this socket, so a probe above the interface MTU is
         // refused by the kernel and counted as lost, and is never cut into fragments that would arrive and confirm a size the path does not carry.
-        _macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, bind.AddressFamily);
+        bool macSearch = dontFragment && UdpOffloadBatch.MacOsPathSearchEnabled(PathProbeCeiling, family);
+        return new PlatformSendMode(syncSend, syncReceive, windowsSend, cutSendUsable, macSearch);
+    }
 
-        // One shared shard set for the process, created on first use. A socket registers its read filter once and from
-        // then on waits on the shard's level-triggered report instead of posting Socket.ReceiveFromAsync, whose own
-        // registration on this descriptor competes with the shard for the same queue. A host that cannot create a queue,
-        // or an environment that switched the poller off, leaves this null and the socket keeps the portable read.
-        if (OperatingSystem.IsMacOS() && MacOffload.TryRegister(_socket, out KqueueUdpRegistration? registration))
+    // One shared shard set for the process, created on first use. A socket registers its read filter once and from
+    // then on waits on the shard's level-triggered report instead of posting Socket.ReceiveFromAsync, whose own
+    // registration on this descriptor competes with the shard for the same queue. A host that cannot create a queue,
+    // or an environment that switched the poller off, leaves this null and the socket keeps the portable read.
+    private static KqueueUdpRegistration? TryRegisterMacReadFilter(Socket socket)
+    {
+        if (OperatingSystem.IsMacOS() && MacOffload.TryRegister(socket, out KqueueUdpRegistration? registration))
         {
-            _kqueue = registration;
+            return registration;
         }
+
+        return null;
     }
 
     // The shard slot this socket registered, or null when it reads through the portable path.
@@ -312,12 +369,23 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     ///     shard's next idle pass, which is what keeps this flag accurate without a <c>poll(2)</c> per receive. A socket with
     ///     no registration — a host that could not create a queue — keeps the <c>poll</c> it had.
     /// </summary>
-    private bool MacPending =>
-        !OperatingSystem.IsMacOS()
-            ? _socket.Available > 0
-            : _kqueue is not null
-                ? _kqueue.HasBuffered
-                : _socket.Poll(0, SelectMode.SelectRead);
+    private bool MacPending
+    {
+        get
+        {
+            if (!OperatingSystem.IsMacOS())
+            {
+                return _socket.Available > 0;
+            }
+
+            if (_kqueue is not null)
+            {
+                return _kqueue.HasBuffered;
+            }
+
+            return _socket.Poll(0, SelectMode.SelectRead);
+        }
+    }
 
     /// <summary>True once a coalescing read is on for this transport.</summary>
     internal bool ReceiveOffloadActive => _gro;
@@ -1537,11 +1605,15 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
     }
 
+    // Drains one datagram through the kqueue wake batch path, leaving the rest buffered. Test hook.
+    internal bool TryReceiveMacWakeForTest(Span<byte> buffer, out UdpReceived received) =>
+        TryReceiveMacWake(buffer, out received);
+
     public int ReceiveQueued(int limit)
     {
         if (MacUdp.ReceivePathActive)
         {
-            return ReceiveQueuedPlain(limit);
+            return ReceiveQueuedMac(limit);
         }
 
         if (_gro || (_bulk && StartCoalescing()))
@@ -1579,6 +1651,38 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         }
 
         return count;
+    }
+
+    // The wake batch drained by a kqueue report holds datagrams older than anything still queued on the socket, so hand
+    // those out first. Draining the socket while the wake batch still held some delivered newer datagrams ahead of them.
+    private int ReceiveQueuedMac(int limit)
+    {
+        if (limit <= 0)
+        {
+            return 0;
+        }
+
+        lock (_groGate)
+        {
+            if (_macWakeBatch is { } wake)
+            {
+                // A held wake batch is cleared as soon as its index reaches Count, so it always has datagrams left.
+                int available = wake.Count - _macWakeIndex;
+                int take = Math.Min(limit, available);
+                _macQueuedBatch = wake;
+                _macQueuedBase = _macWakeIndex;
+                _macWakeIndex += take;
+                if (_macWakeIndex >= wake.Count)
+                {
+                    _macWakeBatch = null;
+                    _macWakeIndex = 0;
+                }
+
+                return take;
+            }
+        }
+
+        return ReceiveQueuedPlain(limit);
     }
 
     /// <summary>
@@ -1707,6 +1811,24 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public void ReleaseQueued()
     {
+        PlainReceiveBatch? macQueued;
+        lock (_groGate)
+        {
+            macQueued = _macQueuedBatch;
+            _macQueuedBatch = null;
+            _macQueuedBase = 0;
+            if (ReferenceEquals(macQueued, _macWakeBatch))
+            {
+                // The wake batch still owns the storage for the datagrams not handed out yet.
+                macQueued = null;
+            }
+        }
+
+        if (macQueued is not null)
+        {
+            PlainReceiveBatch.Return(macQueued);
+        }
+
         if (_plainBatch is not null)
         {
             PlainReceiveBatch held = _plainBatch;
@@ -1736,6 +1858,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     public ReadOnlySpan<byte> QueuedDatagram(int index)
     {
+        if (_macQueuedBatch is not null)
+        {
+            return _macQueuedBatch.Datagram(_macQueuedBase + index);
+        }
+
         if (_plainBatch is not null)
         {
             return _plainBatch.Datagram(index);
@@ -1752,7 +1879,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // is the family of every source this socket reports, including an IPv4-mapped source on a dual-stack IPv6 socket.
         Span<byte> raw = stackalloc byte[16];
         int port;
-        if (_plainBatch is not null)
+        if (_macQueuedBatch is not null)
+        {
+            port = _macQueuedBatch.RemoteAddress(_macQueuedBase + index, raw);
+        }
+        else if (_plainBatch is not null)
         {
             port = _plainBatch.RemoteAddress(index, raw);
         }
@@ -1788,6 +1919,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
 
     private int ReadQueuedRemote(int index, Span<byte> raw)
     {
+        if (_macQueuedBatch is not null)
+        {
+            return _macQueuedBatch.RemoteAddress(_macQueuedBase + index, raw);
+        }
+
         if (_plainBatch is not null)
         {
             return _plainBatch.RemoteAddress(index, raw);
@@ -1847,16 +1983,25 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         _kqueue?.Dispose();
         _socket.Dispose();
         PlainReceiveBatch? wake;
+        PlainReceiveBatch? macQueued;
         lock (_groGate)
         {
             wake = _macWakeBatch;
             _macWakeBatch = null;
             _macWakeIndex = 0;
+            macQueued = _macQueuedBatch;
+            _macQueuedBatch = null;
+            _macQueuedBase = 0;
         }
 
         if (wake is not null)
         {
             PlainReceiveBatch.Return(wake);
+        }
+
+        if (macQueued is not null && !ReferenceEquals(macQueued, wake))
+        {
+            PlainReceiveBatch.Return(macQueued);
         }
     }
 
@@ -2101,17 +2246,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             {
                 while (true)
                 {
-                    ValueTask<int> pending;
-                    if (_coalesced)
-                    {
-                        address.Size = address.Buffer.Length;
-                        pending = _owner._socket.ReceiveFromAsync(_owner._peek, SocketFlags.Peek, address, _token);
-                    }
-                    else
-                    {
-                        pending = _owner._socket.ReceiveFromAsync(_buffer, SocketFlags.None, address, _token);
-                    }
-
+                    ValueTask<int> pending = PostReceive(address);
                     if (pending.IsCompletedSuccessfully)
                     {
                         if (Take(pending.Result, address, out received))
@@ -2141,6 +2276,17 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 error = exception;
                 return true;
             }
+        }
+
+        private ValueTask<int> PostReceive(SocketAddress address)
+        {
+            if (_coalesced)
+            {
+                address.Size = address.Buffer.Length;
+                return _owner._socket.ReceiveFromAsync(_owner._peek, SocketFlags.Peek, address, _token);
+            }
+
+            return _owner._socket.ReceiveFromAsync(_buffer, SocketFlags.None, address, _token);
         }
 
         // Drains the socket and parks on its slot when it is empty. The registration is level triggered, so a datagram
@@ -2201,17 +2347,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 _macCancel = default;
                 if (!registration.IsRegistered)
                 {
-                    // A retired registration is not a closed socket. Its filter was removed because a reader's callback
-                    // threw, and falling through to the portable read there would leave the connection alive with no
-                    // receive at all — the fault has to reach the caller so it can fail the connection.
-                    if (registration.Fault is Exception fault)
-                    {
-                        error = new UdpTransportFaultException(
-                            "The Darwin read poller retired this socket's read filter.", fault);
-                        return true;
-                    }
-
-                    return Pump(out received, out error);
+                    return TryFaultOrPortable(registration, ref received, ref error);
                 }
             }
         }
@@ -2220,6 +2356,21 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             error = exception;
             return true;
         }
+    }
+
+    // A retired registration is not a closed socket. Its filter was removed because a reader's callback
+    // threw, and falling through to the portable read there would leave the connection alive with no
+    // receive at all — the fault has to reach the caller so it can fail the connection.
+    private bool TryFaultOrPortable(KqueueUdpRegistration registration, ref UdpReceived received, ref Exception? error)
+    {
+        if (registration.Fault is Exception fault)
+        {
+            error = new UdpTransportFaultException(
+                "The Darwin read poller retired this socket's read filter.", fault);
+            return true;
+        }
+
+        return Pump(out received, out error);
     }
 
         /// <summary>A datagram arrived on the shard thread. The drain runs there so the loop is resumed with the bytes.</summary>
@@ -2664,57 +2815,11 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
             stops = 0;
             Span<byte> raw = stackalloc byte[MacUdp.AddressLengthV6];
             Span<byte> address = stackalloc byte[16];
-            if (MacUdp.BatchReceiveAvailable)
+            if (TryFillMacBatch(socket, limit, address, out int batchReads, out int batchStops))
             {
-                int batched = MacUdp.TryReceiveBatch(
-                    socket,
-                    _storage.AsSpan(0, limit * SliceBytes),
-                    SliceBytes,
-                    limit,
-                    _lengths.AsSpan(0, limit),
-                    _rawAddresses.AsSpan(0, limit * MacUdp.AddressLengthV6),
-                    _rawAddressLengths.AsSpan(0, limit));
-                if (batched > 0)
-                {
-                    for (int i = 0; i < batched; i++)
-                    {
-                        int sourceLength = _rawAddressLengths[i];
-                        if (!MacUdp.TryUnpackAddress(
-                                _rawAddresses.AsSpan(i * MacUdp.AddressLengthV6, sourceLength),
-                                sourceLength,
-                                address,
-                                out int unpacked,
-                                out int port)
-                            || unpacked == 0)
-                        {
-                            // A source this host does not understand ends the drain, as it does on the single-datagram read.
-                            _count = i;
-                            stops++;
-                            return;
-                        }
-
-                        _ports[i] = port;
-                        address.Slice(0, unpacked).CopyTo(_addresses.AsSpan(i * 16, unpacked));
-                        _addressLengths[i] = unpacked;
-                    }
-
-                    _count = batched;
-                    reads = batched;
-                    if (batched < limit)
-                    {
-                        // The batch call takes everything the queue held up to the limit, so a short result means the queue ran dry.
-                        stops++;
-                    }
-
-                    return;
-                }
-
-                if (batched == 0)
-                {
-                    // The batch read found an empty queue, which is the same stop the loop below reports.
-                    stops++;
-                    return;
-                }
+                reads = batchReads;
+                stops = batchStops;
+                return;
             }
 
             while (_count < limit)
@@ -2738,6 +2843,68 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
                 _lengths[_count] = read;
                 _count++;
             }
+        }
+
+        private bool TryFillMacBatch(Socket socket, int limit, Span<byte> address, out int reads, out int stops)
+        {
+            reads = 0;
+            stops = 0;
+            if (!MacUdp.BatchReceiveAvailable)
+            {
+                return false;
+            }
+
+            int batched = MacUdp.TryReceiveBatch(
+                socket,
+                _storage.AsSpan(0, limit * SliceBytes),
+                SliceBytes,
+                limit,
+                _lengths.AsSpan(0, limit),
+                _rawAddresses.AsSpan(0, limit * MacUdp.AddressLengthV6),
+                _rawAddressLengths.AsSpan(0, limit));
+            if (batched > 0)
+            {
+                for (int i = 0; i < batched; i++)
+                {
+                    int sourceLength = _rawAddressLengths[i];
+                    if (!MacUdp.TryUnpackAddress(
+                            _rawAddresses.AsSpan(i * MacUdp.AddressLengthV6, sourceLength),
+                            sourceLength,
+                            address,
+                            out int unpacked,
+                            out int port)
+                        || unpacked == 0)
+                    {
+                        // A source this host does not understand ends the drain, as it does on the single-datagram read.
+                        _count = i;
+                        stops++;
+                        return true;
+                    }
+
+                    _ports[i] = port;
+                    address.Slice(0, unpacked).CopyTo(_addresses.AsSpan(i * 16, unpacked));
+                    _addressLengths[i] = unpacked;
+                }
+
+                _count = batched;
+                reads = batched;
+                if (batched < limit)
+                {
+                    // The batch call takes everything the queue held up to the limit, so a short result means the queue ran dry.
+                    stops++;
+                }
+
+                return true;
+            }
+
+            if (batched == 0)
+            {
+                // The batch read found an empty queue, which is the same stop the loop below reports.
+                stops++;
+                return true;
+            }
+
+            return false;
         }
     }
 }

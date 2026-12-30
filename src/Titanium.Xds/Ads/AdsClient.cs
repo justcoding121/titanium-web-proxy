@@ -43,7 +43,6 @@ public sealed class AdsClient : IAsyncDisposable
     private readonly SemaphoreSlim _applyGate = new(1, 1);
     private readonly object _channelGate = new();
     private GrpcChannel? _channel;
-    private AggregatedDiscoveryService.AggregatedDiscoveryServiceClient? _client;
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
     private bool _stopped;
@@ -109,7 +108,6 @@ public sealed class AdsClient : IAsyncDisposable
         {
             channel = _channel;
             _channel = null;
-            _client = null;
         }
 
         channel?.Dispose();
@@ -155,7 +153,6 @@ public sealed class AdsClient : IAsyncDisposable
                     {
                         previous = _channel;
                         _channel = created;
-                        _client = createdClient;
                     }
                 }
 

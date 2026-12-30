@@ -129,7 +129,7 @@ public sealed class WindowsKerberosDelegationProvider : IUpstreamImpersonationPr
 
             // WindowsIdentity(upn) asks LSA for a KERB_S4U_LOGON token: this is S4U2Self, which is exactly
             // what protocol transition needs to obtain a ticket for a client that never proved a password.
-            return new WindowsIdentity(upn!);
+            return new WindowsIdentity(upn);
         }
 
         var downstream = context.ClientIdentity as WindowsIdentity
@@ -152,7 +152,7 @@ public sealed class WindowsKerberosDelegationProvider : IUpstreamImpersonationPr
     ///     Runs the outbound negotiation for one leg, binding the token to the origin TLS endpoint when a
     ///     channel binding is available (extended protection).
     /// </summary>
-    private string? Exchange(UpstreamImpersonationContext context, byte[]? serverChallenge,
+    private static string? Exchange(UpstreamImpersonationContext context, byte[]? serverChallenge,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -352,7 +352,7 @@ public sealed class WindowsKerberosDelegationProvider : IUpstreamImpersonationPr
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
 
-        var trimmed = name!.Trim();
+        var trimmed = name.Trim();
         if (trimmed.Contains('@', StringComparison.Ordinal)) return trimmed;
 
         var separator = trimmed.IndexOf('\\', StringComparison.Ordinal);

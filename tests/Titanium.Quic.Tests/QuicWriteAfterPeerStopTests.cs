@@ -113,15 +113,16 @@ public sealed class QuicWriteAfterPeerStopTests
             QuicException failure = Assert.ThrowsExactly<QuicException>(() =>
                 session.SendAndScheduleFlushOwned(
                     new ManagedQuicStream(session, 0, QuicStreamType.Bidirectional),
-                    buffer,
-                    4,
-                    4096,
+                    new QuicConnectionSession.OwnedWrite(
+                        buffer,
+                        4,
+                        4096,
+                        b =>
+                        {
+                            returned++;
+                            returnedBuffer = b;
+                        }),
                     completeWrites: false,
-                    b =>
-                    {
-                        returned++;
-                        returnedBuffer = b;
-                    },
                     ref completed,
                     ref written));
 

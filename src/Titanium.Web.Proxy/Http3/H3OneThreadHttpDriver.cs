@@ -33,6 +33,9 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class H3OneThreadHttpDriver
 {
+    private const string ClientResetMessage = "The client reset the stream.";
+    private const string UrlRoot = "/";
+
     internal static long LoopCompletions;
     internal static long HandoffsBeforeWrite;
     internal static long HandoffsAfterHead;
@@ -109,7 +112,7 @@ internal sealed class H3OneThreadHttpDriver
     private CancellationToken _token;
     private ManagedQuicListener.OneThreadLoop _loop = null!;
     private readonly Action _continue;
-    private byte[] _buf = [];
+    private byte[] _buf;
     private int _filled;
     private List<(string Name, string Value)>? _headers;
     private string? _decodedMethod;
@@ -133,7 +136,6 @@ internal sealed class H3OneThreadHttpDriver
     private int _bodySent;
     private bool _headersWritten;
     private bool _writePending;
-    private bool _pendingIsFlush;
     private ValueTask _pendingClientWrite;
     private bool _relayHandedOff;
     private byte[]? _relayBuf;
@@ -256,7 +258,6 @@ internal sealed class H3OneThreadHttpDriver
         _bodySent = 0;
         _headersWritten = false;
         _writePending = false;
-        _pendingIsFlush = false;
         _pendingClientWrite = default;
         _relayHandedOff = false;
         _relayBuf = null;
@@ -274,7 +275,6 @@ internal sealed class H3OneThreadHttpDriver
         _pendingPlain = null;
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         _bound = true;
         unchecked
@@ -562,7 +562,7 @@ internal sealed class H3OneThreadHttpDriver
         var authority = _decodedAuthority;
         var path = _decodedPath;
         var protocol = _decodedProtocol;
-        var hasBody = HasPositiveContentLength(_headers!) || HasTransferEncoding(_headers!);
+        var hasBody = HasPositiveContentLength(_headers) || HasTransferEncoding(_headers);
         if (headersFit
             && !_stream.IsAtReadEnd
             && method is "GET" or "HEAD"
@@ -590,7 +590,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _method = method;
-        _path = path.StartsWith('/') ? path : "/" + path;
+        _path = path.StartsWith(UrlRoot, StringComparison.Ordinal) ? path : UrlRoot + path;
         _authority = authority;
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
@@ -619,7 +619,6 @@ internal sealed class H3OneThreadHttpDriver
             server, endPoint, auth.CustomUpStreamProxy, server.UpStreamEndPoint,
             _target.Host, _target.Port, _target.ConnectHost, _target.ConnectPort);
         var pool = H3OneThreadH2Pools.For(_loop);
-        _h2PoolKey = key;
         _h2Loop = new H3OneThreadH2LoopAdapter(_loop);
         if (pool.TryRent(key, out var owner) && owner != null)
         {
@@ -720,7 +719,6 @@ internal sealed class H3OneThreadHttpDriver
 
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         Succeed();
     }
@@ -734,7 +732,6 @@ internal sealed class H3OneThreadHttpDriver
 
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         Fail(ex);
     }
@@ -1032,7 +1029,6 @@ internal sealed class H3OneThreadHttpDriver
     private byte[]? _pendingPlain;
     private H3OneThreadH2Request? _h2Request;
     private IH3OneThreadH2Owner? _h2Owner;
-    private string? _h2PoolKey;
     private IH3OneThreadH2Loop? _h2Loop;
 
     private void OnOriginWritable(uint events)
@@ -1159,7 +1155,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1293,8 +1289,7 @@ internal sealed class H3OneThreadHttpDriver
         var mayHaveBody = Http3OriginBridge.ResponseMayHaveBody(status, _method, contentLength, chunked, close);
         if (status is >= 100 and < 200
             || chunked
-            || (mayHaveBody && contentLength < 0)
-            || close && mayHaveBody && contentLength < 0)
+            || (mayHaveBody && contentLength < 0))
         {
             HandoffAfterHead("chunked-or-unknown-length");
             return;
@@ -1352,7 +1347,7 @@ internal sealed class H3OneThreadHttpDriver
             {
                 if (ClientReset())
                 {
-                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                    Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 }
 
                 return;
@@ -1367,12 +1362,10 @@ internal sealed class H3OneThreadHttpDriver
             Interlocked.Increment(ref OriginBodyReadsForTest);
             var before = _bodySent;
             var drained = false;
-            if (_headersWritten || _origin!.Stream.UnreadCount > 0 || FillForFirstBody())
+            if ((_headersWritten || _origin!.Stream.UnreadCount > 0 || FillForFirstBody())
+                && ((!_headersWritten && !WriteHeaders()) || !WriteAvailableBody(out drained)))
             {
-                if ((!_headersWritten && !WriteHeaders()) || !WriteAvailableBody(out drained))
-                {
-                    return;
-                }
+                return;
             }
 
             if (_bodySent > before && !drained)
@@ -1594,7 +1587,7 @@ internal sealed class H3OneThreadHttpDriver
         {
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -1615,7 +1608,6 @@ internal sealed class H3OneThreadHttpDriver
     private void PauseForWrite(ValueTask write, bool flush)
     {
         _writePending = true;
-        _pendingIsFlush = flush;
         _pendingClientWrite = write;
         _writeEpoch = _epoch;
         if (write.IsCompleted)
@@ -1660,7 +1652,7 @@ internal sealed class H3OneThreadHttpDriver
             pending.GetAwaiter().GetResult();
             if (ClientReset())
             {
-                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, "The client reset the stream."));
+                Fail(new Http3StreamException(Http3ErrorCode.RequestCancelled, ClientResetMessage));
                 return;
             }
 
@@ -1966,6 +1958,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
+            // Best-effort notification during cleanup; the stream is already being torn down.
         }
 
         _stream.Dispose();
@@ -2008,6 +2001,7 @@ internal sealed class H3OneThreadHttpDriver
         }
         catch (Exception)
         {
+            // Best-effort notification during cleanup; the stream is already being torn down.
         }
 
         _stream.Dispose();
@@ -2089,7 +2083,6 @@ internal sealed class H3OneThreadHttpDriver
         var h2Owner = _h2Owner;
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         if (h2Request != null)
         {
@@ -2356,7 +2349,7 @@ internal static class H3OneThreadOriginPool
             return false;
         }
 
-        return idle.TryRent(target, out connection, out tls);
+        return idle.TryTakeIdle(target, out connection, out tls);
     }
 
     internal static void Return(
@@ -2383,7 +2376,7 @@ internal static class H3OneThreadOriginPool
 
         internal LoopIdle(ManagedQuicListener.OneThreadLoop loop) => _loop = loop;
 
-        internal bool TryRent(
+        internal bool TryTakeIdle(
             Http3OriginBridge.FlatOriginTarget target,
             out TcpServerConnection? connection,
             out H3OneThreadOriginTls? tls)

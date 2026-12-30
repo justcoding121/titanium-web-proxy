@@ -30,7 +30,7 @@ public sealed class QuicIdleCompletionTests
             callbackRan = true;
             return true;
         });
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId), serverName: "localhost");
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId));
         client.ObserveTime(Now);
         client.SetLocalIdleTimeout((ulong)Idle.TotalMilliseconds);
@@ -55,7 +55,7 @@ public sealed class QuicIdleCompletionTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId), serverName: "localhost");
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         server.StartServer(serverId, certificate: null, QuicConnectionSession.Parameters(client: false, serverId));
         server.ObserveTime(Now);
         server.SetLocalIdleTimeout((ulong)Idle.TotalMilliseconds);
@@ -89,7 +89,7 @@ public sealed class QuicIdleCompletionTests
         byte[] serverId = QuicConnectionSession.NewConnectionId();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, idleTimeoutMs: (ulong)Idle.TotalMilliseconds), serverName: "localhost");
+        client.StartClient(path, clientId, serverId, QuicConnectionSession.Parameters(client: true, clientId, new QuicConnectionSession.TransportParameterOptions(idleTimeoutMs: (ulong)Idle.TotalMilliseconds)), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost" });
         server.StartServer(serverId, certificate, QuicConnectionSession.Parameters(client: false, serverId));
         byte[] buffer = new byte[16384];
         byte[]? serverDatagram = null;

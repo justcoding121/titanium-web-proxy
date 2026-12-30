@@ -118,24 +118,19 @@ public sealed class ManagedQuicConnection : IAsyncDisposable
             byte[] remoteId = QuicConnectionSession.NewConnectionId();
             PathInfo path = QuicConnectionSession.PathOf(transport.LocalEndpoint, remote);
             PrepareClient(core, session, options);
-            core.StartClient(
-                path,
-                localId,
-                remoteId,
-                QuicConnectionSession.Parameters(
-                    client: true,
-                    localId,
-                    (ulong)options.MaxInboundBidirectionalStreams,
-                    (ulong)options.MaxInboundUnidirectionalStreams,
-                    idleMs,
-                    (ulong)options.MaxDatagramFrameSize,
-                    options.AckDelayExponentForTest),
-                default,
-                serverName,
-                QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
-                options.FingerprintProfile,
-                entropy: null,
-                algorithmPolicy: options.AlgorithmPolicy);
+            var parameters = new QuicConnectionSession.TransportParameterOptions(
+                maxStreamsBidi: (ulong)options.MaxInboundBidirectionalStreams,
+                maxStreamsUni: (ulong)options.MaxInboundUnidirectionalStreams,
+                idleTimeoutMs: idleMs,
+                maxDatagramFrameSize: (ulong)options.MaxDatagramFrameSize,
+                ackDelayExponent: options.AckDelayExponentForTest);
+            core.StartClient(path, localId, remoteId, QuicConnectionSession.Parameters(client: true, localId, in parameters), new QuicConnectionCore.ClientStartOptions
+                {
+                    ServerName = serverName,
+                    ApplicationProtocols = QuicConnectionSession.ProtocolNames(options.ClientAuthenticationOptions?.ApplicationProtocols),
+                    FingerprintProfile = options.FingerprintProfile,
+                    AlgorithmPolicy = options.AlgorithmPolicy,
+                });
             session.StartClientLoop();
             var connection = new ManagedQuicConnection(session);
             using var timeout = new CancellationTokenSource(budget);

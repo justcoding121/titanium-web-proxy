@@ -453,7 +453,7 @@ internal sealed class PacInterpreter
             : DateTimeOffset.FromUnixTimeMilliseconds((long)milliseconds);
     }
 
-    private JsValue GetMember(JsValue target, JsValue name)
+    private static JsValue GetMember(JsValue target, JsValue name)
     {
         var key = name.ToText();
 
@@ -537,7 +537,7 @@ internal sealed class PacInterpreter
         return null;
     }
 
-    private void SetMember(JsValue target, string name, JsValue value)
+    private static void SetMember(JsValue target, string name, JsValue value)
     {
         if (target.Kind == JsKind.Array && target.Items is not null)
         {
@@ -798,7 +798,7 @@ internal sealed class PacInterpreter
     private static IPAddress Normalize(IPAddress address) =>
         address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
-    private bool TryMatchPrefix(IPAddress candidate, string prefix)
+    private static bool TryMatchPrefix(IPAddress candidate, string prefix)
     {
         var slash = prefix.IndexOf('/');
         if (slash < 0)
@@ -1075,7 +1075,5 @@ internal sealed class PacInterpreter
         public override int ParameterCount => Declaration.Parameters.Count;
 
         public override string Name => Declaration.Name;
-
-        public JsValue Invoke(JsValue[] arguments) => interpreter.CallFunction(this, arguments);
     }
 }

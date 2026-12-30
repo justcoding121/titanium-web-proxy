@@ -454,41 +454,20 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
                     return sentDatagrams > 0;
                 }
 
-                bool accepted = false;
-                for (int attempt = 0; attempt < 5; attempt++)
+                int sendResult = TrySendDatagram(fd, datagram, address, out bool blocked);
+                if (sendResult < 0)
                 {
-                    int result;
-                    int error;
-                    if (SendProbe != null)
-                    {
-                        result = SendProbe(out error);
-                    }
-                    else
-                    {
-                        result = MacUdpNative.Send(fd, datagram, address, MessageDontWait, out error);
-                    }
-
-                    if (result >= 0)
-                    {
-                        sentDatagrams++;
-                        sentBytes += result;
-                        accepted = true;
-                        break;
-                    }
-
-                    if (error == Interrupted)
-                    {
-                        continue;
-                    }
-
-                    wouldBlock = error == Again || error == NoBuffers;
+                    wouldBlock = blocked;
                     return sentDatagrams > 0 || wouldBlock;
                 }
 
-                if (!accepted)
+                if (sendResult == 0)
                 {
                     return sentDatagrams > 0;
                 }
+
+                sentDatagrams++;
+                sentBytes += sendResult;
             }
 
             return true;
@@ -504,6 +483,39 @@ internal static unsafe partial class MacUdp // NOSONAR S6640 -- the socket calls
                 handle!.DangerousRelease();
             }
         }
+    }
+
+    private static int TrySendDatagram(int fd, ReadOnlySpan<byte> datagram, ReadOnlySpan<byte> address, out bool blocked)
+    {
+        blocked = false;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            int result;
+            int error;
+            if (SendProbe != null)
+            {
+                result = SendProbe(out error);
+            }
+            else
+            {
+                result = MacUdpNative.Send(fd, datagram, address, MessageDontWait, out error);
+            }
+
+            if (result >= 0)
+            {
+                return result;
+            }
+
+            if (error == Interrupted)
+            {
+                continue;
+            }
+
+            blocked = error == Again || error == NoBuffers;
+            return -1;
+        }
+
+        return 0;
     }
 
     private static bool ReceiveLeased(Socket socket, Span<byte> buffer, Span<byte> rawAddress, out int addressLength, out int received)

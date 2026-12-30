@@ -227,7 +227,7 @@ public sealed class JsonAccessLogWriter : IDisposable
             {
                 json.Reset(buffer);
                 WriteEntry(json, item.Entry, item.Timestamp);
-                json.Flush();
+                await json.FlushAsync().ConfigureAwait(false);
                 buffer.Write(NewLine);
             }
 
@@ -235,7 +235,7 @@ public sealed class JsonAccessLogWriter : IDisposable
                 continue;
 
             _file.Write(buffer.WrittenSpan);
-            _file.Flush();
+            await _file.FlushAsync().ConfigureAwait(false);
             buffer.Clear();
         }
     }

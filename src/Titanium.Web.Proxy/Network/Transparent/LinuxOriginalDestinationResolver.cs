@@ -39,9 +39,6 @@ public sealed class LinuxOriginalDestinationResolver : IOriginalDestinationResol
     /// <summary><c>SOL_IPV6</c> on Linux.</summary>
     private const int SolIpv6 = 41;
 
-    /// <summary><c>SOL_SOCKET</c>.</summary>
-    private const int SolSocket = 1;
-
     /// <summary><c>SO_ORIGINAL_DST</c> as consumed by iptables' REDIRECT target.</summary>
     public const int SoOriginalDst = 80;
 

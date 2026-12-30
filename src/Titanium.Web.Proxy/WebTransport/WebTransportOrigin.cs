@@ -36,46 +36,8 @@ internal static class WebTransportOrigin
             Stream stream = tcp.GetStream();
             if (https)
             {
-                var effectiveTimeout = ConnectHandshakeBudget.FormatTimeout(connectTimeout);
-                using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, connectTimeout);
-                if (useManagedTls)
-                {
-                    var managed = new TlsStream(stream, leaveInnerStreamOpen: false, tlsOptions);
-                    await ConnectHandshakeBudget.AwaitHandshakeAsync(
-                        managed.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                        {
-                            TargetHost = host,
-                            EnabledSslProtocols = SslProtocols.None,
-                            CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                        }, handshakeBudget.Token),
-                        handshakeBudget,
-                        () =>
-                        {
-                            try { managed.Dispose(); } catch { }
-                            try { tcp.Dispose(); } catch { }
-                        },
-                        host, port, connectTimeout, effectiveTimeout).ConfigureAwait(false);
-                    stream = managed;
-                }
-                else
-                {
-                var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
-                await ConnectHandshakeBudget.AwaitHandshakeAsync(
-                    ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                    {
-                        TargetHost = host,
-                        EnabledSslProtocols = SslProtocols.None,
-                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                    }, handshakeBudget.Token),
-                    handshakeBudget,
-                    () =>
-                    {
-                        try { ssl.Dispose(); } catch { }
-                        try { tcp.Dispose(); } catch { }
-                    },
-                    host, port, connectTimeout, effectiveTimeout).ConfigureAwait(false);
-                stream = ssl;
-                }
+                stream = await AuthenticateOriginAsync(tcp, stream, useManagedTls,
+                    new OriginTlsTarget(host, port, tlsOptions, connectTimeout), cancellationToken).ConfigureAwait(false);
             }
 
             var request = Encoding.ASCII.GetBytes(
@@ -200,6 +162,54 @@ internal static class WebTransportOrigin
         }
 
         return null;
+    }
+
+    private readonly record struct OriginTlsTarget(string Host, int Port, TlsStreamOptions? TlsOptions, TimeSpan? ConnectTimeout);
+
+    private static async Task<Stream> AuthenticateOriginAsync(
+        TcpClient tcp, Stream inner, bool useManagedTls, OriginTlsTarget target, CancellationToken cancellationToken)
+    {
+        var effectiveTimeout = ConnectHandshakeBudget.FormatTimeout(target.ConnectTimeout);
+        using var handshakeBudget = new ConnectHandshakeBudget(cancellationToken, target.ConnectTimeout);
+        Stream stream = useManagedTls
+            ? new TlsStream(inner, leaveInnerStreamOpen: false, target.TlsOptions)
+            : new SslStream(inner, leaveInnerStreamOpen: false);
+
+        await ConnectHandshakeBudget.AwaitHandshakeAsync(
+            AuthenticateAsync(stream, target.Host, handshakeBudget.Token),
+            handshakeBudget,
+            () =>
+            {
+                DisposeQuietly(stream);
+                DisposeQuietly(tcp);
+            },
+            target.Host, target.Port, target.ConnectTimeout, effectiveTimeout).ConfigureAwait(false);
+        return stream;
+    }
+
+    private static Task AuthenticateAsync(Stream stream, string host, CancellationToken cancellationToken)
+    {
+        var options = new SslClientAuthenticationOptions
+        {
+            TargetHost = host,
+            EnabledSslProtocols = SslProtocols.None,
+            CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+        };
+        return stream is TlsStream managed
+            ? managed.AuthenticateAsClientAsync(options, cancellationToken)
+            : ((SslStream)stream).AuthenticateAsClientAsync(options, cancellationToken);
+    }
+
+    private static void DisposeQuietly(IDisposable disposable)
+    {
+        try
+        {
+            disposable.Dispose();
+        }
+        catch (Exception)
+        {
+            // Best-effort cleanup during a failed origin handshake; nothing remains to recover.
+        }
     }
 
     private static bool HttpHeaderHasDelimiter(string value) =>

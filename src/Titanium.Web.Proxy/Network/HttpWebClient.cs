@@ -372,17 +372,15 @@ public class HttpWebClient
             url = Request.Url;
 
             if (!upstreamProxy!.UseDefaultCredentials &&
-                !string.IsNullOrEmpty(upstreamProxy.UserName) && upstreamProxy.Password != null)
+                !string.IsNullOrEmpty(upstreamProxy.UserName) && upstreamProxy.Password != null &&
+                Request.Headers.GetFirstHeader(KnownHeaders.ProxyAuthorization) == null)
             {
                 // A scheme-driven handshake (Digest, Negotiate/NTLM, ...) already put its own value on the
                 // request. Adding Basic here as well would send two Proxy-Authorization headers, and the
                 // upstream proxy would read the Basic one first - silently discarding the handshake this
                 // proxy just completed.
-                if (Request.Headers.GetFirstHeader(KnownHeaders.ProxyAuthorization) == null)
-                {
-                    upstreamProxyUserName = upstreamProxy.UserName;
-                    upstreamProxyPassword = upstreamProxy.Password;
-                }
+                upstreamProxyUserName = upstreamProxy.UserName;
+                upstreamProxyPassword = upstreamProxy.Password;
             }
         }
         else if (!isTransparent)

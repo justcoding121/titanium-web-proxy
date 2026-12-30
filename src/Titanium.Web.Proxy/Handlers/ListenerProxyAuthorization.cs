@@ -41,7 +41,7 @@ public partial class ProxyServer
     {
         if (string.IsNullOrWhiteSpace(headerValue)) return false;
 
-        var header = headerValue!;
+        var header = headerValue;
         var firstSpace = header.IndexOf(' ');
 
         // Split at the first space only: a Digest value is a list of auth-params and a Bearer token may

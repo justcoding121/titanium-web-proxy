@@ -1621,11 +1621,7 @@ internal static class RunCommand
         // HTTP/3: server.enableHttp3 false wins; otherwise enable when the managed QUIC stack or
         // MsQuic is available, unless a listener sets enableHttp3: false. server.enableHttp3 true
         // already applied TryEnable in applier.
-        if (config.Server?.EnableHttp3 == false)
-        {
-            proxy.SetHttp3Enabled(false);
-        }
-        else if (!ShouldEnableHttp3(config))
+        if (config.Server?.EnableHttp3 == false || !ShouldEnableHttp3(config))
         {
             proxy.SetHttp3Enabled(false);
         }
@@ -1829,7 +1825,48 @@ internal static class RunCommand
             : IPAddress.Parse(host);
 
         var kind = ResolveListenerKind(listener);
-        ProxyEndPoint endPoint = kind switch
+        ProxyEndPoint endPoint = CreateEndPoint(kind, ip, listener, proxy);
+
+        endPoint.ReusePort = reusePort;
+        ApplyListenerOverrides(endPoint, listener);
+        var autoHttp3 = ConfigureHttp3Activation(proxy, endPoint, listener, deferHttp3);
+
+        ApplyStreamFilters(endPoint, listener, currentPlugins);
+        proxy.AddEndPoint(endPoint);
+        if (autoHttp3 && proxy.ProxyRunning && proxy.EnableHttp3)
+        {
+            StartOptionalHttp3(proxy, (TransparentProxyEndPoint)endPoint, listener);
+        }
+
+        if (endPoint is TransparentProxyEndPoint { ForwardHost: not null } transparent)
+        {
+            string mode;
+            if (!listener.DecryptSsl)
+            {
+                mode = "transparent";
+            }
+            else if (transparent.ForwardCleartext)
+            {
+                mode = "TLS-terminate";
+            }
+            else
+            {
+                mode = "TLS-reencrypt";
+            }
+
+            AsyncConsole.WriteLine(
+                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? (transparent.ForwardCleartext ? 80 : 443)}");
+        }
+        else
+        {
+            AsyncConsole.WriteLine($"Listener {host}:{listener.Port} {kind} decryptSsl={listener.DecryptSsl}");
+        }
+
+        return endPoint;
+    }
+
+    private static ProxyEndPoint CreateEndPoint(string kind, IPAddress ip, ListenerConfig listener, ProxyServer proxy) =>
+        kind switch
         {
             "socks" => CreateSocksEndPoint(ip, listener),
             "quic" or "transparent-quic" => CreateQuicEndPoint(ip, listener),
@@ -1842,8 +1879,9 @@ internal static class RunCommand
             _ => CreateExplicitEndPoint(ip, listener),
         };
 
-        endPoint.ReusePort = reusePort;
-        ApplyListenerOverrides(endPoint, listener);
+    private static bool ConfigureHttp3Activation(ProxyServer proxy, ProxyEndPoint endPoint,
+        ListenerConfig listener, Action<Action>? deferHttp3)
+    {
         var autoHttp3 = deferHttp3 is null
             && listener.EnableHttp3 is null
             && endPoint is TransparentProxyEndPoint { EnableHttp3: true };
@@ -1861,27 +1899,7 @@ internal static class RunCommand
             ((TransparentProxyEndPoint)endPoint).EnableHttp3 = false;
         }
 
-        ApplyStreamFilters(endPoint, listener, currentPlugins);
-        proxy.AddEndPoint(endPoint);
-        if (autoHttp3 && proxy.ProxyRunning && proxy.EnableHttp3)
-        {
-            StartOptionalHttp3(proxy, (TransparentProxyEndPoint)endPoint, listener);
-        }
-
-        if (endPoint is TransparentProxyEndPoint { ForwardHost: not null } transparent)
-        {
-            var mode = !listener.DecryptSsl
-                ? "transparent"
-                : transparent.ForwardCleartext ? "TLS-terminate" : "TLS-reencrypt";
-            AsyncConsole.WriteLine(
-                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? (transparent.ForwardCleartext ? 80 : 443)}");
-        }
-        else
-        {
-            AsyncConsole.WriteLine($"Listener {host}:{listener.Port} {kind} decryptSsl={listener.DecryptSsl}");
-        }
-
-        return endPoint;
+        return autoHttp3;
     }
 
     private static string ResolveListenerKind(ListenerConfig listener)
@@ -2550,7 +2568,7 @@ internal static class RunCommand
                 $"HTTP/3 UDP {endPoint.IpAddress}:{endPoint.Port} is unavailable ({ex.GetBaseException().Message}); " +
                 $"listener {listener.Host}:{listener.Port} serves HTTP/1.1 and HTTP/2 over TCP only. " +
                 "Set listeners[].enableHttp3: false to silence this warning or free the UDP port to enable HTTP/3.";
-            proxy.Logger.LogWarning("{Message}", message);
+            proxy.Logger.LogWarning(ex, "{Message}", message);
             AsyncConsole.WriteError("warning: " + message);
         }
     }

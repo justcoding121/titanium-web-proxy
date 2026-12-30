@@ -132,7 +132,7 @@ public sealed unsafe class OpenSslAesGcmTests
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+        client.StartClient(Path, ClientId, ServerId, Parameters(true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"] });
         server.StartServer(ServerId, certificate, Parameters(false));
         Pump(client, server);
         Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
@@ -481,7 +481,7 @@ public sealed unsafe class OpenSslAesGcmTests
         SkipUnlessOpenSsl();
         FailPacketSealsThroughFake();
         using var client = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+        client.StartClient(Path, ClientId, ServerId, Parameters(true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"] });
         byte[] buffer = new byte[16384];
         client.PollTransmit(Now, buffer, out _);
         Assert.IsTrue(s_fakeNonceFails > 0);
@@ -630,7 +630,7 @@ public sealed unsafe class OpenSslAesGcmTests
         using X509Certificate2 certificate = Certificate();
         using var client = new QuicConnectionCore();
         using var server = new QuicConnectionCore();
-        client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"]);
+        client.StartClient(Path, ClientId, ServerId, Parameters(true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"] });
         server.StartServer(ServerId, certificate, Parameters(false));
         Pump(client, server);
         Assert.IsTrue(client.HandshakeComplete, "client handshake close {0}", client.CloseError);
@@ -992,11 +992,11 @@ public sealed unsafe class OpenSslAesGcmTests
         using var client = new QuicConnectionCore();
         if (chrome)
         {
-            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: new ChromeFingerprintProfile(new CounterEntropy(), null), entropy: new CounterEntropy());
+            client.StartClient(Path, ClientId, ServerId, Parameters(true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = new ChromeFingerprintProfile(new CounterEntropy(), null), Entropy = new CounterEntropy() });
         }
         else
         {
-            client.StartClient(Path, ClientId, ServerId, Parameters(true), serverName: "localhost", applicationProtocols: ["h3"], entropy: new CounterEntropy());
+            client.StartClient(Path, ClientId, ServerId, Parameters(true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], Entropy = new CounterEntropy() });
         }
 
         var datagrams = new List<byte>();

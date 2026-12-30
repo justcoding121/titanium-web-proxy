@@ -69,7 +69,8 @@ internal static class Wave42FatGapTestSupport
 
     internal delegate bool TryReadPrefixedIntDelegate(ReadOnlySpan<byte> data, int prefixBits, out ulong value,
         out int consumed);
-    internal delegate bool TryReadStringLiteralDelegate(ReadOnlySpan<byte> data, out string result, out int consumed);
+    internal delegate bool TryReadStringLiteralDelegate(ReadOnlySpan<byte> data, out string result, out int consumed,
+        Titanium.Http3.Http3AuthorityCache? cache, bool rememberAuthority);
     internal delegate string HuffmanDecodeDelegate(ReadOnlySpan<byte> data);
     internal delegate int WriteHpackPrefixedIntDelegate(Span<byte> dest, byte patternByte, int prefixBits, ulong value);
     internal delegate int WriteHpackAsciiLiteralBytesDelegate(Span<byte> dest, ReadOnlySpan<byte> value);

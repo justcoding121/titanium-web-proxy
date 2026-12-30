@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Titanium.Quic;
 
@@ -80,7 +81,7 @@ internal sealed class QuicBufferCache
 
     private readonly Stack<byte[]> _stream = new();
 
-    private readonly object _streamGate = new();
+    private readonly Lock _streamGate = new();
 
     /// <summary>Bytes in a drain buffer. Matches the 64 KiB stream slot; the drain path rents one per flush.</summary>
     internal const int DrainBytes = 64 * 1024;
@@ -90,7 +91,7 @@ internal sealed class QuicBufferCache
 
     private readonly Stack<byte[]> _drain = new();
 
-    private readonly object _drainGate = new();
+    private readonly Lock _drainGate = new();
 
     /// <summary>A buffer of at least <paramref name="minimum"/> bytes, or a shared-pool rent above the largest slab slot.</summary>
     internal byte[] Rent(int minimum)

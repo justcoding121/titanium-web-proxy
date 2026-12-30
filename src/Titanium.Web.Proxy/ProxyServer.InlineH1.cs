@@ -19,9 +19,6 @@ namespace Titanium.Web.Proxy;
 /// </summary>
 public partial class ProxyServer
 {
-    private readonly ConcurrentQueue<(H1InlineEndpoint EndPoint, int Descriptor, H1InlineHandoffReason Reason)>
-        inlineHandOffs = new();
-
     /// <summary>Inline pairs holding an admission slot, so a drain can exclude them from the handler wait.</summary>
     private int inlineAdmittedConnections;
 

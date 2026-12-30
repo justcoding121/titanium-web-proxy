@@ -174,7 +174,7 @@ internal sealed class Http3Pool : IDisposable
                     }
                     else if (CountLive(bucket) < MaxConnections(handler))
                     {
-                        rented = await OpenAsync(handler, uri, authority, port, bucket, cancellationToken).ConfigureAwait(false);
+                        rented = await OpenAsync(handler, uri, port, bucket, cancellationToken).ConfigureAwait(false);
                         bucket.SignalWaiters(Volatile.Read(ref bucket.Waiters));
                     }
                     else
@@ -226,7 +226,6 @@ internal sealed class Http3Pool : IDisposable
     private async Task<Entry> OpenAsync(
         TitaniumHttpHandler handler,
         Uri uri,
-        string authority,
         int port,
         AuthorityBucket bucket,
         CancellationToken cancellationToken)

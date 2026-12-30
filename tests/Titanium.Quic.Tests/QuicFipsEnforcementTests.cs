@@ -102,7 +102,7 @@ public sealed class QuicFipsEnforcementTests
             QuicManagedAesGcm.ResetForTest();
             OpenSslAesGcmLibrary.ResetForTest();
             using var client = new QuicConnectionCore();
-            client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), serverName: "localhost", applicationProtocols: ["h3"]);
+            client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"] });
             byte[] hello = CaptureClientHello(client);
 
             byte[] ciphers = ParseCipherSuites(hello);
@@ -161,7 +161,7 @@ public sealed class QuicFipsEnforcementTests
             using X509Certificate2 certificate = Certificate();
             using var client = new QuicConnectionCore();
             using var server = new QuicConnectionCore();
-            client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), serverName: "localhost", applicationProtocols: ["h3"], fingerprintProfile: new TemplateFingerprintProfile(template));
+            client.StartClient(Path, ClientId, ServerId, Parameters(client: true, match: true), new QuicConnectionCore.ClientStartOptions { ServerName = "localhost", ApplicationProtocols = ["h3"], FingerprintProfile = new TemplateFingerprintProfile(template) });
 
             FipsEnvironment.Use(new EnabledProbe());
             server.StartServer(ServerId, certificate, Parameters(client: false, match: true));
