@@ -65,18 +65,18 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
             return 0;
         }
 
-        try
+        int read = _socket.Receive(buffer, SocketFlags.None, out SocketError error);
+        if (error == SocketError.Success)
         {
-            return _socket.Receive(buffer, SocketFlags.None);
+            return read;
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+
+        if (error == SocketError.WouldBlock)
         {
             return ReadAfterWouldBlock(buffer);
         }
-        catch (SocketException e)
-        {
-            throw MapSocketException(e);
-        }
+
+        throw MapSocketException(new SocketException((int)error));
     }
 
     private int ReadAfterWouldBlock(Span<byte> buffer)
@@ -144,19 +144,18 @@ internal sealed class WindowsSocketStream : Stream, ISyscallTransport
             return new ValueTask<int>(0);
         }
 
-        try
+        int read = _socket.Receive(buffer.Span, SocketFlags.None, out SocketError error);
+        if (error == SocketError.Success)
         {
-            int read = _socket.Receive(buffer.Span, SocketFlags.None);
             return new ValueTask<int>(read);
         }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.WouldBlock)
+
+        if (error == SocketError.WouldBlock)
         {
             return ReceiveSlowAsync(buffer, cancellationToken);
         }
-        catch (SocketException e)
-        {
-            return ValueTask.FromException<int>(MapSocketException(e));
-        }
+
+        return ValueTask.FromException<int>(MapSocketException(new SocketException((int)error)));
     }
 
     private async ValueTask<int> ReceiveSlowAsync(Memory<byte> buffer, CancellationToken cancellationToken)

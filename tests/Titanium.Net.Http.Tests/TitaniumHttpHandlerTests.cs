@@ -6456,6 +6456,123 @@ public sealed class TitaniumHttpHandlerTests
     }
 
     [TestMethod]
+    public void PooledInnerRequestIsReusedAndClearedBetweenCalls()
+    {
+        using HttpRequestMessage first = new(HttpMethod.Get, "https://example.com/first");
+        first.Headers.TryAddWithoutValidation("X-Leak", "1");
+        HttpRequestMessage inner = TitaniumHttpHandler.RentInnerForTest(
+            first,
+            HttpVersion.Version20,
+            HttpVersionPolicy.RequestVersionExact);
+        Assert.AreEqual(HttpMethod.Get, inner.Method);
+        Assert.AreEqual(HttpVersion.Version20, inner.Version);
+        Assert.AreEqual(HttpVersionPolicy.RequestVersionExact, inner.VersionPolicy);
+        Assert.AreEqual("http://example.com:443/first", inner.RequestUri!.ToString());
+        Assert.AreEqual("example.com", inner.Headers.Host);
+        Assert.IsTrue(inner.Headers.NonValidated.TryGetValues("X-Leak", out _));
+        TitaniumHttpHandler.ReleaseInnerForTest(inner, https: true);
+
+        using HttpRequestMessage second = new(HttpMethod.Get, "https://example.com/second");
+        HttpRequestMessage reused = TitaniumHttpHandler.RentInnerForTest(
+            second,
+            HttpVersion.Version20,
+            HttpVersionPolicy.RequestVersionExact);
+        Assert.AreSame(inner, reused);
+        Assert.AreEqual("http://example.com:443/second", reused.RequestUri!.ToString());
+        Assert.AreEqual("example.com", reused.Headers.Host);
+        Assert.IsFalse(reused.Headers.NonValidated.TryGetValues("X-Leak", out _));
+        Assert.AreEqual(HttpVersion.Version20, reused.Version);
+        Assert.AreEqual(HttpVersionPolicy.RequestVersionExact, reused.VersionPolicy);
+        Assert.IsNull(reused.Content);
+        Assert.IsTrue(reused.Options.TryGetValue(TitaniumHttpHandler.ManagedTlsOption, out bool managed) && managed);
+
+        int before = TitaniumHttpHandler.PooledInnerCountForTest;
+        TitaniumHttpHandler.ReleaseInnerForTest(reused, https: true);
+        Assert.AreEqual(before + 1, TitaniumHttpHandler.PooledInnerCountForTest);
+        using HttpRequestMessage third = new(HttpMethod.Get, "https://example.com/second");
+        HttpRequestMessage fast = TitaniumHttpHandler.RentInnerForTest(
+            third,
+            HttpVersion.Version20,
+            HttpVersionPolicy.RequestVersionExact);
+        Assert.AreEqual(before, TitaniumHttpHandler.PooledInnerCountForTest);
+        Assert.AreSame(reused, fast);
+        Assert.AreEqual("http://example.com:443/second", fast.RequestUri!.ToString());
+        Assert.AreEqual("example.com", fast.Headers.Host);
+        TitaniumHttpHandler.ReleaseInnerForTest(fast, https: true);
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2ExactUsesThePlainPathAndSendsTheCallerHeader()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<byte[]> server = ServeHttp2CallerHeaderAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            request.Headers.TryAddWithoutValidation("X-Trace", "one");
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            string body = await response.Content.ReadAsStringAsync(cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode, body);
+            Assert.AreEqual("ok", body);
+            Assert.AreEqual(2, response.Version.Major);
+            Assert.AreEqual(HttpVersion.Version20, request.Version);
+            Assert.AreEqual(HttpVersionPolicy.RequestVersionExact, request.VersionPolicy);
+            Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
+            byte[] headers = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual("GET", ReadHttp2Method(headers), Convert.ToHexString(headers));
+            Assert.AreEqual("one", ReadHttp2HeaderValue(headers, "x-trace"), Convert.ToHexString(headers));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2OrLowerStillFallsBackOverHttp11()
+    {
+        await using LoopbackServer server = await LoopbackServer.StartAsync(
+            static app => app.MapGet("/protocol", (HttpRequest request) => Results.Text(request.Protocol)),
+            null,
+            HttpProtocols.Http1);
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false);
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + server.Port.ToString(CultureInfo.InvariantCulture) + "/protocol")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        Assert.AreEqual("HTTP/1.1", await response.Content.ReadAsStringAsync());
+        Assert.AreEqual(1, response.Version.Major);
+        Assert.AreSame(request, response.RequestMessage);
+    }
+
+    [TestMethod]
     [Timeout(60000)]
     public async Task Http2ExactDoesNotFallBackWhenTheServerResetsTheStream()
     {
