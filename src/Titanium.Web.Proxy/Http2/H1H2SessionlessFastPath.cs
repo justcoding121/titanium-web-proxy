@@ -523,7 +523,7 @@ internal static class H1H2SessionlessFastPath
     {
         var key = PoolKey(server, endPoint, target);
         var bytes = head.HeadLength + Math.Max(bodyLength, 0);
-        var rented = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(bytes, 1));
+        var rented = Http2WireBufferPool.Shared.Rent(Math.Max(bytes, 1));
         message.Span.Slice(0, bytes).CopyTo(rented);
         client.ConsumeUnread(bytes);
         var copy = rented.AsMemory(0, bytes);
@@ -548,7 +548,7 @@ internal static class H1H2SessionlessFastPath
         }
         finally
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            Http2WireBufferPool.Shared.Return(rented);
         }
     }
 
@@ -566,7 +566,7 @@ internal static class H1H2SessionlessFastPath
             }
             finally
             {
-                System.Buffers.ArrayPool<byte>.Shared.Return(direct.Wire);
+                Http2WireBufferPool.Shared.Return(direct.Wire);
             }
 
             return;

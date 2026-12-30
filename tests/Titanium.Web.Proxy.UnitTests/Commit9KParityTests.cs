@@ -517,23 +517,35 @@ public class Commit9KParityTests
     }
 
     [TestMethod]
-    public async Task Redrain_SkipsWhenOriginLegIsSet()
+    public async Task Redrain_SessionWithOriginLeg_DrainsParkedFrame()
     {
         using var cts = new CancellationTokenSource();
         var state = new Http2ConnectionState(12, cts);
         var connection = await CreateLoopbackConnectionAsync();
-        await using var writer = new Http2FrameWriter(connection.Stream, new SemaphoreSlim(1, 1));
+        using var output = new MemoryStream();
+        await using var writer = new Http2FrameWriter(output, new SemaphoreSlim(1, 1));
         var leg = new Http2OriginRelayPool.OriginLeg(connection, writer, new SemaphoreSlim(1, 1), false);
         try
         {
             var hooks = new Http2Helper.CopyDrainHooks(state, leg, false, _ => Task.CompletedTask, NullLogger.Instance);
-            var deferred = state.ServerOutboundDeferred;
+            var deferred = state.ClientOutboundDeferred;
             var flow = new Http2FlowController();
+            flow.RegisterStream(1);
+            var stream = state.RegisterCompressedRelayStream(1);
+            stream.RequestClosed = true;
+            var parked = ArrayPool<byte>.Shared.Rent(Http2FrameIntake.FrameHeaderPrefix + 1);
+            parked[Http2FrameIntake.FrameHeaderPrefix] = 0x33;
+            Assert.IsTrue(deferred.TryEnqueue(1, parked, Http2FrameIntake.FrameHeaderPrefix, 1, endStream: true));
+
             Http2Helper.RedrainSessionIfParked(leg, writer, 1, 1, deferred, flow, hooks, false);
-            Assert.AreEqual(0, deferred.PendingCount(1));
+
+            Assert.AreEqual(0, deferred.PendingCount(1),
+                "originReceiveLeg must not skip re-draining the client-bound deferred queue");
+            Assert.IsFalse(state.Streams.ContainsKey(1));
         }
         finally
         {
+            state.RemoveStream(1);
             connection.Dispose();
         }
     }

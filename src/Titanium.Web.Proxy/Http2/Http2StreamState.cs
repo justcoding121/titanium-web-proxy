@@ -108,11 +108,17 @@ internal sealed class Http2StreamState
     /// </summary>
     public CancellationTokenSource Cancellation { get; private set; }
 
+    private volatile bool requestClosed;
+
+    private volatile bool responseClosed;
+
+    private volatile bool uploadAbandoned;
+
     /// <summary>True once the request side (client -> proxy -> server) has seen END_STREAM or been reset.</summary>
-    public bool RequestClosed { get; set; }
+    public bool RequestClosed { get => requestClosed; set => requestClosed = value; }
 
     /// <summary>True once the response side (server -> proxy -> client) has seen END_STREAM or been reset.</summary>
-    public bool ResponseClosed { get; set; }
+    public bool ResponseClosed { get => responseClosed; set => responseClosed = value; }
 
     /// <summary>
     ///     True once the origin reset this stream after it had already answered, while the client was still
@@ -127,7 +133,7 @@ internal sealed class Http2StreamState
     ///         answers after 8 KiB of a 64 KiB upload) produces.
     ///     </para>
     /// </summary>
-    public bool UploadAbandoned { get; set; }
+    public bool UploadAbandoned { get => uploadAbandoned; set => uploadAbandoned = value; }
 
     /// <summary>
     ///     Set once a synthetic (proxy-generated) response has been dispatched for this stream so its
@@ -233,7 +239,7 @@ internal sealed class Http2StreamState
         while (channel.Reader.TryRead(out var item))
         {
             if (item.Buffer != null)
-                ArrayPool<byte>.Shared.Return(item.Buffer);
+                Http2WireBufferPool.Shared.Return(item.Buffer);
         }
     }
 
