@@ -72,6 +72,41 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
         return registration.TryPost(work);
     }
 
+    /// <summary>
+    ///     Attempts one non-blocking read on the reactor-owned socket. Returns <see langword="false" /> when the
+    ///     stream fell back to <see cref="NetworkStream" />, where the caller must use the async path.
+    /// </summary>
+    internal bool TryReadNonBlocking(Span<byte> buffer, out int count, out bool wouldBlock, out bool eof,
+        out Exception? error)
+    {
+        count = 0;
+        wouldBlock = false;
+        eof = false;
+        error = null;
+        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        {
+            error = new ObjectDisposedException(nameof(LinuxEpollStream));
+            return true;
+        }
+
+        if (fallback != null || registration == null)
+            return false;
+
+        count = registration.ReadNonBlocking(buffer, out wouldBlock, out eof, out error);
+        return true;
+    }
+
+    /// <summary>Installs or clears the reactor shard's read-edge callback for the shard-loop intake.</summary>
+    internal bool SetReadReadyCallback(Action? callback)
+    {
+        if (!TryBind(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+            return false;
+        if (fallback != null || registration == null)
+            return false;
+        registration.SetReadReadyCallback(callback);
+        return true;
+    }
+
     public bool HasPendingBytes()
     {
         if (Volatile.Read(ref _mode) == 3)

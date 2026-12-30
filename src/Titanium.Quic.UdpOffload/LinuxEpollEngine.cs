@@ -244,6 +244,7 @@ internal static partial class LinuxEpollEngine
 
         /// <summary>1 while the fd is in the shard's epoll set, 0 after a hangup edge removed it.</summary>
         private int _watched = 1;
+        private Action? _readReadyCallback;
 
         /// <summary>The reactor shard index that owns this registration, or -1 for a scripted test registration.</summary>
         internal int ShardIndex => _shardIndex;
@@ -420,6 +421,7 @@ internal static partial class LinuxEpollEngine
                 && (events & LinuxEpollNative.EpollIn) == 0;
             WaitOp? readOp = null;
             WaitOp? writeOp = null;
+            Action? readReady = null;
             bool direct = false;
             lock (_gate)
             {
@@ -435,6 +437,8 @@ internal static partial class LinuxEpollEngine
                     direct = _reads.Note(ref _readEpoch, ref _readable);
                     readOp = _readWaiter;
                     _readWaiter = null;
+                    if (readOp == null)
+                        readReady = _readReadyCallback;
                 }
 
                 if (write)
@@ -450,6 +454,7 @@ internal static partial class LinuxEpollEngine
             // A parked read or write then continues TLS and HTTP without a thread-pool hop.
             readOp?.Succeed();
             _reads.FinishIf(direct, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe);
+            readReady?.Invoke();
             writeOp?.Succeed();
             // EPOLLHUP and EPOLLERR stay level-triggered even with EPOLLET. Drop the fd so a closed
             // socket cannot spin the reactor; the next park re-arms it if recv shows it is still open.
@@ -457,6 +462,53 @@ internal static partial class LinuxEpollEngine
             {
                 _shard.Quiesce(this);
             }
+        }
+
+        /// <summary>
+        ///     Installs a callback invoked on this registration's reactor shard when a read edge arrives and
+        ///     no async read waiter is parked. The shard-loop intake uses this to turn epoll readiness into a
+        ///     shard turn instead of an async continuation. Pass <see langword="null" /> to clear it.
+        /// </summary>
+        internal void SetReadReadyCallback(Action? callback)
+        {
+            lock (_gate)
+                _readReadyCallback = callback;
+        }
+
+        /// <summary>
+        ///     Attempts one non-blocking recv without parking a waiter. Returns the bytes read (0 on EOF when
+        ///     <paramref name="eof" /> is set), 0 with <paramref name="wouldBlock" /> when no edge is pending or
+        ///     the kernel would block, and 0 with <paramref name="error" /> on a fatal read error.
+        /// </summary>
+        internal int ReadNonBlocking(Span<byte> buffer, out bool wouldBlock, out bool eof, out Exception? error)
+        {
+            wouldBlock = false;
+            eof = false;
+            error = null;
+            if (buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            for (int spin = 0; spin < 8; spin++)
+            {
+                switch (TryRead(buffer, out int count, out Exception? ex, out _))
+                {
+                    case IoStep.Done:
+                        error = ex;
+                        if (ex == null && count == 0)
+                            eof = true;
+                        return ex == null ? count : 0;
+                    case IoStep.Retry:
+                        continue;
+                    default:
+                        wouldBlock = true;
+                        return 0;
+                }
+            }
+
+            wouldBlock = true;
+            return 0;
         }
 
         internal ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

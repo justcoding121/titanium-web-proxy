@@ -1,7 +1,10 @@
 using System;
 using System.Buffers.Binary;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Http2;
@@ -239,6 +242,16 @@ internal interface IH2H1LoopClientSink
     ///     A short return (partial write) leaves the remainder for the next flush phase.
     /// </summary>
     ValueTask<int> WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Attempts one non-blocking read of client inbound bytes on the reactor thread. Returns
+    ///     <see langword="false" /> when the stream has no non-blocking reader and must use the async path.
+    /// </summary>
+    bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+        out Exception? error);
+
+    /// <summary>Installs or clears the reactor read-edge callback that schedules the intake turn.</summary>
+    void SetReadReadyCallback(Action? callback);
 }
 
 /// <summary>Loop-local TLS record codec used by the flush phase to encrypt queued plaintext.</summary>
@@ -258,6 +271,7 @@ internal sealed class H2H1ShardLoop : IDisposable
 {
     internal const int MaxFlushChunkBytes = 16 * 1024;
     internal const int MaxCipherBytes = MaxFlushChunkBytes + 512;
+    private const int InboundBufferBytes = 32 * 1024;
 
     private readonly H2H1LoopWriterQueue _frames;
     private readonly IH2H1LoopClientSink _sink;
@@ -266,12 +280,22 @@ internal sealed class H2H1ShardLoop : IDisposable
     private readonly System.Threading.Lock _grantGate = new();
     private readonly byte[] _scratch = new byte[MaxFlushChunkBytes];
     private readonly byte[] _cipher = new byte[MaxCipherBytes];
+    private readonly byte[] _inbound = new byte[InboundBufferBytes];
+    private readonly H2H1TurnReadyList<int> _inboundReady = new();
+    private readonly LoopReadSource _readSource = new();
     private int _cipherSent;
     private int _cipherLength;
     private int _flushScheduled;
     private int _disposed;
     private long _bytesSent;
     private long _flushTurns;
+    private int _inboundStart;
+    private int _inboundEnd;
+    private int _inboundWaiting;
+    private int _inboundReadScheduled;
+    private Memory<byte> _pendingRead;
+    private CancellationToken _pendingToken;
+    private CancellationTokenRegistration _readCancellation;
 
     internal H2H1ShardLoop(IH2H1LoopClientSink sink, IH2H1LoopTlsCodec? tls = null,
         H2H1LoopWriterQueue? frames = null)
@@ -280,6 +304,7 @@ internal sealed class H2H1ShardLoop : IDisposable
         _sink = sink;
         _tls = tls;
         _frames = frames ?? new H2H1LoopWriterQueue(Http2WireBufferPool.Shared);
+        _sink.SetReadReadyCallback(ScheduleInboundRead);
     }
 
     internal int PendingFrames => _frames.Count;
@@ -290,6 +315,157 @@ internal sealed class H2H1ShardLoop : IDisposable
     internal long BytesSent => Interlocked.Read(ref _bytesSent);
     internal long FlushTurns => Interlocked.Read(ref _flushTurns);
     internal int PendingGrantCount { get { lock (_grantGate) return _grants.Count; } }
+    internal int PendingInboundReady => _inboundReady.Count;
+    internal int BufferedInboundBytes => _inboundEnd - _inboundStart;
+
+    /// <summary>
+    ///     Loop-owned client inbound read. Buffered bytes are returned synchronously; otherwise the read parks
+    ///     and a shard turn performs the non-blocking recv, adds the completed byte count to the turn-local
+    ///     ready list, and publishes the result from the turn's ready phase.
+    /// </summary>
+    internal ValueTask<int> ReadClientAsync(Memory<byte> destination, CancellationToken cancellationToken)
+    {
+        if (destination.Length == 0)
+            return new ValueTask<int>(0);
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        if (_inboundStart < _inboundEnd)
+            return new ValueTask<int>(CopyInboundOut(destination.Span));
+        if (Volatile.Read(ref _disposed) != 0)
+            return ValueTask.FromException<int>(new ObjectDisposedException(nameof(H2H1ShardLoop)));
+        if (Volatile.Read(ref _inboundWaiting) != 0)
+            throw new InvalidOperationException("Overlapping loop-affine inbound reads are not supported.");
+
+        _pendingRead = destination;
+        _pendingToken = cancellationToken;
+        _readSource.Reset();
+        short version = _readSource.Version;
+        Volatile.Write(ref _inboundWaiting, 1);
+        if (cancellationToken.CanBeCanceled)
+        {
+            _readCancellation = cancellationToken.UnsafeRegister(static state =>
+            {
+                var loop = (H2H1ShardLoop)state!;
+                loop.CompletePendingRead(0, new OperationCanceledException(loop._pendingToken),
+                    fromCancellation: true);
+            }, this);
+        }
+
+        ScheduleInboundRead();
+        return new ValueTask<int>(_readSource, version);
+    }
+
+    private void ScheduleInboundRead()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+        if (Volatile.Read(ref _inboundWaiting) == 0)
+            return;
+        if (Interlocked.CompareExchange(ref _inboundReadScheduled, 1, 0) != 0)
+            return;
+        if (!_sink.TryPost(RunInboundReadOnShard))
+            Interlocked.Exchange(ref _inboundReadScheduled, 0);
+    }
+
+    private void RunInboundReadOnShard()
+    {
+        Interlocked.Exchange(ref _inboundReadScheduled, 0);
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+        if (Volatile.Read(ref _inboundWaiting) == 0)
+            return;
+
+        if (_inboundStart == _inboundEnd)
+        {
+            _inboundStart = 0;
+            _inboundEnd = 0;
+        }
+
+        if (_inboundEnd == _inbound.Length)
+        {
+            // The consumer has not drained the previous chunk; nothing more can be buffered this turn.
+            return;
+        }
+
+        if (!_sink.TryReadNonBlocking(_inbound.AsSpan(_inboundEnd), out int count, out bool wouldBlock,
+                out bool eof, out Exception? error))
+        {
+            CompletePendingRead(0, new IOException("The client leg does not support loop-affine intake."));
+            return;
+        }
+
+        if (error != null)
+        {
+            CompletePendingRead(0, error);
+            return;
+        }
+
+        if (count > 0)
+        {
+            _inboundEnd += count;
+            _inboundReady.Add(count);
+            RunInboundReadyPhase();
+            RunGrantPhase();
+            _ = FlushAsync();
+            return;
+        }
+
+        if (eof)
+            CompletePendingRead(0, null);
+        else if (!wouldBlock)
+            CompletePendingRead(0, null);
+        // wouldBlock: the epoll read-edge callback re-schedules this turn when bytes arrive.
+    }
+
+    private void RunInboundReadyPhase()
+    {
+        int ready = 0;
+        for (int i = 0; i < _inboundReady.Count; i++)
+            ready += _inboundReady[i];
+        _inboundReady.Clear();
+        if (ready <= 0)
+            return;
+
+        CompletePendingRead(CopyInboundOut(_pendingRead.Span), null);
+    }
+
+    private int CopyInboundOut(Span<byte> destination)
+    {
+        int available = _inboundEnd - _inboundStart;
+        int copy = Math.Min(available, destination.Length);
+        _inbound.AsSpan(_inboundStart, copy).CopyTo(destination);
+        _inboundStart += copy;
+        if (_inboundStart == _inboundEnd)
+        {
+            _inboundStart = 0;
+            _inboundEnd = 0;
+        }
+
+        return copy;
+    }
+
+    private void CompletePendingRead(int count, Exception? error, bool fromCancellation = false)
+    {
+        if (Interlocked.Exchange(ref _inboundWaiting, 0) != 1)
+            return;
+
+        if (!fromCancellation)
+        {
+            CancellationTokenRegistration registration = _readCancellation;
+            _readCancellation = default;
+            try { registration.Dispose(); }
+            catch (ObjectDisposedException) { }
+        }
+        else
+        {
+            _readCancellation = default;
+        }
+
+        if (error == null)
+            _readSource.Complete(count);
+        else
+            _readSource.Fail(error);
+    }
 
     /// <summary>Queues a client-bound H2 wire frame and schedules a flush turn on the shard thread.</summary>
     internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame)
@@ -449,7 +625,97 @@ internal sealed class H2H1ShardLoop : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        _sink.SetReadReadyCallback(null);
+        CompletePendingRead(0, new ObjectDisposedException(nameof(H2H1ShardLoop)));
+        _inboundReady.Clear();
+        _inboundStart = 0;
+        _inboundEnd = 0;
         _frames.ReturnAll();
+    }
+
+    /// <summary>Single-slot pooled value-task source for the one parked loop-affine inbound read.</summary>
+    private sealed class LoopReadSource : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core = new() { RunContinuationsAsynchronously = true };
+
+        internal short Version => _core.Version;
+        internal void Reset() => _core.Reset();
+        internal void Complete(int count) => _core.SetResult(count);
+        internal void Fail(Exception error) => _core.SetException(error);
+
+        public int GetResult(short token) => _core.GetResult(token);
+
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+}
+
+/// <summary>
+///     Read-only stream facade handed to the H2 frame reader for an admitted h2c connection so inbound bytes
+///     come from the shard loop intake instead of the async socket read path. Writes delegate to the wrapped
+///     transport so same-leg control replies keep their existing ownership rules.
+/// </summary>
+internal sealed class H2H1LoopClientStream : Stream
+{
+    private readonly Stream _inner;
+    private readonly H2H1ShardLoop _loop;
+
+    internal H2H1LoopClientStream(Stream inner, H2H1ShardLoop loop)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        ArgumentNullException.ThrowIfNull(loop);
+        _inner = inner;
+        _loop = loop;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => _inner.CanWrite;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() => _inner.Flush();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count)
+        => ReadAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_inner is HttpStream buffered && buffered.Available > 0)
+            return new ValueTask<int>(buffered.TakeBuffered(buffer.Span));
+        return _loop.ReadClientAsync(buffer, cancellationToken);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
+
+    public override void Write(ReadOnlySpan<byte> buffer) => _inner.Write(buffer);
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        => _inner.WriteAsync(buffer, cancellationToken);
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => _inner.WriteAsync(buffer, offset, count, cancellationToken);
+
+    protected override void Dispose(bool disposing)
+    {
+        // The wrapped transport is owned by the connection; only this facade is released here.
+        base.Dispose(disposing);
     }
 }
 
@@ -476,4 +742,10 @@ internal sealed class H2H1EpollClientSink : IH2H1LoopClientSink
         await _stream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
         return buffer.Length;
     }
+
+    public bool TryReadNonBlocking(Span<byte> destination, out int count, out bool wouldBlock, out bool eof,
+        out Exception? error)
+        => _stream.TryReadNonBlocking(destination, out count, out wouldBlock, out eof, out error);
+
+    public void SetReadReadyCallback(Action? callback) => _stream.SetReadReadyCallback(callback);
 }

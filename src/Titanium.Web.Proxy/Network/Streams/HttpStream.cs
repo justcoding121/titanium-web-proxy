@@ -578,8 +578,16 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     }
 
     /// <summary>
-    ///     Copies up to <paramref name="destination" />.Length bytes from the unread window.
-    ///     Caller must ensure <see cref="Available" /> is already non-zero, or accept a zero return.
+    ///     Copies up to <paramref name="destination" />.Length unread bytes that were already buffered by this
+    ///     stream. Used by a loop-affine intake that reads the transport directly after this stream parsed the
+    ///     preface or handshake, so bytes read ahead are not lost.
+    /// </summary>
+    internal int TakeBuffered(Span<byte> destination)
+        => Available > 0 ? ReadFromBuffer(destination) : 0;
+
+    /// <summary>
+    ///     Copies up to <paramref name="destination" />.Length bytes from the unread window. Caller must ensure
+    ///     <see cref="Available" /> is already non-zero, or accept a zero return.
     /// </summary>
     private int ReadFromBuffer(Span<byte> destination)
     {

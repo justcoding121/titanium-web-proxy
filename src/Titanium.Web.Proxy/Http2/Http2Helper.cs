@@ -362,8 +362,14 @@ namespace Titanium.Web.Proxy.Http2
             // PROTOCOL_ERROR — the same failure mode as InitialOriginWindowUpdateSent toward origins.
             // Client connection credit is sent immediately after ServerSettingsRelayed below.
 
+            // Admitted h2c connections read client inbound frames through the shard-loop intake so socket
+            // reads run as non-blocking shard turns with a deferred ready list. Fallback and h2tls keep the
+            // async frame reader straight on the client stream.
+            Stream clientInboundStream = shardLoop != null
+                ? new H2H1LoopClientStream(clientStream, shardLoop)
+                : clientStream;
             var sendRelay =
-                CopyHttp2FrameAsync(clientStream, serverStream, connectionState,
+                CopyHttp2FrameAsync(clientInboundStream, serverStream, connectionState,
                     sessionFactory, onBeforeRequest, onAfterResponse, prepareRequestHeaders, true,
                     cancellationTokenSource.Token, logger, maxDecodedHeaderListBytes, connectionAdvertisesConnect,
                     resourceLimits, originConnection, httpInterceptionEnabled, shouldInterceptHttp,
