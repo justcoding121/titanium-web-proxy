@@ -1,6 +1,7 @@
 using System;
 using System.Security.Cryptography;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Tls.Tests.Support;
 
 namespace Titanium.Tls.Tests;
 
@@ -159,6 +160,170 @@ public sealed class ManagedP256Tests
         byte[] one = new byte[32];
         one[31] = 1;
         Assert.IsTrue(ManagedP256.IsValidScalar(one));
+    }
+
+    [TestMethod]
+    public void ManagedPrivateShareRoundTripsMatchesVectorsAndDisposes()
+    {
+        NistKeyExchange.ManagedP256PrivateShare alice = new(new FixedEntropy(Hex(AliceScalar)));
+        NistKeyExchange.ManagedP256PrivateShare bob = new(new FixedEntropy(Hex(BobScalar)));
+
+        byte[] alicePublic = new byte[ManagedP256.PublicKeySize];
+        byte[] bobPublic = new byte[ManagedP256.PublicKeySize];
+        alice.WritePublicKey(alicePublic);
+        bob.WritePublicKey(bobPublic);
+        Assert.IsTrue(alicePublic.AsSpan().SequenceEqual(Hex(AlicePublic)));
+        Assert.IsTrue(bobPublic.AsSpan().SequenceEqual(Hex(BobPublic)));
+
+        byte[] aliceSecret = new byte[ManagedP256.FieldSize];
+        byte[] bobSecret = new byte[ManagedP256.FieldSize];
+        Assert.IsTrue(alice.TryComputeSharedSecret(bobPublic, aliceSecret, out int aliceWritten));
+        Assert.IsTrue(bob.TryComputeSharedSecret(alicePublic, bobSecret, out int bobWritten));
+        Assert.AreEqual(ManagedP256.FieldSize, aliceWritten);
+        Assert.AreEqual(ManagedP256.FieldSize, bobWritten);
+        Assert.IsTrue(aliceSecret.AsSpan().SequenceEqual(Hex(SharedSecret)));
+        Assert.IsTrue(bobSecret.AsSpan().SequenceEqual(Hex(SharedSecret)));
+
+        alice.Dispose();
+        alice.Dispose();
+        Assert.ThrowsExactly<ObjectDisposedException>(() => alice.WritePublicKey(alicePublic));
+        Assert.ThrowsExactly<ObjectDisposedException>(() => alice.TryComputeSharedSecret(bobPublic, aliceSecret, out _));
+        bob.Dispose();
+    }
+
+    [TestMethod]
+    public void ManagedPrivateShareRetriesRejectedScalarCandidate()
+    {
+        byte[] script = new byte[64];
+        Hex(AliceScalar).CopyTo(script, 32);
+        NistKeyExchange.ManagedP256PrivateShare share = new(new FixedEntropy(script));
+        using (share)
+        {
+            byte[] publicKey = new byte[ManagedP256.PublicKeySize];
+            share.WritePublicKey(publicKey);
+            Assert.IsTrue(publicKey.AsSpan().SequenceEqual(Hex(AlicePublic)));
+        }
+    }
+
+    [TestMethod]
+    public void ManagedPrivateShareRejectsInvalidLengthsAndPoints()
+    {
+        byte[] scalar = Hex(AliceScalar);
+        byte[] publicPoint = Hex(AlicePublic);
+        Assert.ThrowsExactly<ArgumentException>(() => new NistKeyExchange.ManagedP256PrivateShare(new byte[31], publicPoint));
+        Assert.ThrowsExactly<ArgumentException>(() => new NistKeyExchange.ManagedP256PrivateShare(new byte[33], publicPoint));
+        Assert.ThrowsExactly<ArgumentException>(() => new NistKeyExchange.ManagedP256PrivateShare(scalar, new byte[64]));
+        Assert.ThrowsExactly<ArgumentException>(() => new NistKeyExchange.ManagedP256PrivateShare(scalar, new byte[66]));
+
+        using NistKeyExchange.ManagedP256PrivateShare share = new(scalar, publicPoint);
+        byte[] secret = new byte[ManagedP256.FieldSize];
+        Assert.IsFalse(share.TryComputeSharedSecret(new byte[64], secret, out int wrongLengthWritten));
+        Assert.AreEqual(0, wrongLengthWritten);
+        Assert.IsFalse(share.TryComputeSharedSecret(new byte[66], secret, out _));
+        Assert.IsFalse(share.TryComputeSharedSecret(publicPoint, new byte[ManagedP256.FieldSize - 1], out _));
+
+        byte[] wrongPrefix = Hex(AlicePublic);
+        wrongPrefix[0] = 0x02;
+        Assert.IsFalse(share.TryComputeSharedSecret(wrongPrefix, secret, out _));
+
+        byte[] offCurve = Hex(AlicePublic);
+        offCurve[64]++;
+        Assert.IsFalse(share.TryComputeSharedSecret(offCurve, secret, out _));
+
+        byte[] zero = new byte[ManagedP256.PublicKeySize];
+        zero[0] = 0x04;
+        Assert.IsFalse(share.TryComputeSharedSecret(zero, secret, out _));
+
+        Assert.ThrowsExactly<ArgumentException>(() => share.WritePublicKey(new byte[ManagedP256.PublicKeySize - 1]));
+    }
+
+    [TestMethod]
+    public void TryEncapsulateManagedFastPathRoundTripsAndRejectsInvalidInput()
+    {
+        byte[] clientShare = Hex(BobPublic);
+        byte[] serverShare = new byte[ManagedP256.PublicKeySize];
+        byte[] secret = new byte[ManagedP256.FieldSize];
+        Assert.IsTrue(NistKeyExchange.TryEncapsulateManaged(
+            clientShare,
+            new FixedEntropy(Hex(AliceScalar)),
+            serverShare,
+            secret,
+            out int serverWritten,
+            out int secretWritten));
+        Assert.AreEqual(ManagedP256.PublicKeySize, serverWritten);
+        Assert.AreEqual(ManagedP256.FieldSize, secretWritten);
+        Assert.IsTrue(serverShare.AsSpan().SequenceEqual(Hex(AlicePublic)));
+        Assert.IsTrue(secret.AsSpan().SequenceEqual(Hex(SharedSecret)));
+
+        Assert.IsFalse(NistKeyExchange.TryEncapsulateManaged(new byte[64], new FixedEntropy(Hex(AliceScalar)), serverShare, secret, out _, out _));
+        Assert.IsFalse(NistKeyExchange.TryEncapsulateManaged(clientShare, new FixedEntropy(Hex(AliceScalar)), new byte[64], secret, out _, out _));
+        Assert.IsFalse(NistKeyExchange.TryEncapsulateManaged(clientShare, new FixedEntropy(Hex(AliceScalar)), serverShare, new byte[31], out _, out _));
+
+        byte[] offCurve = Hex(BobPublic);
+        offCurve[64]++;
+        Array.Fill(secret, (byte)0xAA);
+        Array.Fill(serverShare, (byte)0xBB);
+        Assert.IsFalse(NistKeyExchange.TryEncapsulateManaged(
+            offCurve,
+            new FixedEntropy(Hex(AliceScalar)),
+            serverShare,
+            secret,
+            out serverWritten,
+            out secretWritten));
+        Assert.AreEqual(0, serverWritten);
+        Assert.AreEqual(0, secretWritten);
+        Assert.IsTrue(secret.AsSpan().SequenceEqual(new byte[ManagedP256.FieldSize]));
+        Assert.IsTrue(serverShare.AsSpan().SequenceEqual(new byte[ManagedP256.PublicKeySize]));
+    }
+
+    [TestMethod]
+    public void TryEncapsulateRoundTripsForEachNistCurveAndRejectsInvalidInput()
+    {
+        AssertTryEncapsulateRoundTrip(new NistKeyExchange(NamedGroup.Secp256r1, ECCurveNamed.P256), 32);
+        AssertTryEncapsulateRoundTrip(new NistKeyExchange(NamedGroup.Secp384r1, ECCurveNamed.P384), 48);
+
+        NistKeyExchange p256 = new(NamedGroup.Secp256r1, ECCurveNamed.P256);
+        Assert.Throws<ArgumentNullException>(() => p256.TryEncapsulate(new byte[65], null!, new byte[65], new byte[32], out _, out _));
+        Assert.IsFalse(p256.TryEncapsulate(new byte[64], new SystemEntropy(), new byte[65], new byte[32], out _, out _));
+        Assert.IsFalse(p256.TryEncapsulate(new byte[65], new SystemEntropy(), new byte[64], new byte[32], out _, out _));
+        Assert.IsFalse(p256.TryEncapsulate(new byte[65], new SystemEntropy(), new byte[65], new byte[31], out _, out _));
+
+        byte[] offCurve = new byte[65];
+        offCurve[0] = 0x04;
+        offCurve[1] = 1;
+        Assert.IsFalse(p256.TryEncapsulate(offCurve, new SystemEntropy(), new byte[65], new byte[32], out _, out _));
+    }
+
+    [TestMethod]
+    public void GenerateKeyShareAndImportRejectInvalidArguments()
+    {
+        NistKeyExchange p256 = new(NamedGroup.Secp256r1, ECCurveNamed.P256);
+        Assert.Throws<ArgumentNullException>(() => p256.GenerateKeyShare(null!));
+        Assert.Throws<ArgumentException>(() => p256.Import(new byte[16], new byte[10]));
+        Assert.Throws<ArgumentException>(() => p256.Import(new byte[32], new byte[64]));
+
+        using IPrivateKeyShare share = p256.Import(Hex(AliceScalar), Hex(AlicePublic));
+        byte[] publicKey = new byte[p256.PublicKeyLength];
+        share.WritePublicKey(publicKey);
+        Assert.IsTrue(publicKey.AsSpan().SequenceEqual(Hex(AlicePublic)));
+    }
+
+    private static void AssertTryEncapsulateRoundTrip(NistKeyExchange group, int fieldSize)
+    {
+        using IPrivateKeyShare client = group.GenerateKeyShare(new SystemEntropy());
+        byte[] clientShare = new byte[group.PublicKeyLength];
+        client.WritePublicKey(clientShare);
+
+        byte[] serverShare = new byte[group.PublicKeyLength];
+        byte[] serverSecret = new byte[group.SharedSecretLength];
+        Assert.IsTrue(group.TryEncapsulate(clientShare, new SystemEntropy(), serverShare, serverSecret, out int serverWritten, out int secretWritten));
+        Assert.AreEqual(group.PublicKeyLength, serverWritten);
+        Assert.AreEqual(group.SharedSecretLength, secretWritten);
+
+        byte[] clientSecret = new byte[group.SharedSecretLength];
+        Assert.IsTrue(client.TryComputeSharedSecret(serverShare, clientSecret, out int clientWritten));
+        Assert.AreEqual(fieldSize, clientWritten);
+        Assert.IsTrue(clientSecret.AsSpan().SequenceEqual(serverSecret));
     }
 
     private static void AssertManagedAgainstDotNet()
