@@ -154,10 +154,25 @@ public class Http2CleartextOriginTests
             Array.Empty<(string, string)>());
         await rawClient.Connection.WriteHeaderBlockAsync(1, requestHeaders, true);
 
-        await Assert.ThrowsExactlyAsync<System.IO.EndOfStreamException>(async () =>
+        try
         {
             await rawClient.Connection.ReadHeaderBlockAsync();
-        });
+            Assert.Fail("Expected the proxy to fail closed without forwarding response HEADERS.");
+        }
+        catch (System.IO.EndOfStreamException)
+        {
+            // The proxy closed the client connection with no response HEADERS (clean FIN / close_notify).
+        }
+        catch (System.IO.IOException)
+        {
+            // Same fail-closed close surfacing as a transport reset: when the HTTP/1 origin rejects the
+            // h2c preface and closes before the client->origin relay has consumed the client's HEADERS,
+            // the proxy closes the client socket with unread request bytes still queued. The kernel then
+            // reports RST, which the client SslStream surfaces as IOException instead of a clean FIN's
+            // EndOfStreamException. Both prove the contract (connection closed, no response HEADERS);
+            // ReadHeaderBlockAsync only throws IOException from the transport read, never after decoding
+            // a response HEADERS frame, so a fail-open response would still fail this test.
+        }
     }
 
     private static async Task<byte[]> ReadNextDataFrameAsync(Http2RawFrame.Connection connection)
