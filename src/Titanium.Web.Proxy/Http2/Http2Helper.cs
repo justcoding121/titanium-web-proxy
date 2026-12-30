@@ -425,6 +425,103 @@ namespace Titanium.Web.Proxy.Http2
                 ExceptionDispatchInfo.Capture(relayFailure).Throw();
         }
 
+        private static void EnqueueClientReset(Http2ConnectionState connectionState, int clientStreamId,
+            Http2ErrorCode errorCode)
+        {
+            var writer = connectionState.ClientFrameWriter;
+            if (writer == null)
+                return;
+
+            try
+            {
+                EnqueueRstStream(writer, clientStreamId, errorCode);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Connection is tearing down; the client stream reset is best-effort.
+            }
+        }
+
+        /// <summary>
+        ///     RFC 9113 ?6.8: streams above an origin GOAWAY last-stream-id were not processed. Release
+        ///     them and reset the matching client streams with REFUSED_STREAM so the client can safely
+        ///     retry them; the pool no longer assigns new streams to the draining leg.
+        /// </summary>
+        private static void RefuseUnprocessedOriginLegStreams(Http2OriginRelayPool.OriginLeg leg,
+            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream, int lastStreamId)
+        {
+            if (connectionState.OriginRelayPool is not { } pool)
+                return;
+
+            foreach (var kvp in leg.OriginToClient)
+            {
+                if (kvp.Key <= lastStreamId)
+                    continue;
+
+                var clientStreamId = kvp.Value;
+                if (!pool.TryGetAssignment(clientStreamId, out var assignment) ||
+                    !ReferenceEquals(assignment.Leg, leg))
+                    continue;
+
+                EnqueueClientReset(connectionState, clientStreamId, Http2ErrorCode.RefusedStream);
+                removeAndFinalizeStream(clientStreamId);
+            }
+        }
+
+        /// <summary>
+        ///     A stream at or below the origin GOAWAY last-stream-id that already forwarded a partial
+        ///     response can no longer be retried safely, and the draining origin leg may never finish it.
+        ///     Reset it with INTERNAL_ERROR so the client observes an explicit failure instead of hanging.
+        /// </summary>
+        private static void ResetStartedOriginLegStreams(Http2OriginRelayPool.OriginLeg leg,
+            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream, int lastStreamId)
+        {
+            if (connectionState.OriginRelayPool is not { } pool)
+                return;
+
+            foreach (var kvp in leg.OriginToClient)
+            {
+                if (kvp.Key > lastStreamId)
+                    continue;
+
+                var clientStreamId = kvp.Value;
+                if (!pool.TryGetAssignment(clientStreamId, out var assignment) ||
+                    !ReferenceEquals(assignment.Leg, leg))
+                    continue;
+
+                if (!connectionState.Streams.TryGetValue(clientStreamId, out var streamState) ||
+                    !streamState.ResponseHeadersForwarded)
+                    continue;
+
+                EnqueueClientReset(connectionState, clientStreamId, Http2ErrorCode.InternalError);
+                removeAndFinalizeStream(clientStreamId);
+            }
+        }
+
+        private static void RetireOriginLeg(Http2OriginRelayPool.OriginLeg leg,
+            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream)
+        {
+            leg.MarkDead();
+            if (connectionState.OriginRelayPool is not { } pool)
+                return;
+
+            foreach (var kvp in leg.OriginToClient)
+            {
+                var clientStreamId = kvp.Value;
+                if (!pool.TryGetAssignment(clientStreamId, out var assignment) ||
+                    !ReferenceEquals(assignment.Leg, leg))
+                    continue;
+
+                var errorCode = kvp.Key > leg.GoAwayLastStreamId
+                    ? Http2ErrorCode.RefusedStream
+                    : Http2ErrorCode.InternalError;
+                EnqueueClientReset(connectionState, clientStreamId, errorCode);
+                removeAndFinalizeStream(clientStreamId);
+            }
+
+            pool.RetireLeg(leg);
+        }
+
         private static async Task RunMultiOriginReceiveAsync( // NOSONAR S107
             Stream clientStream,
             Http2ConnectionState connectionState,
@@ -444,6 +541,9 @@ namespace Titanium.Web.Proxy.Http2
 
             void EnsureLegReceive(Http2OriginRelayPool.OriginLeg leg)
             {
+                if (leg.IsDead)
+                    return;
+
                 tasks.GetOrAdd(leg, l => CopyHttp2FrameAsync(l.Stream, clientStream, connectionState,
                     sessionFactory, onBeforeResponse, onAfterResponse, null, false, cancellationToken,
                     logger, maxDecodedHeaderListBytes, enableRfc8441, resourceLimits, null,
@@ -527,9 +627,6 @@ namespace Titanium.Web.Proxy.Http2
                         runningDirty = true;
                     }
 
-                    var primaryEnded = completedLeg != null
-                        && ReferenceEquals(completedLeg, originPool.PrimaryLeg);
-
                     try
                     {
                         await completed.ConfigureAwait(false);
@@ -538,12 +635,17 @@ namespace Titanium.Web.Proxy.Http2
                     {
                         return;
                     }
-                    catch (Exception ex) when (!primaryEnded)
+                    catch (Exception ex)
                     {
-                        logger.LogDebug(ex, "Overflow origin HTTP/2 receive ended");
+                        logger.LogDebug(ex, "Origin HTTP/2 receive loop ended");
                     }
 
-                    if (primaryEnded)
+                    if (completedLeg != null)
+                        originPool.RetireLeg(completedLeg);
+
+                    if (completedLeg != null && ReferenceEquals(completedLeg, originPool.PrimaryLeg)
+                        && (completedLeg.IsFaulted || !completedLeg.ReceivedGoAway
+                            || completedLeg.GoAwayErrorCode != (int)Http2ErrorCode.NoError))
                         return;
                 }
             }

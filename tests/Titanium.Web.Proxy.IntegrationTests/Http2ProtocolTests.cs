@@ -11,6 +11,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
+using Titanium.Web.Proxy.Options;
 
 namespace Titanium.Web.Proxy.IntegrationTests;
 
@@ -221,6 +222,7 @@ public class Http2ProtocolTests
         using var testSuite = new TestSuite(sharedServer);
         var proxy = testSuite.GetProxy();
         proxy.EnableHttp2 = true;
+        proxy.ResourceLimits = ProxyResourceLimits.Default.WithMaxOriginHttp2ConnectionsPerAuthority(1);
 
         var uri = new Uri(rawServer.Url);
         using var rawClient = await Http2RawClient.ConnectAsync(proxy.ProxyEndPoints[0].Port, uri.Host, uri.Port);
