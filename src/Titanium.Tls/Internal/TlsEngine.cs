@@ -101,7 +101,7 @@ internal sealed class TlsOutput
         {
             // A socket keeps a reference to the last buffer a write used. Returning the buffer to the
             // shared pool means that reference costs an idle connection nothing.
-            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_bytes);
             _bytes = [];
         }
 
@@ -172,7 +172,7 @@ internal sealed class TlsOutput
 
         if (_bytes.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_bytes);
         }
 
         _bytes = next;
@@ -209,6 +209,7 @@ internal sealed partial class TlsEngine : IDisposable
     private bool _buffersReady;
     private bool _keepRecordBuffer;
     private int _stashLength;
+    private int _stashHighWater;
     private int _pendingHandshake;
     private int _emptyRecords;
 
@@ -772,6 +773,7 @@ internal sealed partial class TlsEngine : IDisposable
         }
 
         _stash = InboundBufferPool.Rent();
+        _stashHighWater = 0;
     }
 
     private void EnsureBuffers()
@@ -809,7 +811,6 @@ internal sealed partial class TlsEngine : IDisposable
         byte[] next = ArrayPool<byte>.Shared.Rent(size);
         if (_body.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_body);
             ArrayPool<byte>.Shared.Return(_body);
         }
 
@@ -911,7 +912,6 @@ internal sealed partial class TlsEngine : IDisposable
     {
         if (_body.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_body);
             ArrayPool<byte>.Shared.Return(_body);
             _body = [];
         }
@@ -926,10 +926,11 @@ internal sealed partial class TlsEngine : IDisposable
         if (_stash.Length == 0)
         {
             _stashLength = 0;
+            _stashHighWater = 0;
             return;
         }
 
-        CryptographicOperations.ZeroMemory(_stash);
+        CryptographicOperations.ZeroMemory(_stash.AsSpan(0, _stashHighWater));
         if (_stash.Length == InboundBufferPool.BufferLength)
         {
             InboundBufferPool.Return(_stash);
@@ -937,6 +938,7 @@ internal sealed partial class TlsEngine : IDisposable
 
         _stash = [];
         _stashLength = 0;
+        _stashHighWater = 0;
     }
 
     private void ReturnHandshakeBuffers()
@@ -1009,6 +1011,11 @@ internal sealed partial class TlsEngine : IDisposable
         {
             input.Slice(offset, take).CopyTo(_stash.AsSpan(_stashLength));
             _stashLength += take;
+            if (_stashLength > _stashHighWater)
+            {
+                _stashHighWater = _stashLength;
+            }
+
             offset += take;
         }
 

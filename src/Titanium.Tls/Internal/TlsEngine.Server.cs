@@ -320,7 +320,7 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!TryAcceptTicket(hello, _firstHello, out byte pskAlert))
+        if (!TryAcceptTicket(hello, _firstHello, out byte pskAlert, out bool transcriptAppended))
         {
             if (pskAlert != 0)
             {
@@ -334,7 +334,11 @@ internal sealed partial class TlsEngine
             _schedule.InitializeEarly(ReadOnlySpan<byte>.Empty);
         }
 
-        _transcript.Append(_firstHello);
+        if (!transcriptAppended)
+        {
+            _transcript.Append(_firstHello);
+        }
+
         EmitFlight(hello, group, share, hash, aead, keyLength, output);
     }
 
@@ -376,7 +380,7 @@ internal sealed partial class TlsEngine
         }
 
         Suite(_selectedCipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength);
-        if (!TryAcceptTicket(hello, message, out byte pskAlert))
+        if (!TryAcceptTicket(hello, message, out byte pskAlert, out bool transcriptAppended))
         {
             if (pskAlert != 0)
             {
@@ -390,7 +394,11 @@ internal sealed partial class TlsEngine
             _schedule.InitializeEarly(ReadOnlySpan<byte>.Empty);
         }
 
-        _transcript.Append(message);
+        if (!transcriptAppended)
+        {
+            _transcript.Append(message);
+        }
+
         EmitFlight(hello, _requestedGroup, share, hash, aead, keyLength, output);
     }
 
@@ -640,10 +648,16 @@ internal sealed partial class TlsEngine
 
         _transcript.Append(message);
         _transcript.CurrentHash(transcriptHash);
-        _resumptionMaster = new SecretBuffer(hashLength);
-        _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
+        bool issueTicket = _selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket();
+        if (issueTicket)
+        {
+            _resumptionMaster?.Dispose();
+            _resumptionMaster = new SecretBuffer(hashLength);
+            _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
+        }
+
         InstallApplicationKeys();
-        if (_selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket())
+        if (issueTicket)
         {
             SendTicket(hash, output);
         }
@@ -865,9 +879,10 @@ internal sealed partial class TlsEngine
         }
     }
 
-    private bool TryAcceptTicket(ClientHelloView hello, byte[] message, out byte alert)
+    private bool TryAcceptTicket(ClientHelloView hello, byte[] message, out byte alert, out bool transcriptAppended)
     {
         alert = 0;
+        transcriptAppended = false;
         _resumed = false;
         _resumptionOutcome = TlsResumptionOutcome.None;
         // A requested client certificate is not stored in the ticket. Resuming would skip CertificateRequest.
@@ -945,7 +960,10 @@ internal sealed partial class TlsEngine
                 ticket.LeafHash.SequenceEqual(CertificateKeys.LeafHash(_selection.Certificate));
             Span<byte> expected = stackalloc byte[48];
             Span<byte> transcriptHash = stackalloc byte[48];
-            _transcript!.HashWith(message.AsSpan(0, message.Length - binderTail), transcriptHash);
+            _transcript!.Append(message.AsSpan(0, message.Length - binderTail));
+            _transcript.CurrentHash(transcriptHash);
+            _transcript.Append(message.AsSpan(message.Length - binderTail));
+            transcriptAppended = true;
             // The binder and the handshake share one early secret: deriving it here hands the main schedule its
             // Early stage directly, so a resumed handshake extracts the PSK once rather than twice.
             _schedule!.InitializeEarly(ticket.Psk);
