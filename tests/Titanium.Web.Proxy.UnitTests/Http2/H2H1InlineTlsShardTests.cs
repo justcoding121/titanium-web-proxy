@@ -77,6 +77,10 @@ public class H2H1InlineTlsShardTests
 
         internal List<int> Removed { get; } = new();
 
+        internal List<int> Closed { get; } = new();
+
+        internal bool RecvReturnsEof { get; set; }
+
         internal byte[] SentBytes => Sent.ToArray();
 
         internal void Queue(byte[] data)
@@ -108,12 +112,17 @@ public class H2H1InlineTlsShardTests
 
         public void Close(int descriptor)
         {
+            Closed.Add(descriptor);
         }
 
         public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
         {
             if (inbound.Count == 0)
-                return new H1InlineIoResult(-1, H1InlineErrors.LinuxAgain);
+            {
+                return RecvReturnsEof
+                    ? new H1InlineIoResult(0, 0)
+                    : new H1InlineIoResult(-1, H1InlineErrors.LinuxAgain);
+            }
 
             var count = Math.Min(buffer.Length, inbound.Count);
             for (var i = 0; i < count; i++)
@@ -683,6 +692,90 @@ public class H2H1InlineTlsShardTests
 
         Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
         Assert.IsFalse(origin.WasClosed, "A keep-alive response must keep the origin leg open.");
+    }
+
+    [TestMethod]
+    public void FailThenClose_ClosesClientDescriptorExactlyOnce()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps { RecvReturnsEof = true };
+        var leg = new H2H1InlineClientTlsLeg(9, Handoff(pair), ops);
+
+        var status = leg.ReadPlaintext(new byte[16], out var read);
+        Assert.AreEqual(H2H1InlineIoStatus.Closed, status);
+        Assert.AreEqual(0, read);
+        CollectionAssert.AreEqual(new[] { 9 }, ops.Closed, "EOF failure must close the client descriptor.");
+        Assert.AreEqual(H2H1InlineIoStatus.Closed, leg.WritePlaintext("x"u8, out _));
+
+        leg.Close();
+        CollectionAssert.AreEqual(new[] { 9 }, ops.Closed, "Closing after failure must not close the descriptor twice.");
+    }
+
+    [TestMethod]
+    public void RemoveSlot_DeletesClientDescriptorFromEpoll()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        Assert.IsTrue(ops.Registered.Contains(9), "OfferTls must register the client descriptor.");
+
+        shard.Dispose();
+        CollectionAssert.Contains(ops.Removed, 9, "RemoveSlot must delete the client descriptor from epoll.");
+        Assert.IsFalse(ops.Registered.Contains(9), "The removed client must not remain registered.");
+        Assert.AreEqual(0, shard.Count);
+    }
+
+    [TestMethod]
+    public void EofClient_IsUnregisteredClosedOnceAndRemovedFromShard()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps { RecvReturnsEof = true };
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        shard.Dispatch(9, read: true, write: false);
+
+        Assert.AreEqual(0, shard.Count, "A failed EOF client must be removed from the shard.");
+        Assert.IsFalse(ops.Registered.Contains(9), "An EOF/failed client must not remain registered in epoll.");
+        CollectionAssert.Contains(ops.Removed, 9);
+        CollectionAssert.AreEqual(new[] { 9 }, ops.Closed, "The EOF client descriptor must be closed exactly once.");
+    }
+
+    [TestMethod]
+    public void Dispatch_UnknownDescriptor_RemovesItFromEpoll()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        shard.Dispatch(999, read: true, write: false);
+
+        CollectionAssert.Contains(ops.Removed, 999, "An unknown descriptor must be deleted from epoll instead of ignored.");
+        Assert.AreEqual(1, shard.Count, "Removing an unknown descriptor must not drop the live client.");
     }
 
     [TestMethod]

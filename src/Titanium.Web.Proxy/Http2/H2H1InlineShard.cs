@@ -199,6 +199,7 @@ internal sealed class H2H1InlineShard : IDisposable
                 return false;
             }
 
+            slot.Registered.Add(clientDescriptor);
             ApplyInterest(slot);
             return true;
         }
@@ -230,8 +231,14 @@ internal sealed class H2H1InlineShard : IDisposable
 
     private void DispatchCore(int descriptor, bool read, bool write)
     {
-        if (disposed || !byDescriptor.TryGetValue(descriptor, out var slot))
+        if (disposed)
             return;
+
+        if (!byDescriptor.TryGetValue(descriptor, out var slot))
+        {
+            ops.Remove(descriptor);
+            return;
+        }
 
         var loop = slot.Loop;
         if (loop is null)
@@ -454,6 +461,7 @@ internal sealed class H2H1InlineShard : IDisposable
     private void RemoveSlot(Slot slot, bool notify = true)
     {
         var removed = slots.Remove(slot);
+        UntrackDescriptor(slot, slot.Client);
         RemoveMapping(slot, slot.Client);
         staleScratch.Clear();
         foreach (var descriptor in slot.Origins)

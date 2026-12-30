@@ -305,11 +305,13 @@ internal sealed class H2H1InlineClientTlsLeg : IH2H1InlineDownstreamLeg
 
     private H2H1InlineIoStatus Fail()
     {
-        closed = true;
+        Release();
         return H2H1InlineIoStatus.Closed;
     }
 
-    public void Close()
+    public void Close() => Release();
+
+    private void Release()
     {
         if (closed)
             return;
