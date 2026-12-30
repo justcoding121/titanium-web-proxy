@@ -1600,6 +1600,28 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task LoopAffineSequentialRequestsReuseKeepAliveOriginConnection()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port,
+            configure: proxy => proxy.EnableConnectionPool = true);
+        harness.State.LoopAffine = true;
+        harness.State.LoopShardIndex = 0;
+        harness.State.SessionlessH2H1!.LoopShardIndex = 0;
+
+        await DrainFast(harness, 1);
+        await DrainFast(harness, 3);
+
+        Assert.AreEqual(1, origin.Accepted,
+            "sequential loop-affine requests must reuse the shard-pinned keep-alive origin connection");
+        Assert.AreEqual(2, CountOf(origin.Transcript, "GET / HTTP/1.1"),
+            "both requests must travel over the same keep-alive origin connection");
+    }
+
+    [TestMethod]
     public async Task DuplicateBodilessGet_ResetsInsteadOfTrackingTwice()
     {
         await using var origin = new ScriptedOrigin();

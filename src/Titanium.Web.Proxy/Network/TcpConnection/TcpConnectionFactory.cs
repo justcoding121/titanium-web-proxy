@@ -554,8 +554,7 @@ internal partial class TcpConnectionFactory : IDisposable
         upStreamEndPointIPv4 = resolvedV4;
         upStreamEndPointIPv6 = resolvedV6;
 
-        if (pinnedShardIndex < 0 &&
-            TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
+        if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, pinnedShardIndex, out var pooled))
             return pooled;
 
         if (sessionArgs.UpstreamHttpClient?.MaxConnectionsPerServer is int maxConnections && maxConnections > 0)
@@ -591,8 +590,8 @@ internal partial class TcpConnectionFactory : IDisposable
             try
             {
                 // Another waiter may have filled the pool while we queued.
-                if (pinnedShardIndex < 0 &&
-                    TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out pooled))
+                if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, pinnedShardIndex,
+                        out pooled))
                     return pooled;
 
                 return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps, sslProtocol,
@@ -738,8 +737,8 @@ internal partial class TcpConnectionFactory : IDisposable
     private async Task<TcpServerConnection?> ClaimBudgetSlotAsync(
         TcpConnectOptions connect, SemaphoreSlim? createGate, ConnectionBudget budget, bool noCache)
     {
-        if (connect.PinnedShardIndex < 0 &&
-            TryRentFromPool(connect.ProxyServer, connect.CacheKey, noCache, connect.ApplicationProtocols, out var pooled))
+        if (TryRentFromPool(connect.ProxyServer, connect.CacheKey, noCache, connect.ApplicationProtocols,
+                connect.PinnedShardIndex, out var pooled))
         {
             return pooled;
         }
@@ -784,8 +783,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
             try
             {
-                if (pinnedShardIndex < 0 &&
-                    TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
+                if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, pinnedShardIndex,
+                        out var pooled))
                 {
                     budget.ReleaseSlot();
                     return pooled;
@@ -842,14 +841,31 @@ internal partial class TcpConnectionFactory : IDisposable
     /// </summary>
     internal bool TryRentPooled(ProxyServer proxyServer, string cacheKey,
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
-        => TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out connection);
+        => TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, pinnedShardIndex: -1,
+            out connection);
+
+    /// <summary>
+    ///     Shard-affine pool hit: only returns origins pinned to <paramref name="pinnedShardIndex" />, or the
+    ///     shared unpinned bucket when the index is negative.
+    /// </summary>
+    internal bool TryRentPooled(ProxyServer proxyServer, string cacheKey,
+        List<SslApplicationProtocol>? applicationProtocols, int pinnedShardIndex,
+        out TcpServerConnection? connection)
+        => TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, pinnedShardIndex,
+            out connection);
+
+    internal static string GetShardPoolKey(string cacheKey, int pinnedShardIndex) =>
+        pinnedShardIndex < 0
+            ? cacheKey
+            : cacheKey + "-shard-" + pinnedShardIndex.ToString(CultureInfo.InvariantCulture);
 
     private bool TryRentFromPool(ProxyServer proxyServer, string cacheKey, bool noCache,
-        List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
+        List<SslApplicationProtocol>? applicationProtocols, int pinnedShardIndex,
+        out TcpServerConnection? connection)
     {
         connection = null;
         if (!proxyServer.EnableConnectionPool || noCache ||
-            !cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
+            !cache.TryGetValue(GetShardPoolKey(cacheKey, pinnedShardIndex), out var bucket) || bucket.IsRemoved)
         {
             return false;
         }
@@ -926,7 +942,8 @@ internal partial class TcpConnectionFactory : IDisposable
                 proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
         }
 
-        if (TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out var pooled))
+        if (TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, pinnedShardIndex: -1,
+                out var pooled))
         {
             return pooled;
         }
@@ -1176,6 +1193,7 @@ internal partial class TcpConnectionFactory : IDisposable
                     CacheKey = cacheKey,
                     SessionArgs = sessionArgs,
                     CancellationToken = cancellationToken,
+                    PinnedShardIndex = pinnedShardIndex,
                 }).ConfigureAwait(false);
             }
 
@@ -1975,6 +1993,7 @@ internal partial class TcpConnectionFactory : IDisposable
             UsedClientCertificate = usedClientCertificate,
             OriginChannelBinding = originChannelBinding,
             Timing = timing,
+            PinnedShardIndex = pinnedShardIndex,
             PoolSizeLimit = sessionArgs?.UpstreamHttpClient?.MaxConnectionsPerServer
                             ?? sessionArgs?.ProxyEndPoint?.MaxCachedConnections
         };
@@ -2444,18 +2463,30 @@ internal partial class TcpConnectionFactory : IDisposable
         bool unstartedHttp2 =
             (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
             !connection.Http2SessionStarted;
-        // A shard-pinned origin socket belongs to one loop-affine client connection's shard; pooling it would
-        // hand that socket to another client connection on a different shard and break single-shard affinity.
-        bool shardPinnedOrigin = connection.Stream.TransportStream is LinuxEpollStream { IsShardPinned: true }
-            or H2H1LoopOriginStream;
+        // Shard-pinned origins stay poolable, but only under their shard-qualified bucket key so another
+        // shard can never rent (or return) a socket bound to a different reactor thread.
         return Server.EnableConnectionPool
             && !connection.IsWinAuthenticated
             && !connection.IsAuthenticationPinned
             && !connection.UsedClientCertificate
             && !connection.IsClosed
-            && !unstartedHttp2
-            && !shardPinnedOrigin;
+            && !unstartedHttp2;
     }
+
+    private static int ResolvePinnedShard(TcpServerConnection connection)
+    {
+        if (connection.PinnedShardIndex >= 0)
+            return connection.PinnedShardIndex;
+        return connection.Stream.TransportStream switch
+        {
+            LinuxEpollStream { IsShardPinned: true } epoll => epoll.PinnedShardIndex,
+            H2H1LoopOriginStream { IsShardPinnedOrigin: true } loop => loop.PinnedShardIndex,
+            _ => -1,
+        };
+    }
+
+    private static string PoolBucketKey(TcpServerConnection connection) =>
+        GetShardPoolKey(connection.CacheKey, ResolvePinnedShard(connection));
 
     internal async Task Release(Task<TcpServerConnection?>? connectionCreateTask, bool closeServerConnection)
     {
@@ -2564,7 +2595,7 @@ internal partial class TcpConnectionFactory : IDisposable
             {
                 result = PushAndConfirm(cached, connection);
             }
-            else if (cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved)
+            else if (cache.TryGetValue(PoolBucketKey(connection), out var hot) && hot != null && !hot.IsRemoved)
             {
                 result = PushAndConfirm(RememberBucket(connection, hot), connection);
             }
@@ -2603,7 +2634,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 return PoolPut.Drop;
             }
 
-            var bucket = cache.GetOrAdd(connection.CacheKey, static _ => new ConnectionBucket());
+            var bucket = cache.GetOrAdd(PoolBucketKey(connection), static _ => new ConnectionBucket());
             if (bucket.IsRemoved)
             {
                 return PoolPut.Retry;
@@ -2935,6 +2966,7 @@ internal partial class TcpConnectionFactory : IDisposable
         internal required string CacheKey { get; init; }
         internal SessionEventArgsBase? SessionArgs { get; init; }
         internal required CancellationToken CancellationToken { get; init; }
+        internal int PinnedShardIndex { get; init; }
     }
 
     private static async Task<TcpServerConnection?> ConnectUnixDestinationAsync(UnixDestinationConnect connect)
@@ -2963,6 +2995,7 @@ internal partial class TcpConnectionFactory : IDisposable
             return new TcpServerConnection(
                 proxyServer, socket, stream, remoteHostName, remotePort, false, default, httpVersion, null, null, cacheKey)
             {
+                PinnedShardIndex = connect.PinnedShardIndex,
                 PoolSizeLimit = sessionArgs?.UpstreamHttpClient?.MaxConnectionsPerServer
                                 ?? sessionArgs?.ProxyEndPoint?.MaxCachedConnections,
             };

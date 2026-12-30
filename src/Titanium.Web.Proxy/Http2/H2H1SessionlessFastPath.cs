@@ -1470,14 +1470,12 @@ internal static partial class H2H1SessionlessFastPath
 
     private static TcpServerConnection? TryRent(H2H1BridgeContext context, in Target target, bool noCache)
     {
-        // A loop-affine connection must use an origin socket pinned to its own shard, so pooled (unpinned)
-        // keep-alive sockets are never handed to it; the dial path pins the origin instead.
-        if (noCache || context.LoopShardIndex >= 0)
+        if (noCache)
             return null;
 
         var server = context.Server;
-        if (!server.TcpConnectionFactory.TryRentPooled(server, ResolvePoolKey(context, target), SslExtensions.Http11ProtocolAsList,
-                out var rented) || rented == null)
+        if (!server.TcpConnectionFactory.TryRentPooled(server, ResolvePoolKey(context, target),
+                SslExtensions.Http11ProtocolAsList, context.LoopShardIndex, out var rented) || rented == null)
             return null;
 
         if (!rented.Stream.IsClosed && !rented.Stream.IsWriteClosed && rented.Stream.UnreadCount == 0)

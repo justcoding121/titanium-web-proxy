@@ -276,6 +276,92 @@ public sealed class H2H1ShardLoopTests
     }
 
     [TestMethod]
+    public async Task Loop_FullQueue_FrameWriterDoesNotFallThroughToSecondWriter()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        using var loop = new H2H1ShardLoop(sink);
+        var trap = new TrapWriteStream();
+        await using var writer = new Http2FrameWriter(trap) { LoopSink = loop };
+        var expected = new List<byte>();
+        byte[] filler = new byte[4];
+        for (int i = 0; i < H2H1LoopWriterQueue.MaxQueuedBuffers; i++)
+        {
+            filler[0] = 0x10;
+            filler[1] = (byte)i;
+            filler[2] = 0x01;
+            filler[3] = 0x02;
+            Assert.IsTrue(loop.TryEnqueueClientFrame(filler));
+            expected.AddRange(filler);
+        }
+
+        Assert.AreEqual(H2H1LoopWriterQueue.MaxQueuedBuffers, loop.PendingFrames);
+        byte[] extra = { 0xAA, 0xBB, 0xCC, 0xDD };
+        byte[] rented = Http2WireBufferPool.Shared.Rent(extra.Length);
+        extra.CopyTo(rented, 0);
+
+        writer.EnqueueRentedSlice(rented, 0, extra.Length, flushImmediately: true, completeBatch: true);
+
+        Assert.AreEqual(0, writer.PendingFrameCount, "no frame may enter the dedicated writer drain");
+        Assert.AreEqual(0, trap.WriteCalls, "full loop queue must not fall through to the socket writer");
+        Assert.AreEqual(H2H1LoopWriterQueue.MaxQueuedBuffers + 1, loop.PendingFrames,
+            "the extra frame waits in the shard-loop queue");
+
+        await loop.FlushAsync();
+        expected.AddRange(extra);
+        CollectionAssert.AreEqual(expected.ToArray(), sink.Written.ToArray());
+        Assert.AreEqual(0, trap.WriteCalls);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    [TestMethod]
+    public async Task Loop_FullQueue_ConnectionStateDoesNotFallThroughToSecondWriter()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        using var loop = new H2H1ShardLoop(sink);
+        using var cts = new CancellationTokenSource();
+        var trap = new TrapWriteStream();
+        await using var writer = new Http2FrameWriter(trap) { LoopSink = loop };
+        var state = new Http2ConnectionState(1, cts)
+        {
+            LoopAffine = true,
+            ShardLoop = loop,
+            LoopShardIndex = 0,
+            ClientFrameWriter = writer,
+        };
+        var expected = new List<byte>();
+        byte[] filler = new byte[4];
+        for (int i = 0; i < H2H1LoopWriterQueue.MaxQueuedBuffers; i++)
+        {
+            filler[0] = 0x20;
+            filler[1] = (byte)i;
+            filler[2] = 0x03;
+            filler[3] = 0x04;
+            Assert.IsTrue(loop.TryEnqueueClientFrame(filler));
+            expected.AddRange(filler);
+        }
+
+        byte[] extra = { 0xEE, 0xDD, 0xCC, 0xBB };
+        byte[] rented = Http2WireBufferPool.Shared.Rent(extra.Length);
+        extra.CopyTo(rented, 0);
+
+        state.EnqueueWriteRented(towardServer: false, state.ClientWriteLock, trap, rented, extra.Length);
+
+        await Task.WhenAny(trap.WriteStarted.Task, Task.Delay(500)).ConfigureAwait(false);
+        Assert.IsFalse(trap.WriteStarted.Task.IsCompleted,
+            "full loop queue must not start a second concurrent writer on the socket");
+        Assert.AreEqual(0, trap.WriteCalls);
+        Assert.AreEqual(0L, state.ClientWriteLockAcquisitions);
+        Assert.AreEqual(H2H1LoopWriterQueue.MaxQueuedBuffers + 1, loop.PendingFrames);
+
+        await loop.FlushAsync();
+        expected.AddRange(extra);
+        CollectionAssert.AreEqual(expected.ToArray(), sink.Written.ToArray());
+        Assert.AreEqual(0, trap.WriteCalls);
+        Assert.AreEqual(0L, state.ClientWriteLockAcquisitions);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    [TestMethod]
     public void Loop_DeferredWindowUpdateGrantRunsInTurnFlowControlPhase()
     {
         var sink = new ScriptedSink { CanPost = true };
@@ -1213,6 +1299,38 @@ public sealed class H2H1ShardLoopTests
             internal bool WouldBlock { get; init; }
             internal bool Eof { get; init; }
             internal Exception? Error { get; init; }
+        }
+    }
+
+    private sealed class TrapWriteStream : Stream
+    {
+        private int _writeCalls;
+        internal int WriteCalls => Volatile.Read(ref _writeCalls);
+        internal TaskCompletionSource WriteStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Interlocked.Increment(ref _writeCalls);
+            WriteStarted.TrySetResult();
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _writeCalls);
+            WriteStarted.TrySetResult();
+            return default;
         }
     }
 
