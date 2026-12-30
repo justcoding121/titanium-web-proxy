@@ -197,12 +197,14 @@ public sealed class QuicSendBackpressureTests
         await using Session session = await Session.Open(8, default, cancel.Token);
         ManagedQuicStream spare = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await spare.WriteAsync(new byte[] { 2 }, cancel.Token);
+        await spare.FlushBufferedAsync(cancel.Token);
         ManagedQuicStream spareIn = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
         byte[] opened = new byte[1];
         Assert.AreEqual(1, await spareIn.ReadAsync(opened, cancel.Token));
 
         ManagedQuicStream upload = await session.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
         await upload.WriteAsync(new byte[] { 3 }, cancel.Token);
+        await upload.FlushBufferedAsync(cancel.Token);
         ManagedQuicStream peer = await session.Server.AcceptPeerInitiatedStreamAsync(cancel.Token);
         byte[] first = new byte[1];
         Assert.AreEqual(1, await peer.ReadAsync(first, cancel.Token));
@@ -225,6 +227,7 @@ public sealed class QuicSendBackpressureTests
 
         session.Client.SessionForTest.RequestFlush();
         await pending;
+        await upload.FlushBufferedAsync(cancel.Token);
         byte[] final = new byte[1];
         Assert.AreEqual(0, await peer.ReadAsync(final, cancel.Token), "the empty FIN ended the stream");
 
