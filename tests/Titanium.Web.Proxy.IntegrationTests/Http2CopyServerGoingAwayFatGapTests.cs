@@ -80,18 +80,20 @@ public class Http2CopyServerGoingAwayFatGapTests
     /// </summary>
     [TestMethod]
     [Timeout(45_000)]
-    public async Task OriginGoAway_LaterClientStream_IsRefusedLocally()
+    public async Task OriginGoAway_LaterClientStream_IsRetriedOnFreshOriginConnection()
     {
-        var originSawSecond = 0;
+        var originConnections = 0;
         using var origin = new Http2RawOriginServer(TestCertificateAuthority.ServerCertificate);
         origin.HandleConnection(async conn =>
         {
+            Interlocked.Increment(ref originConnections);
             await conn.SendInitialSettingsAsync();
             var (streamId, _, _) = await conn.ReadRequestAsync();
             var resp = conn.EncodeHeaders([(":status", "204")], []);
             await conn.WriteHeaderBlockAsync(streamId, resp, endStream: true);
 
-            // GOAWAY: last-stream-id = this stream. Later client streams must be refused locally.
+            // GOAWAY: last-stream-id = this stream. Later client streams must move to a fresh
+            // origin connection rather than being forwarded into the drained one.
             var goAway = new byte[8];
             BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(0, 4), streamId);
             BinaryPrimitives.WriteInt32BigEndian(goAway.AsSpan(4, 4), (int)Http2ErrorCode.NoError);
@@ -100,10 +102,7 @@ public class Http2CopyServerGoingAwayFatGapTests
             try
             {
                 while (true)
-                {
                     _ = await conn.ReadRequestAsync();
-                    Interlocked.Increment(ref originSawSecond);
-                }
             }
             catch
             {
@@ -114,8 +113,8 @@ public class Http2CopyServerGoingAwayFatGapTests
         using var suite = new TestSuite(sharedServer);
         var proxy = suite.GetProxy();
         proxy.EnableHttp2 = true;
-        // Compressed-relay (interception off) is the path that records ServerGoingAway
-        // from origin GOAWAY and refuses later client streams locally.
+        // Compressed-relay (interception off) uses the multi-origin relay pool and must not
+        // propagate an internal origin leg GOAWAY to the client connection.
         proxy.EnableHttpInterception = false;
 
         var uri = new Uri(origin.Url);
@@ -128,8 +127,7 @@ public class Http2CopyServerGoingAwayFatGapTests
         await raw.Connection.WriteHeaderBlockAsync(1, first, endStream: true);
         Assert.AreEqual("204", await ReadStatusAsync(raw, TimeSpan.FromSeconds(12)));
 
-        // Origin GOAWAY is not required on the client leg; give the relay a moment to
-        // record ServerGoingAway before opening a later stream (no SslStream WaitAsync slices).
+        // Give the relay a moment to process the origin GOAWAY and retire the leg before opening a later stream.
         await Task.Delay(TimeSpan.FromMilliseconds(400));
 
         var second = raw.Connection.EncodeHeaders(
@@ -138,13 +136,29 @@ public class Http2CopyServerGoingAwayFatGapTests
             []);
         await raw.Connection.WriteHeaderBlockAsync(3, second, endStream: true);
 
-        var (type, code, streamId) = await ReadRstForStreamAsync(raw, 3, TimeSpan.FromSeconds(12));
-        Assert.AreEqual(Http2FrameType.RstStream, type,
-            "A stream above the origin GOAWAY last-stream-id must be RST locally.");
-        Assert.AreEqual(3, streamId);
-        Assert.AreEqual((int)Http2ErrorCode.RefusedStream, code);
-        Assert.AreEqual(0, Volatile.Read(ref originSawSecond),
-            "Refused streams must not reach the origin after GOAWAY.");
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(12);
+        while (DateTime.UtcNow < deadline)
+        {
+            var frame = await raw.Connection.ReadFrameAsync().WaitAsync(deadline - DateTime.UtcNow);
+            if (frame.Type == Http2FrameType.GoAway)
+                Assert.Fail("An internal origin GOAWAY must not be relayed to the client.");
+            if (frame.Type == Http2FrameType.RstStream && frame.StreamId == 3)
+                Assert.Fail("A later client stream must be assigned to a fresh origin connection, not refused.");
+            if (frame.Type is Http2FrameType.Headers or Http2FrameType.Continuation)
+            {
+                var headers = raw.Connection.DecodeHeaders(frame.Payload);
+                var status = headers.FirstOrDefault(h => h.Name == ":status").Value;
+                if (status is not null)
+                {
+                    Assert.AreEqual("204", status);
+                    Assert.IsTrue(Volatile.Read(ref originConnections) >= 2,
+                        "the post-GOAWAY stream must reach a fresh origin connection.");
+                    return;
+                }
+            }
+        }
+
+        Assert.Fail("Timed out waiting for the post-GOAWAY stream response.");
     }
 
     /// <summary>
