@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +21,34 @@ internal sealed class HttpClientStream : HttpStream
     }
 
     public TcpClientConnection Connection { get; }
+
+    /// <summary>
+    ///     Sends this side's TLS <c>close_notify</c> / TCP FIN, then drains any unread inbound bytes until the
+    ///     peer closes or <paramref name="drainTimeout" /> elapses. Closing a socket that still has unread
+    ///     bytes queued makes the kernel answer with RST, which the peer observes as an <see cref="IOException" />
+    ///     instead of a clean <see cref="EndOfStreamException" />. Used by fail-closed HTTP/2 teardown.
+    /// </summary>
+    internal async Task ShutdownAndDrainAsync(TimeSpan drainTimeout)
+    {
+        await ShutdownWriteAsync().ConfigureAwait(false);
+
+        var buffer = ArrayPool<byte>.Shared.Rent(512);
+        try
+        {
+            using var drainCts = new CancellationTokenSource(drainTimeout);
+            while (await ReadAsync(buffer, drainCts.Token).ConfigureAwait(false) > 0)
+            {
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException or SocketException)
+        {
+            // Peer already gone or did not complete the half-close within the drain bound.
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
 
     /// <summary>
     ///     Writes the response.

@@ -24,6 +24,8 @@ namespace Titanium.Web.Proxy;
 
 public partial class ProxyServer
 {
+    private static readonly TimeSpan Http2FailClosedCloseDrainTimeout = TimeSpan.FromMilliseconds(250);
+
     /// <summary>
     ///     This is called when this proxy acts as a reverse proxy (like a real http server).
     ///     So for HTTPS requests we would start SSL negotiation right away without expecting a CONNECT request from client
@@ -735,6 +737,12 @@ public partial class ProxyServer
                                         advertisesConnectProtocol: AdvertisesExtendedConnect(endPoint),
                                         advertiseWebTransport: AdvertisesWebTransport(endPoint));
                                 }
+                                catch
+                                {
+                                    await clientStream.ShutdownAndDrainAsync(Http2FailClosedCloseDrainTimeout)
+                                        .ConfigureAwait(false);
+                                    throw;
+                                }
                                 finally
                                 {
                                     await TcpConnectionFactory.Release(connection, true);
@@ -1102,6 +1110,11 @@ public partial class ProxyServer
                 forceStaticHpackForMitmUnchangedRelay: NeedsHttpInterception(endPoint),
                 advertisesConnectProtocol: AdvertisesExtendedConnect(endPoint),
                 advertiseWebTransport: AdvertisesWebTransport(endPoint));
+        }
+        catch
+        {
+            await clientStream.ShutdownAndDrainAsync(Http2FailClosedCloseDrainTimeout).ConfigureAwait(false);
+            throw;
         }
         finally
         {
