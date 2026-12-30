@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Net.Quic;
 using System.Net.Http;
 using System.Threading;
@@ -23,7 +22,7 @@ internal sealed class Http3Pool : IDisposable
 {
     internal const int StreamCap = 100;
 
-    private readonly ConcurrentDictionary<string, AuthorityBucket> _byAuthority = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Host, int Port), AuthorityBucket> _byAuthority = new();
     private readonly TaskCompletionSource _goAway = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _insert = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _settings = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -44,7 +43,7 @@ internal sealed class Http3Pool : IDisposable
         get
         {
             int count = 0;
-            foreach (KeyValuePair<string, AuthorityBucket> pair in _byAuthority)
+            foreach (KeyValuePair<(string Host, int Port), AuthorityBucket> pair in _byAuthority)
             {
                 count += pair.Value.Entries.Count;
             }
@@ -60,13 +59,12 @@ internal sealed class Http3Pool : IDisposable
         int port,
         CancellationToken cancellationToken)
     {
-        string authority = uri.IdnHost + ":" + port.ToString(CultureInfo.InvariantCulture);
         int retries = 0;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Entry entry = await RentAsync(handler, uri, authority, port, cancellationToken).ConfigureAwait(false);
-            Flight flight = new();
+            Entry entry = await RentAsync(handler, uri, port, cancellationToken).ConfigureAwait(false);
+            Flight flight = new(entry);
             try
             {
                 return await Http3Client.ExchangeAsync(
@@ -75,7 +73,7 @@ internal sealed class Http3Pool : IDisposable
                         Connection = entry.Connection,
                         Request = request,
                         Uri = uri,
-                        Release = () => ReleaseAsync(entry, flight),
+                        Release = flight.ReleaseAsync,
                         Qpack = entry.Qpack,
                         Encoder = entry.Encoder,
                         Decompression = handler.AutomaticDecompression,
@@ -104,7 +102,7 @@ internal sealed class Http3Pool : IDisposable
         }
 
         List<Entry> entries = new();
-        foreach (KeyValuePair<string, AuthorityBucket> pair in _byAuthority)
+        foreach (KeyValuePair<(string Host, int Port), AuthorityBucket> pair in _byAuthority)
         {
             AuthorityBucket bucket = pair.Value;
             bucket.Slow.Wait();
@@ -140,11 +138,10 @@ internal sealed class Http3Pool : IDisposable
     private async Task<Entry> RentAsync(
         TitaniumHttpHandler handler,
         Uri uri,
-        string authority,
         int port,
         CancellationToken cancellationToken)
     {
-        AuthorityBucket bucket = _byAuthority.GetOrAdd(authority, static _ => new AuthorityBucket());
+        AuthorityBucket bucket = _byAuthority.GetOrAdd((uri.IdnHost, port), static _ => new AuthorityBucket());
         TimeSpan lifetime = handler.PooledConnectionLifetime;
         TimeSpan idle = handler.PooledConnectionIdleTimeout;
         while (true)
@@ -486,9 +483,17 @@ internal sealed class Http3Pool : IDisposable
 
     private sealed class Flight
     {
+        private readonly Entry _entry;
         private int _released;
 
+        internal Flight(Entry entry)
+        {
+            _entry = entry;
+        }
+
         internal bool TryClaim() => Interlocked.Exchange(ref _released, 1) == 0;
+
+        internal Task ReleaseAsync() => Http3Pool.ReleaseAsync(_entry, this);
     }
 
     private sealed class Entry

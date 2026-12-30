@@ -130,7 +130,7 @@ internal static class Http3Client
             host = "[" + host + "]";
         }
 
-        return uri.IsDefaultPort ? host : host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
+        return uri.IsDefaultPort ? host : string.Create(CultureInfo.InvariantCulture, $"{host}:{uri.Port}");
     }
 
     private static ManagedQuicClientConnectionOptions BuildOptions(TitaniumHttpHandler handler, Uri uri, int port)
@@ -266,35 +266,43 @@ internal static class Http3Client
         Func<Task> onSettings,
         CancellationToken cancellationToken)
     {
-        while (await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false) is FrameHeader header)
+        byte[] scratch = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes);
+        try
         {
-            if (header.Type == Http3FrameType.Settings)
+            while (await ReadFrameHeaderAsync(stream, scratch, cancellationToken).ConfigureAwait(false) is FrameHeader header)
             {
-                PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
-                try
+                if (header.Type == Http3FrameType.Settings)
                 {
-                    Http3Settings settings = Http3Settings.Parse(payload.Bytes.Span);
-                    qpack.MaxTableCapacityFromPeer = settings.QpackMaxTableCapacity;
-                    qpack.BlockedStreamsFromPeer = settings.QpackBlockedStreams;
-                    if (settings.QpackMaxTableCapacity == 0)
+                    PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+                    try
                     {
-                        qpack.DisableOutboundTable();
+                        Http3Settings settings = Http3Settings.Parse(payload.Bytes.Span);
+                        qpack.MaxTableCapacityFromPeer = settings.QpackMaxTableCapacity;
+                        qpack.BlockedStreamsFromPeer = settings.QpackBlockedStreams;
+                        if (settings.QpackMaxTableCapacity == 0)
+                        {
+                            qpack.DisableOutboundTable();
+                        }
                     }
+                    finally
+                    {
+                        payload.Return();
+                    }
+
+                    await onSettings().ConfigureAwait(false);
+                    continue;
                 }
-                finally
+
+                await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+                if (header.Type == Http3FrameType.GoAway)
                 {
-                    payload.Return();
+                    await onGoAway().ConfigureAwait(false);
                 }
-
-                await onSettings().ConfigureAwait(false);
-                continue;
             }
-
-            await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
-            if (header.Type == Http3FrameType.GoAway)
-            {
-                await onGoAway().ConfigureAwait(false);
-            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
         }
     }
 
@@ -378,7 +386,7 @@ internal static class Http3Client
         DecompressionMethods decompression,
         CancellationToken cancellationToken)
     {
-        var fields = new List<(string Name, string Value)>
+        var fields = new List<(string Name, string Value)>(8)
         {
             (":method", request.Method.Method),
             (":scheme", uri.Scheme),
@@ -443,37 +451,45 @@ internal static class Http3Client
         CancellationToken cancellationToken)
     {
         var response = new HttpResponseMessage();
-        while (await ReadFrameHeaderAsync(stream, cancellationToken).ConfigureAwait(false) is FrameHeader header)
+        byte[] scratch = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes);
+        try
         {
-            if (header.Type == Http3FrameType.Data)
+            while (await ReadFrameHeaderAsync(stream, scratch, cancellationToken).ConfigureAwait(false) is FrameHeader header)
             {
-                throw new HttpRequestException("The HTTP/3 response sent a body before headers.");
-            }
+                if (header.Type == Http3FrameType.Data)
+                {
+                    throw new HttpRequestException("The HTTP/3 response sent a body before headers.");
+                }
 
-            if (header.Type != Http3FrameType.Headers)
-            {
-                await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
+                if (header.Type != Http3FrameType.Headers)
+                {
+                    await SkipPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
 
-            PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
-            List<(string Name, string Value)> fields;
-            try
-            {
-                fields = await QpackDecoder.DecodeAsync(payload.Payload, qpack, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                payload.Return();
-            }
+                PooledPayload payload = await ReadPayloadAsync(stream, header.Length, cancellationToken).ConfigureAwait(false);
+                List<(string Name, string Value)> fields;
+                try
+                {
+                    fields = await QpackDecoder.DecodeAsync(payload.Payload, qpack, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    payload.Return();
+                }
 
-            response.StatusCode = (HttpStatusCode)RequireStatus(fields);
-            Stream body = new Http3ResponseBody(stream, response, release, qpack);
-            body = Decompress(body, fields, decompression);
-            response.Content = new StreamContent(body);
+                response.StatusCode = (HttpStatusCode)RequireStatus(fields);
+                Stream body = new Http3ResponseBody(stream, response, release, qpack);
+                body = Decompress(body, fields, decompression);
+                response.Content = new StreamContent(body);
 
-            AddFields(response.Headers, response.Content.Headers, fields);
-            return response;
+                AddFields(response.Headers, response.Content.Headers, fields);
+                return response;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(scratch);
         }
 
         throw new HttpRequestException("The HTTP/3 response had no headers.");
@@ -495,29 +511,21 @@ internal static class Http3Client
         }
     }
 
-    private static async ValueTask<FrameHeader?> ReadFrameHeaderAsync(Stream stream, CancellationToken cancellationToken)
+    private static async ValueTask<FrameHeader?> ReadFrameHeaderAsync(Stream stream, byte[] scratch, CancellationToken cancellationToken)
     {
-        byte[] scratch = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes);
-        try
+        ulong? type = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+        if (type is null)
         {
-            ulong? type = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
-            if (type is null)
-            {
-                return null;
-            }
-
-            ulong? length = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
-            if (length is null)
-            {
-                throw new HttpRequestException(EarlyFrameEndMessage);
-            }
-
-            return new FrameHeader(type.Value, length.Value);
+            return null;
         }
-        finally
+
+        ulong? length = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+        if (length is null)
         {
-            ArrayPool<byte>.Shared.Return(scratch);
+            throw new HttpRequestException(EarlyFrameEndMessage);
         }
+
+        return new FrameHeader(type.Value, length.Value);
     }
 
     private static async Task<PooledPayload> ReadPayloadAsync(Stream stream, ulong declaredLength, CancellationToken cancellationToken)
@@ -680,26 +688,18 @@ internal static class Http3Client
         }
     }
 
-    private static string AcceptEncoding(DecompressionMethods methods)
-    {
-        string value = string.Empty;
-        if ((methods & DecompressionMethods.GZip) != 0)
+    private static string AcceptEncoding(DecompressionMethods methods) =>
+        (methods & (DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli)) switch
         {
-            value = "gzip";
-        }
-
-        if ((methods & DecompressionMethods.Deflate) != 0)
-        {
-            value = value.Length == 0 ? "deflate" : value + ", deflate";
-        }
-
-        if ((methods & DecompressionMethods.Brotli) != 0)
-        {
-            value = value.Length == 0 ? "br" : value + ", br";
-        }
-
-        return value;
-    }
+            DecompressionMethods.GZip => "gzip",
+            DecompressionMethods.Deflate => "deflate",
+            DecompressionMethods.Brotli => "br",
+            DecompressionMethods.GZip | DecompressionMethods.Deflate => "gzip, deflate",
+            DecompressionMethods.GZip | DecompressionMethods.Brotli => "gzip, br",
+            DecompressionMethods.Deflate | DecompressionMethods.Brotli => "deflate, br",
+            DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli => "gzip, deflate, br",
+            _ => string.Empty,
+        };
 
     internal static bool TryParseStatus(string value, out int status)
     {
@@ -935,6 +935,7 @@ internal static class Http3Client
         private readonly HttpResponseMessage _response;
         private readonly Func<Task> _release;
         private readonly QpackContext _qpack;
+        private byte[]? _scratch;
         private long _dataRemaining;
         private int _finished;
 
@@ -1005,7 +1006,8 @@ internal static class Http3Client
                         return 0;
                     }
 
-                    FrameHeader? header = await ReadFrameHeaderAsync(_stream, cancellationToken).ConfigureAwait(false);
+                    byte[] scratch = _scratch ??= ArrayPool<byte>.Shared.Rent(FrameHeaderBytes);
+                    FrameHeader? header = await ReadFrameHeaderAsync(_stream, scratch, cancellationToken).ConfigureAwait(false);
                     if (header is null)
                     {
                         await FinishAsync().ConfigureAwait(false);
@@ -1063,6 +1065,13 @@ internal static class Http3Client
             if (Interlocked.Exchange(ref _finished, 1) != 0)
             {
                 return Task.CompletedTask;
+            }
+
+            byte[]? scratch = _scratch;
+            _scratch = null;
+            if (scratch is not null)
+            {
+                ArrayPool<byte>.Shared.Return(scratch);
             }
 
             return _release();
