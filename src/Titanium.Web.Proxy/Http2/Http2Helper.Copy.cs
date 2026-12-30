@@ -2261,8 +2261,8 @@ namespace Titanium.Web.Proxy.Http2
                                     // refuse it locally toward the client (REFUSED_STREAM) and remove
                                     // the stream so the client is not left waiting forever.
                                     removeAndFinalizeStream(kvp.Key);
-                                    await lockedOutputWrite(() => SendRstStreamAsync(new Http2FrameHeader(),
-                                        new byte[9], kvp.Key, Http2ErrorCode.RefusedStream, output));
+                                    await LockedRstAsync(outputWriteLock, cancellationToken, kvp.Key,
+                                        Http2ErrorCode.RefusedStream, output);
                                 }
                             }
                         }
