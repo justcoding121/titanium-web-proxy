@@ -313,8 +313,9 @@ public sealed class H2H1ShardLoopTests
     {
         var sink = new ScriptedSink { CanPost = true };
         using var loop = new H2H1ShardLoop(sink);
-        sink.EnqueueRead(new byte[] { 11, 22, 33 });
-        byte[] buffer = new byte[8];
+        byte[] frame = WindowUpdateFrame(1, 32);
+        sink.EnqueueRead(frame);
+        byte[] buffer = new byte[16];
 
         var read = loop.ReadClientAsync(buffer, CancellationToken.None);
 
@@ -322,13 +323,17 @@ public sealed class H2H1ShardLoopTests
         Assert.AreEqual(0, sink.ReadAttempts, "the socket recv must not run on the caller thread");
         Assert.AreEqual(1, sink.PostedWork.Count);
         Assert.AreEqual(0, loop.PendingInboundReady);
+        Assert.AreEqual(0, loop.PendingParsedReady);
+        Assert.AreEqual(0, loop.ParsedWindowUpdateFrames, "parse has not run before the shard turn");
 
         sink.RunNextPosted();
 
         Assert.AreEqual(1, sink.ReadAttempts);
-        Assert.AreEqual(3, await read);
-        CollectionAssert.AreEqual(new byte[] { 11, 22, 33 }, buffer.AsSpan(0, 3).ToArray());
+        Assert.AreEqual(frame.Length, await read);
+        CollectionAssert.AreEqual(frame, buffer.AsSpan(0, frame.Length).ToArray());
         Assert.AreEqual(0, loop.PendingInboundReady, "the turn ready list is drained in the ready phase");
+        Assert.AreEqual(0, loop.PendingParsedReady, "parsed work is drained into delivery in the ready phase");
+        Assert.AreEqual(1, loop.ParsedWindowUpdateFrames, "WINDOW_UPDATE parsed on the shard turn");
         Assert.AreEqual(0, loop.BufferedInboundBytes);
     }
 
@@ -337,20 +342,21 @@ public sealed class H2H1ShardLoopTests
     {
         var sink = new ScriptedSink { CanPost = true };
         using var loop = new H2H1ShardLoop(sink);
-        sink.EnqueueRead(new byte[] { 1, 2, 3, 4, 5 });
+        byte[] frame = WindowUpdateFrame(1, 7);
+        sink.EnqueueRead(frame);
         byte[] first = new byte[3];
-        byte[] second = new byte[8];
+        byte[] second = new byte[32];
 
         var read = loop.ReadClientAsync(first, CancellationToken.None);
         sink.RunNextPosted();
         Assert.AreEqual(3, await read);
-        CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, first);
-        Assert.AreEqual(2, loop.BufferedInboundBytes);
+        CollectionAssert.AreEqual(frame.AsSpan(0, 3).ToArray(), first);
+        Assert.IsTrue(loop.BufferedInboundBytes > 0 || loop.HasDeliverable);
 
         var remainder = loop.ReadClientAsync(second, CancellationToken.None);
-        Assert.IsTrue(remainder.IsCompletedSuccessfully, "buffered bytes return synchronously");
-        Assert.AreEqual(2, await remainder);
-        CollectionAssert.AreEqual(new byte[] { 4, 5 }, second.AsSpan(0, 2).ToArray());
+        Assert.IsTrue(remainder.IsCompletedSuccessfully, "parsed remainder returns synchronously");
+        Assert.AreEqual(frame.Length - 3, await remainder);
+        CollectionAssert.AreEqual(frame.AsSpan(3).ToArray(), second.AsSpan(0, frame.Length - 3).ToArray());
         Assert.AreEqual(0, loop.BufferedInboundBytes);
         Assert.AreEqual(1, sink.ReadAttempts);
         Assert.AreEqual(0, sink.PostedWork.Count);
@@ -363,7 +369,7 @@ public sealed class H2H1ShardLoopTests
         var sink = new ScriptedSink { CanPost = true };
         using var loop = new H2H1ShardLoop(sink);
         sink.EnqueueWouldBlock();
-        byte[] buffer = new byte[4];
+        byte[] buffer = new byte[16];
 
         var read = loop.ReadClientAsync(buffer, CancellationToken.None);
         sink.RunNextPosted();
@@ -373,13 +379,15 @@ public sealed class H2H1ShardLoopTests
         Assert.IsNotNull(sink.ReadReadyCallback);
         Assert.AreEqual(0, sink.PostedWork.Count);
 
-        sink.EnqueueRead(new byte[] { 7, 8 });
+        byte[] frame = SettingsFrame(ack: false);
+        sink.EnqueueRead(frame);
         sink.ReadReadyCallback!.Invoke();
         Assert.AreEqual(1, sink.PostedWork.Count);
         sink.RunNextPosted();
 
-        Assert.AreEqual(2, await read);
-        CollectionAssert.AreEqual(new byte[] { 7, 8 }, buffer.AsSpan(0, 2).ToArray());
+        Assert.AreEqual(frame.Length, await read);
+        CollectionAssert.AreEqual(frame, buffer.AsSpan(0, frame.Length).ToArray());
+        Assert.AreEqual(1, loop.ParsedSettingsFrames);
     }
 
     [TestMethod]
@@ -436,19 +444,158 @@ public sealed class H2H1ShardLoopTests
         Assert.IsTrue(http.Available > 0, "the preface read leaves the following frames buffered");
 
         using var facade = new H2H1LoopClientStream(http, loop);
-        byte[] got = new byte[4];
-        int buffered = await facade.ReadAsync(got);
+        byte[] got = new byte[16];
+        int buffered = await facade.ReadAsync(got.AsMemory(0, 4));
         Assert.AreEqual(4, buffered, "buffered HttpStream bytes are delivered before the loop socket read");
-        CollectionAssert.AreEqual(new byte[] { 2, 3, 4, 5 }, got);
+        CollectionAssert.AreEqual(new byte[] { 2, 3, 4, 5 }, got.AsSpan(0, 4).ToArray());
         Assert.AreEqual(0, sink.ReadAttempts, "the loop intake has not been asked for bytes yet");
         Assert.AreEqual(0, sink.PostedWork.Count);
 
-        sink.EnqueueRead(new byte[] { 9, 8 });
-        var loopRead = facade.ReadAsync(got.AsMemory(0, 2));
+        byte[] frame = WindowUpdateFrame(3, 9);
+        sink.EnqueueRead(frame);
+        var loopRead = facade.ReadAsync(got.AsMemory(0, frame.Length));
         Assert.IsFalse(loopRead.IsCompleted);
         sink.RunNextPosted();
-        Assert.AreEqual(2, await loopRead);
-        CollectionAssert.AreEqual(new byte[] { 9, 8 }, got.AsSpan(0, 2).ToArray());
+        Assert.AreEqual(frame.Length, await loopRead);
+        CollectionAssert.AreEqual(frame, got.AsSpan(0, frame.Length).ToArray());
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_ParsesControlAndDataFramesOnShardTurnIntoDeferredReadyList()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        byte[] headers = HeadersFrame(1, new byte[] { 0x82, 0x86 });
+        byte[] data = DataFrame(1, new byte[] { 10, 20, 30, 40 });
+        byte[] settings = SettingsFrame(ack: false);
+        byte[] window = WindowUpdateFrame(1, 64);
+        var stream = new byte[headers.Length + data.Length + settings.Length + window.Length];
+        headers.CopyTo(stream, 0);
+        data.CopyTo(stream, headers.Length);
+        settings.CopyTo(stream, headers.Length + data.Length);
+        window.CopyTo(stream, headers.Length + data.Length + settings.Length);
+        sink.EnqueueRead(stream);
+        byte[] buffer = new byte[stream.Length];
+
+        var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+        Assert.IsFalse(read.IsCompleted, "no parse or delivery before the shard turn");
+        Assert.AreEqual(0, loop.ParsedHeadersFrames);
+        Assert.AreEqual(0, loop.ParsedDataFrames);
+        Assert.AreEqual(0, loop.ParsedSettingsFrames);
+        Assert.AreEqual(0, loop.ParsedWindowUpdateFrames);
+        Assert.AreEqual(0, loop.PendingParsedReady);
+
+        sink.RunNextPosted();
+
+        Assert.AreEqual(stream.Length, await read);
+        CollectionAssert.AreEqual(stream, buffer);
+        Assert.AreEqual(1, loop.ParsedHeadersFrames);
+        Assert.AreEqual(1, loop.ParsedDataFrames);
+        Assert.AreEqual(1, loop.ParsedSettingsFrames);
+        Assert.AreEqual(1, loop.ParsedWindowUpdateFrames);
+        Assert.AreEqual(0, loop.PendingParsedReady, "turn-local ready list drained in the ready phase");
+        Assert.AreEqual(1, sink.ReadAttempts);
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_PartialFrameWaitsForNextShardTurnBeforeDelivering()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        byte[] headers = HeadersFrame(5, new byte[] { 0x82, 0x84, 0x86, 0x41, 0x03 });
+        int split = 11;
+        byte[] first = headers.AsSpan(0, split).ToArray();
+        byte[] second = headers.AsSpan(split).ToArray();
+        sink.EnqueueRead(first);
+        byte[] buffer = new byte[headers.Length];
+
+        var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+        sink.RunNextPosted();
+
+        Assert.IsFalse(read.IsCompleted, "an incomplete frame is not delivered to the frame reader");
+        Assert.AreEqual(0, loop.ParsedHeadersFrames);
+        Assert.AreEqual(0, loop.PendingParsedReady);
+        Assert.IsNotNull(sink.ReadReadyCallback);
+        Assert.AreEqual(split, loop.BufferedInboundBytes, "partial frame stays buffered on the shard");
+
+        sink.EnqueueRead(second);
+        sink.ReadReadyCallback!.Invoke();
+        Assert.AreEqual(1, sink.PostedWork.Count);
+        sink.RunNextPosted();
+
+        Assert.AreEqual(headers.Length, await read);
+        CollectionAssert.AreEqual(headers, buffer);
+        Assert.AreEqual(1, loop.ParsedHeadersFrames, "HEADERS parsed on the completing shard turn");
+        Assert.AreEqual(0, loop.BufferedInboundBytes);
+    }
+
+    [TestMethod]
+    [Timeout(10000)]
+    public async Task Loop_OversizedFrameFallsBackToRawPassthrough()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+        int payloadLength = 40 * 1024;
+        byte[] payload = new byte[payloadLength];
+        for (int i = 0; i < payload.Length; i++)
+            payload[i] = (byte)(i & 0xff);
+        byte[] frame = DataFrame(1, payload);
+        byte[] buffer = new byte[8 * 1024];
+        const int firstChunk = 32 * 1024;
+        sink.EnqueueRead(frame.AsSpan(0, firstChunk).ToArray());
+        sink.EnqueueRead(frame.AsSpan(firstChunk).ToArray());
+        int delivered = 0;
+
+        while (delivered < frame.Length)
+        {
+            var read = loop.ReadClientAsync(buffer, CancellationToken.None);
+            if (!read.IsCompleted)
+                sink.RunNextPosted();
+            int got = await read;
+            Assert.IsTrue(got > 0);
+            CollectionAssert.AreEqual(frame.AsSpan(delivered, got).ToArray(), buffer.AsSpan(0, got).ToArray());
+            delivered += got;
+        }
+
+        Assert.AreEqual(frame.Length, delivered);
+        Assert.AreEqual(0, loop.ParsedDataFrames, "oversized frame streams raw without full-frame parse");
+        Assert.AreEqual(0, loop.BufferedInboundBytes);
+    }
+
+    private static byte[] WindowUpdateFrame(int streamId, int increment)
+    {
+        var frame = new byte[13];
+        Http2FrameHeader.Write(frame, 4, Http2FrameType.WindowUpdate, 0, streamId);
+        frame[9] = (byte)((increment >> 24) & 0x7f);
+        frame[10] = (byte)((increment >> 16) & 0xff);
+        frame[11] = (byte)((increment >> 8) & 0xff);
+        frame[12] = (byte)(increment & 0xff);
+        return frame;
+    }
+
+    private static byte[] SettingsFrame(bool ack)
+    {
+        var frame = new byte[9];
+        Http2FrameHeader.Write(frame, 0, Http2FrameType.Settings, ack ? Http2FrameFlag.Ack : 0, 0);
+        return frame;
+    }
+
+    private static byte[] DataFrame(int streamId, byte[] payload)
+    {
+        var frame = new byte[9 + payload.Length];
+        Http2FrameHeader.Write(frame, payload.Length, Http2FrameType.Data, 0, streamId);
+        payload.CopyTo(frame, 9);
+        return frame;
+    }
+
+    private static byte[] HeadersFrame(int streamId, byte[] payload)
+    {
+        var frame = new byte[9 + payload.Length];
+        Http2FrameHeader.Write(frame, payload.Length, Http2FrameType.Headers, Http2FrameFlag.EndHeaders, streamId);
+        payload.CopyTo(frame, 9);
+        return frame;
     }
 
     private static void AssertWindowUpdate(List<byte> written, int offset, int expectedStreamId, int expectedIncrement)
