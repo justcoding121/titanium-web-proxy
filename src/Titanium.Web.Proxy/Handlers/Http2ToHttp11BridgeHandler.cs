@@ -88,6 +88,10 @@ public partial class ProxyServer
 
         var sessionless = H2H1SessionlessFastPath.CreateContext(this, endPoint, clientStream, remoteHostName,
             remotePort, connectHost, connectPort);
+        var clientCleartext = clientStream.Connection.Http2CleartextClient;
+        var clientTlsDetachable = !clientCleartext && UseManagedTlsStack;
+        var originCleartext = endPoint is TransparentBaseProxyEndPoint { ForwardCleartext: true }
+                               && !sessionless.HoistedHttps;
         await Http2Helper.SendHttp2(clientStream, originStream,
             () => new SessionEventArgs(this, endPoint, clientStream, connectRequest, cancellationTokenSource)
             {
@@ -111,7 +115,9 @@ public partial class ProxyServer
             shouldInterceptHttp: ShouldInterceptHttp,
             advertisesConnectProtocol: AdvertisesExtendedConnect(endPoint),
             advertiseWebTransport: AdvertisesWebTransport(endPoint),
-            sessionlessH2H1: sessionless);
+            sessionlessH2H1: sessionless,
+            clientTlsDetachable: clientTlsDetachable,
+            originCleartext: originCleartext);
     }
 
     /// <summary>

@@ -1530,7 +1530,8 @@ internal static partial class H2H1SessionlessFastPath
                 HttpHeader.Version11, target.Https, SslExtensions.Http11ProtocolAsList, false, session,
                 server.UpStreamEndPoint, target.Https ? server.UpStreamHttpsProxy : server.UpStreamHttpProxy,
                 noCache, false, cancellationToken, null, null,
-                server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6, null, poolKey).ConfigureAwait(false);
+                server.UpStreamEndPointIPv4, server.UpStreamEndPointIPv6, null, poolKey,
+                context.LoopShardIndex).ConfigureAwait(false);
         }
         finally
         {

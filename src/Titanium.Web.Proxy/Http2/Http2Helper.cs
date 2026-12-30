@@ -9,9 +9,11 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
@@ -252,7 +254,9 @@ namespace Titanium.Web.Proxy.Http2
             bool forceStaticHpackForMitmUnchangedRelay = false,
             bool advertisesConnectProtocol = false,
             bool advertiseWebTransport = false,
-            H2H1BridgeContext? sessionlessH2H1 = null)
+            H2H1BridgeContext? sessionlessH2H1 = null,
+            bool clientTlsDetachable = false,
+            bool originCleartext = false)
         {
             resourceLimits ??= ProxyResourceLimits.Default;
             // enableRfc8441 keeps its historical name. Together with advertisesConnectProtocol it
@@ -267,6 +271,24 @@ namespace Titanium.Web.Proxy.Http2
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;
             connectionState.SessionlessH2H1 = sessionlessH2H1;
+            if (sessionlessH2H1 != null)
+            {
+                var clientConnection = clientStream is HttpClientStream httpClientStream
+                    ? httpClientStream.Connection
+                    : null;
+                var descriptor = clientConnection?.ClientSocket is { } socket
+                    ? (int)socket.Handle
+                    : -1;
+                H2H1ShardAdmission.TryAdmit(
+                    connectionState,
+                    sessionlessH2H1,
+                    clientCleartext: clientConnection?.Http2CleartextClient == true,
+                    clientTlsDetachable: clientTlsDetachable,
+                    originCleartext: originCleartext,
+                    clientDescriptor: descriptor,
+                    linuxEpollEnabled: LinuxEpollEngine.IsEnabled,
+                    shardCount: LinuxEpollEngine.ReactorCount);
+            }
 
             try
             {
