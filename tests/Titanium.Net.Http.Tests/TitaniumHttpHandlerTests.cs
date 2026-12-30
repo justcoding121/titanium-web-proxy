@@ -3680,6 +3680,14 @@ public sealed class TitaniumHttpHandlerTests
             heldStreams[i] = await firstServer.AcceptInboundStreamAsync(cancel.Token);
         }
 
+        // Accepting a stream only allocates its numeric id; wait for every held request so all 16 stream
+        // slots are in use before the extra request is queued, otherwise it can take one of the 16 slots
+        // and a held request becomes the queued one.
+        for (int i = 0; i < heldStreams.Length; i++)
+        {
+            await ReadRequestAsync(heldStreams[i], cancel.Token);
+        }
+
         using HttpRequestMessage extra = Request(address);
         Task<HttpResponseMessage> extraPending = client.SendAsync(extra, cancel.Token);
         using var probe = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
@@ -3694,7 +3702,7 @@ public sealed class TitaniumHttpHandlerTests
         {
         }
 
-        await ReplyOnAcceptedAsync(heldStreams[0], cancel.Token);
+        await WriteReplyAsync(heldStreams[0], cancel.Token);
         Task<HttpResponseMessage> completed = await Task.WhenAny(heldTasks).WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
         using HttpResponseMessage heldResponse = await completed.WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
         Assert.AreEqual(HttpStatusCode.OK, heldResponse.StatusCode);
@@ -3706,7 +3714,7 @@ public sealed class TitaniumHttpHandlerTests
 
         for (int i = 1; i < heldStreams.Length; i++)
         {
-            await ReplyOnAcceptedAsync(heldStreams[i], cancel.Token);
+            await WriteReplyAsync(heldStreams[i], cancel.Token);
         }
 
         HttpResponseMessage[] remaining = await Task.WhenAll(heldTasks).WaitAsync(TimeSpan.FromSeconds(20), cancel.Token);
@@ -19084,10 +19092,19 @@ public sealed class TitaniumHttpHandlerTests
 
     private static async Task ReplyOnAcceptedAsync(ManagedQuicStream request, CancellationToken cancellationToken)
     {
+        await ReadRequestAsync(request, cancellationToken);
+        await WriteReplyAsync(request, cancellationToken);
+    }
+
+    private static async Task ReadRequestAsync(ManagedQuicStream request, CancellationToken cancellationToken)
+    {
         while (await ReadFrameAsync(request, cancellationToken) is not null)
         {
         }
+    }
 
+    private static async Task WriteReplyAsync(ManagedQuicStream request, CancellationToken cancellationToken)
+    {
         byte[] block = QpackEncoder.Encode([(":status", "200")]);
         await WriteFrameAsync(request, Http3FrameType.Headers, block, cancellationToken);
         await WriteFrameAsync(request, Http3FrameType.Data, "ok"u8.ToArray(), cancellationToken);

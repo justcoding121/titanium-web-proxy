@@ -98,6 +98,8 @@ internal sealed class H3FlatRequestRunner
     private Request? _h2Request;
     private H3H2FastForward? _h2Fwd;
     private Http3StreamState? _h2State;
+    private const string UrlRoot = "/";
+
     private CancellationTokenSource? _h2Cts;
     private CancellationTokenSource? _h2LinkedCts;
 
@@ -444,7 +446,7 @@ internal sealed class H3FlatRequestRunner
             ? requestContentLength
             : -1;
         _method = method;
-        _path = path.StartsWith('/') ? path : "/" + path;
+        _path = path.StartsWith(UrlRoot, StringComparison.Ordinal) ? path : UrlRoot + path;
         _authority = authority;
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         if (isH2)
@@ -633,7 +635,7 @@ internal sealed class H3FlatRequestRunner
                 {
                     var self = (H3FlatRequestRunner)state!;
                     if (task.IsFaulted)
-                        self.Fail(task.Exception!.GetBaseException());
+                        self.Fail(task.Exception.GetBaseException());
                     else
                         self.Succeed();
                 },
@@ -1149,6 +1151,7 @@ internal sealed class H3FlatRequestRunner
             catch (Exception stop) when (stop is IOException or SocketException or ObjectDisposedException
                 or OperationCanceledException or AggregateException or Http3StreamException)
             {
+                // Origin pump already failed; the reset was already propagated to the client.
             }
 
             if (pump.IsFaulted && pump.Exception?.GetBaseException() is Http3StreamException streamError)
@@ -1178,6 +1181,7 @@ internal sealed class H3FlatRequestRunner
         }
         catch (ObjectDisposedException)
         {
+            // The transport was already disposed; nothing left to release.
         }
     }
 
@@ -1650,7 +1654,7 @@ internal sealed class H3FlatRequestRunner
         Volatile.Write(ref _responseReady, 1);
     }
 
-    private async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
+    private static async Task<int> ReadKnownBodyAsync(HttpStream stream, Memory<byte> dest, CancellationToken token)
     {
         var got = 0;
         while (got < dest.Length)
@@ -2034,7 +2038,7 @@ internal sealed class H3FlatRequestRunner
             {
                 var runner = (H3FlatRequestRunner)self!;
                 if (task.IsFaulted)
-                    runner.Fail(task.Exception!.GetBaseException());
+                    runner.Fail(task.Exception.GetBaseException());
                 else if (task.IsCanceled)
                     runner.Fail(new OperationCanceledException());
                 else
@@ -2149,7 +2153,7 @@ internal sealed class H3FlatRequestRunner
             {
                 var runner = (H3FlatRequestRunner)self!;
                 if (task.IsFaulted)
-                    runner.Fail(task.Exception!.GetBaseException());
+                    runner.Fail(task.Exception.GetBaseException());
                 else if (task.IsCanceled)
                     runner.Fail(new OperationCanceledException());
                 else
@@ -2283,6 +2287,7 @@ internal sealed class H3FlatRequestRunner
         }
         catch (ObjectDisposedException)
         {
+            // The transport was already disposed; nothing left to release.
         }
 
         _connection?.ServerForRunner.ReturnSessionCancellation(cts);

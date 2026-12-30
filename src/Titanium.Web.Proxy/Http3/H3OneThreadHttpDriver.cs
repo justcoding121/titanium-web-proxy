@@ -33,6 +33,9 @@ namespace Titanium.Web.Proxy.Http3;
 /// </summary>
 internal sealed class H3OneThreadHttpDriver
 {
+    private const string ClientResetMessage = "The client reset the stream.";
+    private const string UrlRoot = "/";
+
     internal static long LoopCompletions;
     internal static long HandoffsBeforeWrite;
     internal static long HandoffsAfterHead;
@@ -140,7 +143,6 @@ internal sealed class H3OneThreadHttpDriver
     private int _bodySent;
     private bool _headersWritten;
     private bool _writePending;
-
     private ValueTask _pendingClientWrite;
     private bool _relayHandedOff;
     private byte[]? _relayBuf;
@@ -165,7 +167,6 @@ internal sealed class H3OneThreadHttpDriver
 
     // Unsent stream bytes. Reuse the 64 KiB relay buffer size already used on the flat path.
     private const int BodyHighWater = H3DataWire.BufferBytes;
-    private const string ClientResetMessage = "The client reset the stream.";
     private const int BodyLowWater = H3DataWire.BufferBytes / 2;
 
     // Two owned relay buffers may be in flight so the next 64 KiB can be written while the first waits for ACK.
@@ -281,7 +282,6 @@ internal sealed class H3OneThreadHttpDriver
         _pendingPlain = null;
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         _bound = true;
         unchecked
@@ -597,7 +597,7 @@ internal sealed class H3OneThreadHttpDriver
         }
 
         _method = method;
-        _path = path.StartsWith('/') ? path : "/" + path;
+        _path = path.StartsWith(UrlRoot, StringComparison.Ordinal) ? path : UrlRoot + path;
         _authority = authority;
         _isHttps = string.Equals(scheme, "https", StringComparison.OrdinalIgnoreCase);
         _target = Http3OriginBridge.ResolveFlatOriginTarget(
@@ -626,7 +626,6 @@ internal sealed class H3OneThreadHttpDriver
             server, endPoint, auth.CustomUpStreamProxy, server.UpStreamEndPoint,
             _target.Host, _target.Port, _target.ConnectHost, _target.ConnectPort);
         var pool = H3OneThreadH2Pools.For(_loop);
-        _h2PoolKey = key;
         _h2Loop = new H3OneThreadH2LoopAdapter(_loop);
         if (pool.TryRent(key, out var owner) && owner != null)
         {
@@ -727,7 +726,6 @@ internal sealed class H3OneThreadHttpDriver
 
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         Succeed();
     }
@@ -741,7 +739,6 @@ internal sealed class H3OneThreadHttpDriver
 
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         Fail(ex);
     }
@@ -1039,7 +1036,6 @@ internal sealed class H3OneThreadHttpDriver
     private byte[]? _pendingPlain;
     private H3OneThreadH2Request? _h2Request;
     private IH3OneThreadH2Owner? _h2Owner;
-    private string? _h2PoolKey;
     private IH3OneThreadH2Loop? _h2Loop;
 
     private void OnOriginWritable(uint events)
@@ -2094,7 +2090,6 @@ internal sealed class H3OneThreadHttpDriver
         var h2Owner = _h2Owner;
         _h2Request = null;
         _h2Owner = null;
-        _h2PoolKey = null;
         _h2Loop = null;
         if (h2Request != null)
         {
