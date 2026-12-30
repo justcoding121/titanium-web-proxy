@@ -20,7 +20,8 @@ internal static class TcpTransportFactory
         bool ownsSocket,
         LinuxTransportMode mode = LinuxTransportMode.Auto,
         int ioUringShards = 0,
-        int ioUringBuffers = 0)
+        int ioUringBuffers = 0,
+        int pinnedShardIndex = -1)
     {
         ArgumentNullException.ThrowIfNull(socket);
         if (!OperatingSystem.IsLinux())
@@ -28,7 +29,7 @@ internal static class TcpTransportFactory
             return new NetworkStream(socket, ownsSocket);
         }
 
-        return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers);
+        return CreateOnLinux(socket, ownsSocket, mode, ioUringShards, ioUringBuffers, pinnedShardIndex);
     }
 
     /// <summary>
@@ -79,7 +80,8 @@ internal static class TcpTransportFactory
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers)
+    private static Stream CreateOnLinux(Socket socket, bool ownsSocket, LinuxTransportMode mode, int shards, int buffers,
+        int pinnedShardIndex = -1)
     {
         bool disabled = LinuxIoUringProbe.IsEnvDisabled();
         // Probing opens a ring, so an Auto socket that will stay on epoll must not pay for it.
@@ -87,7 +89,8 @@ internal static class TcpTransportFactory
         bool probe = !disabled && requested && LinuxIoUringProbe.TryProbeTcp();
         bool start = ShouldStartIoUring(mode, disabled, requested, probe);
         bool reactorStarted = start && LinuxIoUringEngine.EnsureStarted(shards, buffers);
-        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, requested, probe, reactorStarted, LinuxEpollEngine.IsEnabled);
+        return OpenLinux(socket, ownsSocket, mode, shards, buffers, disabled, requested, probe, reactorStarted,
+            LinuxEpollEngine.IsEnabled, pinnedShardIndex);
     }
 
     /// <summary>
@@ -104,7 +107,8 @@ internal static class TcpTransportFactory
         bool ioUringRequested,
         bool probeReady,
         bool reactorStarted,
-        bool epollEnabled)
+        bool epollEnabled,
+        int pinnedShardIndex = -1)
     {
         if (mode == LinuxTransportMode.Auto)
         {
@@ -119,7 +123,7 @@ internal static class TcpTransportFactory
         {
             LinuxTransportMode.NetworkStream => new NetworkStream(socket, ownsSocket),
             LinuxTransportMode.IoUring => new LinuxIoUringStream(socket, ownsSocket, shards, buffers),
-            _ => new LinuxEpollStream(socket, ownsSocket),
+            _ => new LinuxEpollStream(socket, ownsSocket, pinnedShardIndex),
         };
     }
 }

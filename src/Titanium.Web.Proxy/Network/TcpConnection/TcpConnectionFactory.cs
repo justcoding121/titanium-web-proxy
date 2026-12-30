@@ -505,7 +505,8 @@ internal partial class TcpConnectionFactory : IDisposable
         string? connectHost = null, int? connectPort = null,
         IPEndPoint? upStreamEndPointIPv4 = null, IPEndPoint? upStreamEndPointIPv6 = null,
         SemaphoreSlim? createGate = null,
-        string? precomputedCacheKey = null)
+        string? precomputedCacheKey = null,
+        int pinnedShardIndex = -1)
     {
         // Outbound TLS version is product policy — never copy inbound ClientConnection.SslProtocol.
         // QUIC inbound is always Tls13; mirroring it made H3→HTTPS-TCP offer TLS 1.3-only and
@@ -552,7 +553,8 @@ internal partial class TcpConnectionFactory : IDisposable
         upStreamEndPointIPv4 = resolvedV4;
         upStreamEndPointIPv6 = resolvedV6;
 
-        if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
+        if (pinnedShardIndex < 0 &&
+            TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
             return pooled;
 
         if (sessionArgs.UpstreamHttpClient?.MaxConnectionsPerServer is int maxConnections && maxConnections > 0)
@@ -577,6 +579,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 ConnectPort = connectPort,
                 UpStreamEndPointIPv4 = upStreamEndPointIPv4,
                 UpStreamEndPointIPv6 = upStreamEndPointIPv6,
+                PinnedShardIndex = pinnedShardIndex,
             };
             return await CreateWithinBudget(connect, createGate, maxConnections, noCache);
         }
@@ -587,12 +590,14 @@ internal partial class TcpConnectionFactory : IDisposable
             try
             {
                 // Another waiter may have filled the pool while we queued.
-                if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out pooled))
+                if (pinnedShardIndex < 0 &&
+                    TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out pooled))
                     return pooled;
 
                 return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps, sslProtocol,
                     applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint, externalProxy, cacheKey,
-                    prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6);
+                    prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6,
+                    pinnedShardIndex);
             }
             finally
             {
@@ -602,7 +607,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
         return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps, sslProtocol,
             applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint, externalProxy, cacheKey,
-            prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6);
+            prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6,
+            pinnedShardIndex);
     }
 
     /// <summary>
@@ -629,6 +635,7 @@ internal partial class TcpConnectionFactory : IDisposable
         internal int? ConnectPort { get; init; }
         internal IPEndPoint? UpStreamEndPointIPv4 { get; init; }
         internal IPEndPoint? UpStreamEndPointIPv6 { get; init; }
+        internal int PinnedShardIndex { get; init; }
     }
 
     private async Task<TcpServerConnection?> CreateWithinBudget(TcpConnectOptions connect,
@@ -730,7 +737,8 @@ internal partial class TcpConnectionFactory : IDisposable
     private async Task<TcpServerConnection?> ClaimBudgetSlotAsync(
         TcpConnectOptions connect, SemaphoreSlim? createGate, ConnectionBudget budget, bool noCache)
     {
-        if (TryRentFromPool(connect.ProxyServer, connect.CacheKey, noCache, connect.ApplicationProtocols, out var pooled))
+        if (connect.PinnedShardIndex < 0 &&
+            TryRentFromPool(connect.ProxyServer, connect.CacheKey, noCache, connect.ApplicationProtocols, out var pooled))
         {
             return pooled;
         }
@@ -764,6 +772,7 @@ internal partial class TcpConnectionFactory : IDisposable
         var connectPort = connect.ConnectPort;
         var upStreamEndPointIPv4 = connect.UpStreamEndPointIPv4;
         var upStreamEndPointIPv6 = connect.UpStreamEndPointIPv6;
+        var pinnedShardIndex = connect.PinnedShardIndex;
         var attached = false;
         try
         {
@@ -774,7 +783,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
             try
             {
-                if (TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
+                if (pinnedShardIndex < 0 &&
+                    TryRentFromPool(proxyServer, cacheKey, noCache, applicationProtocols, out var pooled))
                 {
                     budget.ReleaseSlot();
                     return pooled;
@@ -782,7 +792,8 @@ internal partial class TcpConnectionFactory : IDisposable
 
                 var created = await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps, sslProtocol,
                     applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint, externalProxy, cacheKey,
-                    prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6);
+                    prefetch, cancellationToken, connectHost, connectPort, upStreamEndPointIPv4, upStreamEndPointIPv6,
+                    pinnedShardIndex);
                 if (created is null)
                 {
                     budget.ReleaseSlot();
@@ -1039,7 +1050,8 @@ internal partial class TcpConnectionFactory : IDisposable
         IExternalProxy? externalProxy, string cacheKey,
         bool prefetch, CancellationToken cancellationToken,
         string? connectHost = null, int? connectPort = null,
-        IPEndPoint? upStreamEndPointIPv4 = null, IPEndPoint? upStreamEndPointIPv6 = null)
+        IPEndPoint? upStreamEndPointIPv4 = null, IPEndPoint? upStreamEndPointIPv6 = null,
+        int pinnedShardIndex = -1)
     {
         // The actual destination we open the TCP connection to. When a fixed forward target
         // is configured, this differs from remoteHostName/remotePort which are kept for
@@ -1540,7 +1552,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps,
                             sslProtocol, applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint,
                             retryProxy, retryCacheKey, prefetch, cancellationToken, connectHost, connectPort,
-                            upStreamEndPointIPv4, upStreamEndPointIPv6).ConfigureAwait(false);
+                            upStreamEndPointIPv4, upStreamEndPointIPv6, pinnedShardIndex).ConfigureAwait(false);
                     }
                 }
 
@@ -1562,7 +1574,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps,
                             sslProtocol, applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint,
                             retryProxy, retryCacheKey, prefetch, cancellationToken, connectHost, connectPort,
-                            upStreamEndPointIPv4, upStreamEndPointIPv6);
+                            upStreamEndPointIPv4, upStreamEndPointIPv6, pinnedShardIndex);
                     }
                 }
 
@@ -1585,7 +1597,8 @@ internal partial class TcpConnectionFactory : IDisposable
             await proxyServer.InvokeServerConnectionCreateEvent(tcpServerSocket);
 
             var networkStream = TcpTransportFactory.CreateTcpTransport(
-                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers());
+                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(),
+                proxyServer.EffectiveIoUringBuffers(), pinnedShardIndex);
 
             // When the upstream hop itself is TLS, the handshake completes here — before any
             // Proxy-Authorization, CONNECT, or plain HTTP request is written — so proxy credentials and
