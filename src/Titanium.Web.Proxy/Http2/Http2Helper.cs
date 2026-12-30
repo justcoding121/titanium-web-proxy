@@ -218,9 +218,9 @@ namespace Titanium.Web.Proxy.Http2
 
         /// <summary>
         ///     Align origin-facing <c>:scheme</c> with the origin transport. The client's <c>:scheme</c>
-        ///     is not a reliable indicator of the origin transport (a managed client sends <c>:scheme http</c>
-        ///     over TLS, and an h2c client sends <c>:scheme https</c>), and strict origins reject a mismatch
-        ///     with <c>RST_STREAM(PROTOCOL_ERROR)</c>. Always derive the scheme from the bound origin.
+        ///     is not a reliable indicator of the origin transport (a client can send <c>:scheme http</c>
+        ///     over TLS, and an h2c client can send <c>:scheme https</c>), and strict origins reject a
+        ///     mismatch with <c>RST_STREAM(PROTOCOL_ERROR)</c>. Always derive the scheme from the bound origin.
         /// </summary>
         private static void ApplyOriginTransportScheme(Request request, TcpServerConnection? originConnection)
         {

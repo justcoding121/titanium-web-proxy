@@ -14,7 +14,7 @@ The libraries are prepared in this repository as `0.1.0-preview.1`. They are not
 
 ## Samples
 
-`samples/HttpClientManagedStack` sends one HTTPS request as HTTP/1.1, one as HTTP/2, and one as HTTP/3. HTTP/2 from this handler sends `:scheme http`. A server that rejects that scheme is retried once over HTTP/1.1 when the request allows a lower version.
+`samples/HttpClientManagedStack` sends one HTTPS request as HTTP/1.1, one as HTTP/2, and one as HTTP/3. HTTPS HTTP/2 from this handler sends `:scheme https`. A server that rejects the request with 400 or 421 is retried once over HTTP/1.1 when the request allows a lower version.
 
 `samples/TlsStreamEcho` authenticates a loopback client and server and echoes two bytes. `samples/QuicEcho` does the same on one QUIC stream. Both listen on `127.0.0.1` with an ephemeral port.
 
