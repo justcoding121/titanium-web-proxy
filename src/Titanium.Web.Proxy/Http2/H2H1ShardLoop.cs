@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Network.Tcp;
@@ -74,8 +75,9 @@ internal static class H2H1ShardAdmission
 /// </summary>
 internal sealed class H2H1LoopWriterQueue
 {
-    internal const int MaxQueuedBuffers = 16;
+    internal const int MaxQueuedBuffers = 32;
 
+    private readonly System.Threading.Lock _gate = new();
     private readonly Http2WireBufferPool _pool;
     private readonly byte[]?[] _buffers = new byte[]?[MaxQueuedBuffers];
     private readonly int[] _lengths = new int[MaxQueuedBuffers];
@@ -92,75 +94,90 @@ internal sealed class H2H1LoopWriterQueue
         _pool = pool;
     }
 
-    internal int Count => _count;
-    internal long Rents => _rents;
-    internal long Returns => _returns;
-    internal bool IsBalanced => _rents == _returns;
-    internal long PendingBytes => _pendingBytes;
+    internal int Count { get { lock (_gate) return _count; } }
+    internal long Rents { get { lock (_gate) return _rents; } }
+    internal long Returns { get { lock (_gate) return _returns; } }
+    internal bool IsBalanced { get { lock (_gate) return _rents == _returns; } }
+    internal long PendingBytes { get { lock (_gate) return _pendingBytes; } }
 
     /// <summary>Appends one already-framed write. Returns false without renting when the queue is full.</summary>
     internal bool TryEnqueue(ReadOnlySpan<byte> frame)
     {
-        if (frame.IsEmpty || _count == MaxQueuedBuffers)
+        if (frame.IsEmpty)
             return false;
 
-        byte[] buffer = _pool.Rent(frame.Length);
-        frame.CopyTo(buffer);
-        int tail = (_head + _count) % MaxQueuedBuffers;
-        _buffers[tail] = buffer;
-        _lengths[tail] = frame.Length;
-        _offsets[tail] = 0;
-        _count++;
-        _rents++;
-        _pendingBytes += frame.Length;
-        return true;
+        lock (_gate)
+        {
+            if (_count == MaxQueuedBuffers)
+                return false;
+
+            byte[] buffer = _pool.Rent(frame.Length);
+            frame.CopyTo(buffer);
+            int tail = (_head + _count) % MaxQueuedBuffers;
+            _buffers[tail] = buffer;
+            _lengths[tail] = frame.Length;
+            _offsets[tail] = 0;
+            _count++;
+            _rents++;
+            _pendingBytes += frame.Length;
+            return true;
+        }
     }
 
     /// <summary>Copies pending bytes from the head without consuming them, for a non-blocking send.</summary>
     internal int CopyTo(Span<byte> destination)
     {
-        int written = 0;
-        int slot = _head;
-        for (int remaining = _count; remaining > 0 && written < destination.Length; remaining--)
+        lock (_gate)
         {
-            byte[]? buffer = _buffers[slot];
-            if (buffer is null)
-                break;
+            int written = 0;
+            int slot = _head;
+            for (int remaining = _count; remaining > 0 && written < destination.Length; remaining--)
+            {
+                byte[]? buffer = _buffers[slot];
+                if (buffer is null)
+                    break;
 
-            int offset = _offsets[slot];
-            int available = _lengths[slot] - offset;
-            int copy = Math.Min(available, destination.Length - written);
-            buffer.AsSpan(offset, copy).CopyTo(destination.Slice(written));
-            written += copy;
-            slot = (slot + 1) % MaxQueuedBuffers;
+                int offset = _offsets[slot];
+                int available = _lengths[slot] - offset;
+                int copy = Math.Min(available, destination.Length - written);
+                buffer.AsSpan(offset, copy).CopyTo(destination.Slice(written));
+                written += copy;
+                slot = (slot + 1) % MaxQueuedBuffers;
+            }
+
+            return written;
         }
-
-        return written;
     }
 
     /// <summary>Consumes bytes reported as sent by the flush and returns fully consumed buffers to the pool.</summary>
     internal void Consume(int bytes)
     {
-        if (bytes < 0 || bytes > _pendingBytes)
-            throw new ArgumentOutOfRangeException(nameof(bytes));
-
-        while (bytes > 0)
+        lock (_gate)
         {
-            int available = _lengths[_head] - _offsets[_head];
-            int take = Math.Min(available, bytes);
-            _offsets[_head] += take;
-            bytes -= take;
-            _pendingBytes -= take;
-            if (_offsets[_head] == _lengths[_head])
-                ReturnHead();
+            if (bytes < 0 || bytes > _pendingBytes)
+                throw new ArgumentOutOfRangeException(nameof(bytes));
+
+            while (bytes > 0)
+            {
+                int available = _lengths[_head] - _offsets[_head];
+                int take = Math.Min(available, bytes);
+                _offsets[_head] += take;
+                bytes -= take;
+                _pendingBytes -= take;
+                if (_offsets[_head] == _lengths[_head])
+                    ReturnHead();
+            }
         }
     }
 
     /// <summary>Teardown path: drops every queued buffer back to the pool.</summary>
     internal void ReturnAll()
     {
-        while (_count > 0)
-            ReturnHead();
+        lock (_gate)
+        {
+            while (_count > 0)
+                ReturnHead();
+        }
     }
 
     private void ReturnHead()
@@ -246,6 +263,7 @@ internal sealed class H2H1ShardLoop : IDisposable
     private readonly IH2H1LoopClientSink _sink;
     private readonly IH2H1LoopTlsCodec? _tls;
     private readonly H2H1TurnReadyList<Action> _grants = new();
+    private readonly System.Threading.Lock _grantGate = new();
     private readonly byte[] _scratch = new byte[MaxFlushChunkBytes];
     private readonly byte[] _cipher = new byte[MaxCipherBytes];
     private int _cipherSent;
@@ -271,7 +289,7 @@ internal sealed class H2H1ShardLoop : IDisposable
     internal long Returns => _frames.Returns;
     internal long BytesSent => Interlocked.Read(ref _bytesSent);
     internal long FlushTurns => Interlocked.Read(ref _flushTurns);
-    internal int PendingGrantCount => _grants.Count;
+    internal int PendingGrantCount { get { lock (_grantGate) return _grants.Count; } }
 
     /// <summary>Queues a client-bound H2 wire frame and schedules a flush turn on the shard thread.</summary>
     internal bool TryEnqueueClientFrame(ReadOnlySpan<byte> frame)
@@ -289,24 +307,60 @@ internal sealed class H2H1ShardLoop : IDisposable
     internal void EnqueueGrant(Action grant)
     {
         ArgumentNullException.ThrowIfNull(grant);
-        _grants.Add(grant);
+        lock (_grantGate)
+            _grants.Add(grant);
+        ScheduleFlush();
+    }
+
+    /// <summary>
+    ///     Defers the receive-credit WINDOW_UPDATEs for one grant to the turn flow-control phase. The frames are
+    ///     queued on the loop-local writer, so no <c>ClientWriteLock</c> is taken and the shard thread remains
+    ///     the sole writer.
+    /// </summary>
+    internal void EnqueueClientWindowUpdateGrant(int streamId, int connectionBytes, int streamBytes)
+    {
+        if (connectionBytes <= 0 && (streamBytes <= 0 || streamId == 0))
+            return;
+
+        EnqueueGrant(() =>
+        {
+            if (connectionBytes > 0)
+                EnqueueClientWindowUpdateFrame(0, connectionBytes);
+            if (streamBytes > 0 && streamId != 0)
+                EnqueueClientWindowUpdateFrame(streamId, streamBytes);
+        });
+    }
+
+    /// <summary>Encodes one WINDOW_UPDATE frame into the loop-local writer queue (grant phase only).</summary>
+    internal void EnqueueClientWindowUpdateFrame(int streamId, int increment)
+    {
+        if (increment <= 0)
+            return;
+
+        Span<byte> frame = stackalloc byte[13];
+        Http2FrameHeader.Write(frame, 4, Http2FrameType.WindowUpdate, 0, streamId);
+        BinaryPrimitives.WriteInt32BigEndian(frame.Slice(9, 4), increment & 0x7fffffff);
+        _ = _frames.TryEnqueue(frame);
     }
 
     /// <summary>Runs the deferred grant list and clears it. Returns the number of grants executed.</summary>
     internal int RunGrantPhase()
     {
-        int count = _grants.Count;
-        try
+        lock (_grantGate)
         {
-            for (int i = 0; i < count; i++)
-                _grants[i]();
-        }
-        finally
-        {
-            _grants.Clear();
-        }
+            int count = _grants.Count;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                    _grants[i]();
+            }
+            finally
+            {
+                _grants.Clear();
+            }
 
-        return count;
+            return count;
+        }
     }
 
     private void ScheduleFlush()
@@ -319,6 +373,7 @@ internal sealed class H2H1ShardLoop : IDisposable
 
     private void RunFlushOnShard()
     {
+        RunGrantPhase();
         _ = FlushAsync();
     }
 

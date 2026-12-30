@@ -270,6 +270,55 @@ public sealed class H2H1ShardLoopTests
         Assert.IsTrue(loop.RentsBalanced);
     }
 
+    [TestMethod]
+    public void Loop_DeferredWindowUpdateGrantRunsInTurnFlowControlPhase()
+    {
+        var sink = new ScriptedSink { CanPost = true };
+        using var loop = new H2H1ShardLoop(sink);
+
+        loop.EnqueueClientWindowUpdateGrant(3, 128, 48);
+        Assert.AreEqual(1, loop.PendingGrantCount);
+        Assert.AreEqual(0L, loop.PendingBytes, "grant frames are encoded only in the turn phase");
+        Assert.IsNotNull(sink.Posted, "enqueuing a grant schedules a shard turn");
+
+        sink.Posted!.Invoke();
+
+        Assert.AreEqual(0, loop.PendingGrantCount);
+        Assert.AreEqual(26, sink.Written.Count, "connection + stream WINDOW_UPDATE frames");
+        AssertWindowUpdate(sink.Written, 0, 0, 128);
+        AssertWindowUpdate(sink.Written, 13, 3, 48);
+        Assert.IsTrue(loop.RentsBalanced);
+    }
+
+    [TestMethod]
+    public void Loop_DisposeReturnsQueuedFramesToPool()
+    {
+        var sink = new ScriptedSink { CanPost = false };
+        var loop = new H2H1ShardLoop(sink);
+        Assert.IsTrue(loop.TryEnqueueClientFrame(new byte[] { 1, 2, 3 }));
+        Assert.IsTrue(loop.TryEnqueueClientFrame(new byte[] { 4, 5 }));
+
+        loop.Dispose();
+
+        Assert.AreEqual(0, loop.PendingFrames);
+        Assert.AreEqual(0L, loop.PendingBytes);
+        Assert.IsTrue(loop.RentsBalanced);
+        Assert.IsFalse(loop.TryEnqueueClientFrame(new byte[] { 6 }), "enqueue after dispose is rejected");
+    }
+
+    private static void AssertWindowUpdate(List<byte> written, int offset, int expectedStreamId, int expectedIncrement)
+    {
+        Assert.AreEqual(4, written[offset + 2], "WINDOW_UPDATE payload is 4 bytes");
+        Assert.AreEqual((byte)Http2FrameType.WindowUpdate, written[offset + 3]);
+        Assert.AreEqual(0, written[offset + 4]);
+        int streamId = (written[offset + 5] << 24) | (written[offset + 6] << 16)
+            | (written[offset + 7] << 8) | written[offset + 8];
+        Assert.AreEqual(expectedStreamId, streamId);
+        int increment = (written[offset + 9] << 24) | (written[offset + 10] << 16)
+            | (written[offset + 11] << 8) | written[offset + 12];
+        Assert.AreEqual(expectedIncrement, increment);
+    }
+
     private static void AssertEvents(List<string> actual, string[] expected)
     {
         Assert.AreEqual(expected.Length, actual.Count);

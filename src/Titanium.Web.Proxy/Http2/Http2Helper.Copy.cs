@@ -141,6 +141,11 @@ namespace Titanium.Web.Proxy.Http2
             // `output`'s peer and may itself need to reply directly on it).
             var outputWriteLock = isClient ? connectionState.ServerWriteLock : connectionState.ClientWriteLock;
 
+            // Admitted loop-affine connections route client-leg WINDOW_UPDATE grants through the shard loop's
+            // deferred flow-control phase instead of the async ClientWriteLock path. Fallback directions
+            // (origin leg, multi-origin legs) keep the existing locked write.
+            var clientLoop = isClient && originReceiveLeg == null ? connectionState.ShardLoop : null;
+
             // Multi-origin overflow legs must not forward connection-level frames to the client.
             var suppressConnectionFrameRelay = originReceiveLeg != null
                 && connectionState.OriginRelayPool != null
@@ -312,6 +317,12 @@ namespace Titanium.Web.Proxy.Http2
                     return;
                 }
 
+                if (clientLoop != null)
+                {
+                    clientLoop.EnqueueClientWindowUpdateGrant(streamId, connectionBytes, streamBytes);
+                    return;
+                }
+
                 await ownLegWriteLock.WaitAsync(cancellationToken);
                 try
                 {
@@ -348,6 +359,21 @@ namespace Titanium.Web.Proxy.Http2
                     pendingConnectionReceiveCredit = 0;
                     streamCredits = pendingStreamReceiveCredit.ToList();
                     pendingStreamReceiveCredit.Clear();
+                }
+
+                if (clientLoop != null)
+                {
+                    clientLoop.EnqueueGrant(() =>
+                    {
+                        if (connectionBytes > 0)
+                            clientLoop.EnqueueClientWindowUpdateFrame(0, connectionBytes);
+                        foreach (var kvp in streamCredits)
+                        {
+                            if (kvp.Value > 0 && connectionState.Streams.ContainsKey(kvp.Key))
+                                clientLoop.EnqueueClientWindowUpdateFrame(kvp.Key, kvp.Value);
+                        }
+                    });
+                    return;
                 }
 
                 await ownLegWriteLock.WaitAsync(CancellationToken.None);

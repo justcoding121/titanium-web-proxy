@@ -2443,12 +2443,16 @@ internal partial class TcpConnectionFactory : IDisposable
         bool unstartedHttp2 =
             (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
             !connection.Http2SessionStarted;
+        // A shard-pinned origin socket belongs to one loop-affine client connection's shard; pooling it would
+        // hand that socket to another client connection on a different shard and break single-shard affinity.
+        bool shardPinnedOrigin = connection.Stream.TransportStream is LinuxEpollStream { IsShardPinned: true };
         return Server.EnableConnectionPool
             && !connection.IsWinAuthenticated
             && !connection.IsAuthenticationPinned
             && !connection.UsedClientCertificate
             && !connection.IsClosed
-            && !unstartedHttp2;
+            && !unstartedHttp2
+            && !shardPinnedOrigin;
     }
 
     internal async Task Release(Task<TcpServerConnection?>? connectionCreateTask, bool closeServerConnection)
