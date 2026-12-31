@@ -441,7 +441,7 @@ internal sealed class H1InlineConnection
 
         if (_origin >= 0)
         {
-            if (TryReturnOrigin())
+            if (TryReturnOrigin(originTls))
             {
                 _target.ReturnOrigin(_origin);
                 _origin = -1;
@@ -2425,9 +2425,11 @@ internal sealed class H1InlineConnection
     ///     side, an origin response that stays keep-alive, and an exchange that completed cleanly. The client's own
     ///     <c>Connection: close</c> is deliberately not part of this decision.
     /// </summary>
-    private bool TryReturnOrigin()
+    private bool TryReturnOrigin(bool originTls)
     {
-        if (_origin < 0 || _originTlsRead is not null || _tunnel)
+        // The close path disposes the origin TLS keys before asking for the return, so the captured flag is the
+        // durable indicator that this descriptor belongs to a TLS origin and can never be pooled.
+        if (_origin < 0 || originTls || _tunnel)
         {
             return false;
         }

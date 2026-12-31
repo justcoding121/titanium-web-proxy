@@ -1862,6 +1862,61 @@ public class H1InlineReactorTests
         return shards.GetValue(0)!;
     }
 
+    private static int IdleOriginCount(ProxyServer proxy)
+    {
+        var total = 0;
+        if (OperatingSystem.IsMacOS())
+        {
+            foreach (var reactor in InlineReactors(proxy, "macInlineReactors"))
+            {
+                var target = reactor.GetType()
+                    .GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .GetValue(reactor)!;
+                total += ReadIdleOriginCount(target);
+            }
+
+            return total;
+        }
+
+        foreach (var reactor in InlineReactors(proxy, "inlineReactors"))
+        {
+            var shards = (Array)reactor.GetType()
+                .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(reactor)!;
+            foreach (var shard in shards)
+            {
+                var target = shard!.GetType()
+                    .GetProperty("Target", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+                    .GetValue(shard)!;
+                total += ReadIdleOriginCount(target);
+            }
+        }
+
+        return total;
+    }
+
+    private static List<object> InlineReactors(ProxyServer proxy, string fieldName)
+    {
+        var reactors = typeof(ProxyServer)
+            .GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(proxy)!;
+        var values = (System.Collections.IEnumerable)reactors.GetType()
+            .GetProperty("Values")!
+            .GetValue(reactors)!;
+        var list = new List<object>();
+        foreach (var value in values)
+        {
+            list.Add(value!);
+        }
+
+        return list;
+    }
+
+    private static int ReadIdleOriginCount(object target) =>
+        (int)target.GetType()
+            .GetProperty("IdleOriginCount", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+            .GetValue(target)!;
+
     private static void SetInlineReactor(ProxyServer proxy, H1InlineReactor reactor)
     {
         var reactors = (System.Collections.Concurrent.ConcurrentDictionary<ProxyEndPoint, H1InlineReactor>)typeof(ProxyServer)
@@ -3692,9 +3747,23 @@ public class H1InlineReactorTests
             "the connection is framed correctly after a chunked body ended mid-read");
     }
 
+    private static async Task<bool> WaitForClientClosedAsync(Stream stream, int timeoutMs = 5000)
+    {
+        var buffer = new byte[64];
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+        try
+        {
+            return await stream.ReadAsync(buffer, timeout.Token) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or SocketException)
+        {
+            return true;
+        }
+    }
+
     [TestMethod]
     [Timeout(60_000)]
-    public async Task Http10CloseRequest_HandsOffInsteadOfDrainingTheReactorPerRequest()
+    public async Task Http10CloseRequest_IsRelayedInlineAndReturnsCleartextOriginToThePool()
     {
         if (!RequireInlineHost())
         {
@@ -3709,20 +3778,26 @@ public class H1InlineReactorTests
         await client.ConnectAsync(IPAddress.Loopback, proxy.Port);
         await using var stream = client.GetStream();
 
-        // A close-after request is a connection-per-request shape. This relay owns one origin descriptor per pair and
-        // dials and closes it on its own shard thread, serially and with no pool and no overlap, which measured at a
-        // third of the session path's throughput for the churn workload. The shape must hand off, and the session path
-        // must still answer it.
+        // A close-after request stays on the inline path: the pair relays the exchange itself, closes the client
+        // once the response is delivered, and returns the clean cleartext origin descriptor to the idle pool.
         await WriteAsync(stream, "GET /ping HTTP/1.0\r\nHost: h\r\nConnection: close\r\n\r\n");
         var response = await ReadResponseAsync(stream);
 
         Assert.AreEqual(200, response.Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "a close-after request must hand off to the session path, which owns the pooled origin");
-        Assert.AreEqual(0, H1InlineReactor.Exchanges,
-            "the inline relay must not serve a close-after request itself");
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the inline relay serves the close-after request itself");
+        Assert.AreEqual(1, H1InlineReactor.Exchanges,
+            "the inline relay counts exactly one exchange for the close-after request");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs,
+            "a close-after request must not hand off to the session path");
+        Assert.IsTrue(await WaitFor(() => IdleOriginCount(proxy.Server), 1),
+            "the clean cleartext origin descriptor is returned to the idle pool");
+        Assert.AreEqual(1, IdleOriginCount(proxy.Server),
+            "exactly one cleartext origin descriptor is held for reuse");
+        Assert.IsTrue(await WaitForClientClosedAsync(stream),
+            "a close-after request ends the client connection after its response");
         Assert.AreEqual($"127.0.0.1:{origin.Port}", origin.LastHost,
-            "the session path still substitutes the Host of the forwarded request");
+            "the relayed request still substitutes the Host of the forwarded request");
     }
 
     [TestMethod]
@@ -3929,7 +4004,7 @@ public class H1InlineReactorTests
 
     [TestMethod]
     [Timeout(60_000)]
-    public async Task Http11CloseRequest_IsAnsweredByTheSessionPathAndEndsTheClientConnection()
+    public async Task Http11CloseRequest_IsRelayedInlineAndEndsTheClientConnection()
     {
         if (!RequireInlineHost())
         {
@@ -3945,27 +4020,19 @@ public class H1InlineReactorTests
         await using var stream = client.GetStream();
 
         // An HTTP/1.1 request carrying Connection: close asks the same question as the HTTP/1.0 form — one exchange,
-        // then the connection ends — so it takes the same decision: the session path serves it on a pooled origin.
+        // then the connection ends — so it stays on the inline path and the cleartext origin goes back to the pool.
         await WriteAsync(stream, "GET /ping HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
         Assert.AreEqual(200, (await ReadResponseAsync(stream)).Status);
-        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Handoffs, 1),
-            "a close-after request hands off whatever its version");
-        Assert.AreEqual(0, H1InlineReactor.Exchanges);
+        Assert.IsTrue(await WaitFor(() => H1InlineReactor.Exchanges, 1),
+            "the inline relay serves the close-after request itself");
+        Assert.AreEqual(1, H1InlineReactor.Exchanges,
+            "the inline relay counts exactly one exchange for the close-after request");
+        Assert.AreEqual(0, H1InlineReactor.Handoffs,
+            "a close-after request must not hand off to the session path");
 
         // The connection still ends once the response is delivered, which is what the client asked for.
-        var buffer = new byte[64];
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var closed = false;
-        try
-        {
-            closed = await stream.ReadAsync(buffer, timeout.Token) == 0;
-        }
-        catch (Exception ex) when (ex is IOException or SocketException)
-        {
-            closed = true;
-        }
-
-        Assert.IsTrue(closed, "a close request ends the client connection after its response");
+        Assert.IsTrue(await WaitForClientClosedAsync(stream),
+            "a close request ends the client connection after its response");
     }
 
     [TestMethod]
