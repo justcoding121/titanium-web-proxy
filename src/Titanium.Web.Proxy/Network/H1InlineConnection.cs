@@ -174,6 +174,7 @@ internal sealed class H1InlineConnection
     private int _toClientLength;
     private int _toClientOffset;
     private bool _clientCloseAfter;
+    private bool _clientRequestedClose;
     private bool _originCloseAfter;
     private bool _cleanClose;
 
@@ -2372,6 +2373,7 @@ internal sealed class H1InlineConnection
         // The listener's lane substitutes the Host value the session path would send. Applying it here is what makes
         // the verbatim relay byte-identical to that path; a request already carrying the target Host costs nothing.
         _clientCloseAfter = head.CloseAfter;
+        _clientRequestedClose = head.CloseAfter;
         _originCloseAfter = false;
         _cleanClose = false;
         _requestPending = true;
@@ -2928,7 +2930,7 @@ internal sealed class H1InlineConnection
             // A bodiless response completes the exchange as soon as its head is out. This relay serves one request
             // at a time, so anything after the head is not a response to a request we sent; stop here rather than
             // try to frame it.
-            Send(_originRead, offset, head.HeadLength);
+            SendResponseHeadAndBody(offset, head, 0);
             CompleteResponse();
             return;
         }
@@ -2981,7 +2983,7 @@ internal sealed class H1InlineConnection
             case H1InlineBodyMode.ContentLength:
             {
                 var take = (int)Math.Min(bodyAvailable, _bodyRemaining);
-                Send(_originRead, offset, head.HeadLength + take);
+                SendResponseHeadAndBody(offset, head, take);
                 _bodyRemaining -= take;
                 if (_bodyRemaining <= 0)
                 {
@@ -2992,11 +2994,11 @@ internal sealed class H1InlineConnection
             }
 
             case H1InlineBodyMode.UntilClose:
-                Send(_originRead, offset, available);
+                SendResponseHeadAndBody(offset, head, available - head.HeadLength);
                 return;
 
             case H1InlineBodyMode.Chunked:
-                Send(_originRead, offset, head.HeadLength);
+                SendResponseHeadAndBody(offset, head, 0);
                 if (bodyAvailable > 0)
                 {
                     ConsumeChunked(_originRead, offset + head.HeadLength, bodyAvailable);
@@ -3004,6 +3006,198 @@ internal sealed class H1InlineConnection
 
                 return;
         }
+    }
+
+    private static ReadOnlySpan<byte> CloseConnectionHeader => "Connection: close"u8;
+
+    private static readonly byte[] CloseConnectionLine = "Connection: close\r\n"u8.ToArray();
+
+    /// <summary>
+    ///     Sends the final response head and any body bytes that arrived with it, forcing
+    ///     <c>Connection: close</c> when the client asked to close so the hop-by-hop framing matches the close that
+    ///     follows the response (RFC 9112 §9.6).
+    /// </summary>
+    private void SendResponseHeadAndBody(int offset, in H1FlatResponseHead head, int bodyLength)
+    {
+        if (!_clientRequestedClose)
+        {
+            Send(_originRead, offset, head.HeadLength + bodyLength);
+            return;
+        }
+
+        if (head.ConnectionLineCount == 1 && head.ConnectionLineLength >= CloseConnectionHeader.Length + 2)
+        {
+            WriteCloseConnectionInPlace(offset + head.ConnectionLineOffset, head.ConnectionLineLength);
+            Send(_originRead, offset, head.HeadLength + bodyLength);
+            return;
+        }
+
+        var rewritten = CloseResponseHeadLength(offset, head);
+        byte[]? rented = null;
+        byte[] stage;
+        if (!HasPendingOriginWrite && rewritten <= _originWrite.Length)
+        {
+            stage = _originWrite;
+        }
+        else
+        {
+            rented = ArrayPool<byte>.Shared.Rent(rewritten);
+            stage = rented;
+        }
+
+        try
+        {
+            var written = WriteCloseResponseHead(offset, head, stage);
+            if (bodyLength > 0 && written + bodyLength <= stage.Length)
+            {
+                Buffer.BlockCopy(_originRead, offset + head.HeadLength, stage, written, bodyLength);
+                Send(stage, 0, written + bodyLength);
+            }
+            else
+            {
+                Send(stage, 0, written);
+                if (bodyLength > 0)
+                {
+                    Send(_originRead, offset + head.HeadLength, bodyLength);
+                }
+            }
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private void WriteCloseConnectionInPlace(int lineStart, int lineLength)
+    {
+        CloseConnectionHeader.CopyTo(_originRead.AsSpan(lineStart));
+        var padStart = lineStart + CloseConnectionHeader.Length;
+        var crlf = lineStart + lineLength - 2;
+        if (crlf > padStart)
+        {
+            _originRead.AsSpan(padStart, crlf - padStart).Fill((byte)' ');
+        }
+
+        _originRead[crlf] = (byte)'\r';
+        _originRead[crlf + 1] = (byte)'\n';
+    }
+
+    private int CloseResponseHeadLength(int offset, in H1FlatResponseHead head)
+    {
+        if (head.ConnectionLineCount == 0)
+        {
+            return head.HeadLength + CloseConnectionLine.Length;
+        }
+
+        if (head.ConnectionLineCount == 1)
+        {
+            return head.HeadLength - head.ConnectionLineLength + CloseConnectionLine.Length;
+        }
+
+        var pos = IndexOfLineEnd(offset, offset + head.HeadLength) + 2;
+        var end = offset + head.HeadLength - 2;
+        var removed = 0;
+        while (pos < end)
+        {
+            var next = IndexOfLineEnd(pos, end);
+            if (IsConnectionLine(pos, next))
+            {
+                removed += next + 2 - pos;
+            }
+
+            pos = next + 2;
+        }
+
+        return head.HeadLength - removed + CloseConnectionLine.Length;
+    }
+
+    private int WriteCloseResponseHead(int offset, in H1FlatResponseHead head, byte[] dest)
+    {
+        if (head.ConnectionLineCount == 0)
+        {
+            var prefix = head.HeadLength - 2;
+            Buffer.BlockCopy(_originRead, offset, dest, 0, prefix);
+            CloseConnectionLine.CopyTo(dest.AsSpan(prefix));
+            dest[prefix + CloseConnectionLine.Length] = (byte)'\r';
+            dest[prefix + CloseConnectionLine.Length + 1] = (byte)'\n';
+            return prefix + CloseConnectionLine.Length + 2;
+        }
+
+        if (head.ConnectionLineCount == 1)
+        {
+            var lineStart = head.ConnectionLineOffset;
+            var lineEnd = lineStart + head.ConnectionLineLength;
+            Buffer.BlockCopy(_originRead, offset, dest, 0, lineStart);
+            CloseConnectionLine.CopyTo(dest.AsSpan(lineStart));
+            var tailStart = lineStart + CloseConnectionLine.Length;
+            var tailLength = head.HeadLength - lineEnd;
+            Buffer.BlockCopy(_originRead, offset + lineEnd, dest, tailStart, tailLength);
+            return tailStart + tailLength;
+        }
+
+        var pos = IndexOfLineEnd(offset, offset + head.HeadLength) + 2;
+        var end = offset + head.HeadLength - 2;
+        var written = pos - offset;
+        Buffer.BlockCopy(_originRead, offset, dest, 0, written);
+        while (pos < end)
+        {
+            var next = IndexOfLineEnd(pos, end);
+            var lineLength = next + 2 - pos;
+            if (!IsConnectionLine(pos, next))
+            {
+                Buffer.BlockCopy(_originRead, pos, dest, written, lineLength);
+                written += lineLength;
+            }
+
+            pos = next + 2;
+        }
+
+        CloseConnectionLine.CopyTo(dest.AsSpan(written));
+        written += CloseConnectionLine.Length;
+        dest[written++] = (byte)'\r';
+        dest[written++] = (byte)'\n';
+        return written;
+    }
+
+    private int IndexOfLineEnd(int start, int limit)
+    {
+        for (var i = start; i + 1 < limit; i++)
+        {
+            if (_originRead[i] == (byte)'\r' && _originRead[i + 1] == (byte)'\n')
+            {
+                return i;
+            }
+        }
+
+        return limit - 1;
+    }
+
+    private bool IsConnectionLine(int lineStart, int lineEnd)
+    {
+        ReadOnlySpan<byte> name = "connection"u8;
+        if (lineEnd - lineStart <= name.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < name.Length; i++)
+        {
+            var b = _originRead[lineStart + i];
+            if (b >= (byte)'A' && b <= (byte)'Z')
+            {
+                b = (byte)(b + 32);
+            }
+
+            if (b != name[i])
+            {
+                return false;
+            }
+        }
+
+        return _originRead[lineStart + name.Length] == (byte)':';
     }
 
     /// <summary>Forwards <paramref name="count" /> bytes from <paramref name="buffer" /> and advances framing state.</summary>

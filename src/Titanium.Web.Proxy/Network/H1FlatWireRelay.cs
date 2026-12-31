@@ -110,6 +110,16 @@ internal struct H1FlatResponseHead
     public bool IsChunked;
     public bool IsInterim;
     public int HeaderCount;
+
+    /// <summary>
+    ///     The first <c>Connection</c> header line, including its CRLF, or <c>(-1, 0)</c> when the head carries none.
+    ///     Recorded while the head is scanned so a close response rewrites that line without searching the head again.
+    /// </summary>
+    public int ConnectionLineOffset;
+    public int ConnectionLineLength;
+
+    /// <summary>How many <c>Connection</c> header lines the head carries, so a duplicate is not half-removed.</summary>
+    public int ConnectionLineCount;
 }
 
 internal struct H1FlatRewrite
@@ -193,6 +203,7 @@ internal static partial class H1FlatWireRelay
         var head = new H1FlatResponseHead
         {
             ContentLength = -1,
+            ConnectionLineOffset = -1,
             Kind = H1FlatHeadKind.NeedMore,
         };
 
@@ -524,6 +535,13 @@ internal static partial class H1FlatWireRelay
             }
             else if (NameIs(name, "connection"u8))
             {
+                if (head.ConnectionLineCount == 0)
+                {
+                    head.ConnectionLineOffset = pos;
+                    head.ConnectionLineLength = next + 2;
+                }
+
+                head.ConnectionLineCount++;
                 if (ContainsToken(value, "close"u8))
                     head.CloseAfter = true;
                 if (ContainsToken(value, "keep-alive"u8))
