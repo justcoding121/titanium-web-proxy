@@ -194,7 +194,7 @@ public sealed class BufferClearOnReturnTests
         huge[0] = (byte)HandshakeType.CertificateVerify;
         huge[1] = (byte)(hugeBody >> 16);
         huge[2] = (byte)(hugeBody >> 8);
-        huge[3] = (byte)hugeBody;
+        huge[3] = (byte)(hugeBody & 0xFF);
         huge.AsSpan(HandshakeFraming.HeaderLength).Fill(0x6E);
         byte[] plaintext = new byte[extensions.Length + certificate.Length + huge.Length];
         int offset = 0;
