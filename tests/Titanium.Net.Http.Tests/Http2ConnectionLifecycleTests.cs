@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -58,11 +59,11 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsTrue(connection.TryAcquireStream());
         using HttpRequestMessage request = new(HttpMethod.Get, "https://example.test/");
         Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
-        stream.CurrentChunk = new byte[8];
+        stream.CurrentChunk = ArrayPool<byte>.Shared.Rent(8);
         stream.CurrentOffset = 3;
         stream.CurrentLength = 8;
-        stream.Queue.Enqueue((new byte[4], 4));
-        stream.Queue.Enqueue((new byte[2], 2));
+        stream.Queue.Enqueue((ArrayPool<byte>.Shared.Rent(4), 4));
+        stream.Queue.Enqueue((ArrayPool<byte>.Shared.Rent(2), 2));
 
         connection.CompleteResponseBody(stream, disposeEarly: true);
 
@@ -283,7 +284,7 @@ public sealed class Http2ConnectionLifecycleTests
         await WaitUntilAsync(() => connection.IsClosed, cancel.Token);
 
         Assert.IsNotNull(stream.Error);
-        Assert.IsTrue(stream.ResponseTcs.Task.Exception?.InnerException is HttpRequestException);
+        Assert.IsTrue(stream.Error is IOException);
         Assert.IsTrue(stream.ResponseTcs.Task.IsFaulted);
     }
 
@@ -342,7 +343,9 @@ public sealed class Http2ConnectionLifecycleTests
         using HttpRequestMessage request = new(HttpMethod.Get, "https://example.test/");
         Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
         stream.Id = 1;
-        stream.Queue.Enqueue((new byte[] { 1, 2, 3, 4 }, 4));
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(4);
+        new byte[] { 1, 2, 3, 4 }.CopyTo(chunk, 0);
+        stream.Queue.Enqueue((chunk, 4));
         stream.Ended = true;
         Http2ResponseBody body = new(connection, stream);
 
@@ -380,10 +383,10 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsTrue(connection.TryAcquireStream());
         using HttpRequestMessage request = new(HttpMethod.Get, "https://example.test/");
         Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
-        stream.CurrentChunk = new byte[8];
+        stream.CurrentChunk = ArrayPool<byte>.Shared.Rent(8);
         stream.CurrentOffset = 2;
         stream.CurrentLength = 8;
-        stream.Queue.Enqueue((new byte[4], 4));
+        stream.Queue.Enqueue((ArrayPool<byte>.Shared.Rent(4), 4));
 
         Http2ResponseBody body = new(connection, stream);
         body.Dispose();
