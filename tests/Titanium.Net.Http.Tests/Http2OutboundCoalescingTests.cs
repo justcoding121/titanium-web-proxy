@@ -151,6 +151,65 @@ public sealed class Http2OutboundCoalescingTests
             () => connection.WriteFrameAsync(PingFrame, 0, 0, new byte[8], cancel.Token));
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundConcurrentStreamWritesShareOneFlushAfterQueueDrains()
+    {
+        ManualSynchronizationContext context = new();
+        SynchronizationContext? previous = SynchronizationContext.Current;
+        RecordingDuplexStream stream = new();
+        SynchronizationContext.SetSynchronizationContext(context);
+        try
+        {
+            using Http2Connection connection = new(stream, static () => { });
+            using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+            byte[] firstPayload = [1, 2, 3, 4, 5, 6, 7, 8];
+            byte[] secondPayload = [0, 0, 0x10, 0];
+
+            Task first = connection.WriteFrameAsync(
+                HeadersFrame, EndHeadersFlag | EndStreamFlag, 1, firstPayload, cancel.Token);
+            await first.ConfigureAwait(false);
+            Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(1, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            Task second = connection.WriteFrameAsync(WindowUpdateFrame, 0, 3, secondPayload, cancel.Token);
+            await second.ConfigureAwait(false);
+            Assert.AreEqual(1, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            Assert.IsTrue(context.RunNext());
+            byte[][] writes = stream.Writes;
+            Assert.AreEqual(2, writes.Length);
+            CollectionAssert.AreEqual(
+                Frame(HeadersFrame, EndHeadersFlag | EndStreamFlag, 1, firstPayload), writes[0]);
+            CollectionAssert.AreEqual(Frame(WindowUpdateFrame, 0, 3, secondPayload), writes[1]);
+            Assert.AreEqual(1, stream.FlushCount);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundLoneSmallWriteStillFlushes()
+    {
+        RecordingDuplexStream stream = new();
+        using Http2Connection connection = new(stream, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        byte[] payload = [1, 2, 3, 4, 5, 6, 7, 8];
+
+        await connection.WriteFrameAsync(PingFrame, 0, 0, payload, cancel.Token);
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
+
+        byte[][] writes = stream.Writes;
+        Assert.AreEqual(1, writes.Length);
+        CollectionAssert.AreEqual(Frame(PingFrame, 0, 0, payload), writes[0]);
+        Assert.AreEqual(1, stream.FlushCount);
+    }
+
     private static async Task AssertCanceledAsync(Func<Task> action)
     {
         try
@@ -214,6 +273,48 @@ public sealed class Http2OutboundCoalescingTests
         }
 
         return frames;
+    }
+
+    private sealed class ManualSynchronizationContext : SynchronizationContext
+    {
+        private readonly Queue<(SendOrPostCallback Callback, object? State)> _queue = new();
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            lock (_queue)
+            {
+                _queue.Enqueue((d, state));
+            }
+        }
+
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+
+        public bool RunNext()
+        {
+            (SendOrPostCallback Callback, object? State) item;
+            lock (_queue)
+            {
+                if (_queue.Count == 0)
+                {
+                    return false;
+                }
+
+                item = _queue.Dequeue();
+            }
+
+            SynchronizationContext? previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                item.Callback(item.State);
+            }
+            finally
+            {
+                SetSynchronizationContext(previous);
+            }
+
+            return true;
+        }
     }
 
     private sealed class RecordingDuplexStream : Stream
