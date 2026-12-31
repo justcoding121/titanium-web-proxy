@@ -12,11 +12,26 @@ internal static class LoopbackTcpListen
 {
     public static TcpListener[] Start()
     {
-        for (var attempt = 0; attempt < 20; attempt++)
+        for (var attempt = 0; attempt < 64; attempt++)
         {
-            var v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
-            v6.Start();
-            var port = ((IPEndPoint)v6.LocalEndpoint).Port;
+            // Probe random ports instead of bind(0): the OS allocates ephemeral ports sequentially,
+            // so a UDP exclusion range or a leftover UDP socket can make every sequential candidate
+            // unusable when a test needs TCP and UDP (QUIC or a blackhole) on the same port.
+            var port = Random.Shared.Next(49152, 65536);
+            if (!IsLoopbackUdpPortFree(port))
+                continue;
+
+            var v6 = new TcpListener(IPAddress.IPv6Loopback, port);
+            try
+            {
+                v6.Start();
+            }
+            catch (SocketException)
+            {
+                v6.Stop();
+                continue;
+            }
+
             var v4 = new TcpListener(IPAddress.Loopback, port);
             try
             {
@@ -31,5 +46,25 @@ internal static class LoopbackTcpListen
         }
 
         throw new InvalidOperationException("Could not bind 127.0.0.1 and ::1 to the same port.");
+    }
+
+    private static bool IsLoopbackUdpPortFree(int port)
+    {
+        return CanBindUdp(IPAddress.Loopback, port)
+               && (!Socket.OSSupportsIPv6 || CanBindUdp(IPAddress.IPv6Loopback, port));
+    }
+
+    private static bool CanBindUdp(IPAddress address, int port)
+    {
+        try
+        {
+            using var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(address, port));
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
     }
 }
