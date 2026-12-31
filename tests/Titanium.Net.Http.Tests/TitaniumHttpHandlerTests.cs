@@ -520,6 +520,96 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3CompletedRequestDisposesItsRequestStream()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ListenHttp3Async(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        int port = listener.LocalEndPoint.Port;
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        (ManagedQuicConnection connection, ManagedQuicStream encoder) = await Http3Client.ConnectAsync(handler, uri, port, cancel.Token);
+        await using ManagedQuicConnection client = connection;
+        await using QpackContext qpack = new(Http3Client.TableCapacity);
+        using HttpRequestMessage request = new(HttpMethod.Get, uri);
+        int releases = 0;
+        Task<HttpResponseMessage> pending = Http3Client.ExchangeAsync(
+            new Http3Client.Http3Exchange
+            {
+                Connection = client,
+                Request = request,
+                Uri = uri,
+                Release = () => { releases++; return Task.CompletedTask; },
+                Qpack = qpack,
+                Encoder = encoder,
+                Decompression = DecompressionMethods.None,
+            },
+            cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        await using (server)
+        {
+            await ReplyAsync(server, cancel.Token);
+            using HttpResponseMessage response = await pending;
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual(1, Http3Client.ActiveBidirectionalStreamsForTest(client));
+            Assert.AreEqual(0, releases);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(0, Http3Client.ActiveBidirectionalStreamsForTest(client));
+            Assert.AreEqual(1, releases);
+            response.Dispose();
+            Assert.AreEqual(1, releases);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http3ResponseErrorBeforeBodyDisposesItsRequestStream()
+    {
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ListenHttp3Async(certificate);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        int port = listener.LocalEndPoint.Port;
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        (ManagedQuicConnection connection, ManagedQuicStream encoder) = await Http3Client.ConnectAsync(handler, uri, port, cancel.Token);
+        await using ManagedQuicConnection client = connection;
+        await using QpackContext qpack = new(Http3Client.TableCapacity);
+        using HttpRequestMessage request = new(HttpMethod.Get, uri);
+        Task<HttpResponseMessage> pending = Http3Client.ExchangeAsync(
+            new Http3Client.Http3Exchange
+            {
+                Connection = client,
+                Request = request,
+                Uri = uri,
+                Release = static () => Task.CompletedTask,
+                Qpack = qpack,
+                Encoder = encoder,
+                Decompression = DecompressionMethods.None,
+            },
+            cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        await using (server)
+        {
+            ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+            await using (inbound)
+            {
+                while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+                {
+                }
+
+                await WriteFrameAsync(inbound, Http3FrameType.Data, "bad"u8.ToArray(), cancel.Token);
+                await inbound.CompleteWritesAsync(cancel.Token);
+                HttpRequestException error = await Assert.ThrowsExactlyAsync<HttpRequestException>(async () => await pending);
+                Assert.AreEqual("The HTTP/3 response sent a body before headers.", error.Message);
+                Assert.AreEqual(0, Http3Client.ActiveBidirectionalStreamsForTest(client));
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http3ExactRequestWithAProxyFailsClosed()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();

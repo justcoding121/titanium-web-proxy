@@ -163,6 +163,51 @@ public class H1InlineConnectionTlsTests
     }
 
     [TestMethod]
+    public void Tls12Client_CoalescedRequestAndCloseNotify_DropsWithoutHandoff()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            byte[] key = new byte[16];
+            byte[] iv = new byte[4];
+            key[0] = 31;
+            iv[0] = 32;
+            using var read = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var write = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var sender = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+
+            const string partialRequest =
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial";
+            byte[] requestRecord = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(partialRequest));
+            byte[] closeNotifyRecord = ProtectRecords(sender, 21, new byte[] { 1, 0 });
+            byte[] coalesced = new byte[requestRecord.Length + closeNotifyRecord.Length];
+            requestRecord.CopyTo(coalesced, 0);
+            closeNotifyRecord.CopyTo(coalesced, requestRecord.Length);
+
+            var kernel = new ScriptedInlineKernel();
+            var handoff = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read, write, isTls12: true, TlsAeadSuite.Aes128Gcm),
+                coalesced, Array.Empty<byte>(), SslProtocols.Tls12,
+                TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff);
+
+            Assert.IsTrue(connection.Register());
+            Assert.AreEqual(H1InlineHandoffReason.None, connection.LastHandoffReason,
+                "a coalesced request record and close_notify must not hand the pair off");
+            Assert.AreEqual(0, kernel.ReleaseCount,
+                "the client descriptor must not be released to the session path");
+            Assert.AreEqual(1, kernel.CloseCount, "the client descriptor is closed when the pair is dropped");
+            Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is relayed inline after the alert");
+        }
+    }
+
+    [TestMethod]
     public void TlsClient_PlaintextOverflow_HandsOffToSessionPath()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);

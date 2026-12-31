@@ -82,7 +82,8 @@ internal sealed class MacH1InlineReactor
     {
         Server = server;
         _endpoint = endpoint;
-        _target = new H1InlineRelayTarget(endpoint.Lane, endpoint.EndPoint, endpoint.TryDialOrigin, endpoint.RouteTable);
+        _target = new H1InlineRelayTarget(endpoint.Lane, endpoint.EndPoint, endpoint.TryDialOrigin, endpoint.RouteTable,
+            static fd => MacKqueueInterop.Close(fd));
         _shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
         {
@@ -330,6 +331,8 @@ internal sealed class MacH1InlineReactor
         {
             shard.CloseResources();
         }
+
+        _target.DrainIdleOrigins();
     }
 
     /// <summary>

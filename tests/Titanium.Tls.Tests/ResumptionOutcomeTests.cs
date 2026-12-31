@@ -137,6 +137,46 @@ public sealed class ResumptionOutcomeTests
     }
 
     [TestMethod]
+    public void AResumedHandshakeSharesTheTicketPskAndStillRejectsPskKeOnly()
+    {
+        using X509Certificate2 leaf = ServerHandshakeTests.Certificate();
+        using var tickets = new MemoryTicketProtector { UnixTimeSeconds = Clock };
+        using var cache = new MemoryTlsSessionCache();
+        using (Exchange primed = Run(leaf, tickets, cache, Clock))
+        {
+            Assert.IsTrue(primed.TicketIssued);
+        }
+
+        using (Exchange resumed = Run(leaf, tickets, cache, Clock + 1))
+        {
+            Assert.AreEqual(TlsResumptionOutcome.Resumed, resumed.Server.ResumptionOutcome);
+            Assert.IsTrue(resumed.Server.AcceptedResumption);
+            Assert.AreEqual(TlsEngineState.Connected, resumed.Server.State);
+            Assert.AreEqual(TlsEngineState.Connected, resumed.Client.State);
+            Assert.AreNotEqual((NamedGroup)0, resumed.Server.NegotiatedGroup, "psk_dhe_ke still performs a key exchange on resume");
+
+            byte[] payload = [1, 2, 3, 4, 5, 6, 7];
+            byte[] record = new byte[128];
+            int written = resumed.Client.ProtectApplication(payload, record);
+            resumed.Server.Advance(record.AsSpan(0, written), out _, new TlsOutput());
+            byte[] plain = new byte[payload.Length];
+            Assert.AreEqual(payload.Length, resumed.Server.ReadPlaintext(plain));
+            CollectionAssert.AreEqual(payload, plain, "both sides share the PSK-derived handshake keys");
+
+            written = resumed.Server.ProtectApplication(payload, record);
+            resumed.Client.Advance(record.AsSpan(0, written), out _, new TlsOutput());
+            byte[] back = new byte[payload.Length];
+            Assert.AreEqual(payload.Length, resumed.Client.ReadPlaintext(back));
+            CollectionAssert.AreEqual(payload, back);
+        }
+
+        using Exchange trimmed = Run(leaf, tickets, cache, Clock + 2, pskModes: PskKeOnly);
+        Assert.AreEqual(TlsResumptionOutcome.NoDheKeyExchange, trimmed.Server.ResumptionOutcome);
+        Assert.IsFalse(trimmed.Server.AcceptedResumption, "a missing psk_dhe_ke is still refused");
+        Assert.AreEqual(TlsEngineState.Connected, trimmed.Server.State, "the refused ticket falls back to a full handshake");
+    }
+
+    [TestMethod]
     public void AClientThatOffersNoModeListAtAllRecordsNoPskExtension()
     {
         using X509Certificate2 leaf = ServerHandshakeTests.Certificate();

@@ -320,25 +320,25 @@ internal sealed partial class TlsEngine
             return;
         }
 
-        if (!TryAcceptTicket(hello, _firstHello, out byte[]? psk, out byte pskAlert))
+        if (!TryAcceptTicket(hello, _firstHello, out byte pskAlert, out bool transcriptAppended))
         {
             if (pskAlert != 0)
             {
                 Fail(output, pskAlert);
                 return;
             }
-
-            psk = null;
         }
 
-        _schedule.InitializeEarly(psk ?? ReadOnlySpan<byte>.Empty);
-        if (psk is not null)
+        if (_schedule.Stage == KeyScheduleStage.None)
         {
-            // Stryker disable once statement: the temporary is not read after the bytes are copied
-            CryptographicOperations.ZeroMemory(psk);
+            _schedule.InitializeEarly(ReadOnlySpan<byte>.Empty);
         }
 
-        _transcript.Append(_firstHello);
+        if (!transcriptAppended)
+        {
+            _transcript.Append(_firstHello);
+        }
+
         EmitFlight(hello, group, share, hash, aead, keyLength, output);
     }
 
@@ -380,24 +380,25 @@ internal sealed partial class TlsEngine
         }
 
         Suite(_selectedCipher, out HashAlgorithmName hash, out TlsAeadSuite aead, out int keyLength);
-        if (!TryAcceptTicket(hello, message, out byte[]? psk, out byte pskAlert))
+        if (!TryAcceptTicket(hello, message, out byte pskAlert, out bool transcriptAppended))
         {
             if (pskAlert != 0)
             {
                 Fail(output, pskAlert);
                 return;
             }
-
-            psk = null;
         }
 
-        _schedule.InitializeEarly(psk ?? ReadOnlySpan<byte>.Empty);
-        if (psk is not null)
+        if (_schedule.Stage == KeyScheduleStage.None)
         {
-            CryptographicOperations.ZeroMemory(psk);
+            _schedule.InitializeEarly(ReadOnlySpan<byte>.Empty);
         }
 
-        _transcript.Append(message);
+        if (!transcriptAppended)
+        {
+            _transcript.Append(message);
+        }
+
         EmitFlight(hello, _requestedGroup, share, hash, aead, keyLength, output);
     }
 
@@ -647,10 +648,16 @@ internal sealed partial class TlsEngine
 
         _transcript.Append(message);
         _transcript.CurrentHash(transcriptHash);
-        _resumptionMaster = new SecretBuffer(hashLength);
-        _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
+        bool issueTicket = _selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket();
+        if (issueTicket)
+        {
+            _resumptionMaster?.Dispose();
+            _resumptionMaster = new SecretBuffer(hashLength);
+            _schedule!.ResumptionMaster(transcriptHash[..hashLength], _resumptionMaster.Span);
+        }
+
         InstallApplicationKeys();
-        if (_selection?.Tickets is not null && _clientOffersPskDheKe && ShouldIssueTicket())
+        if (issueTicket)
         {
             SendTicket(hash, output);
         }
@@ -872,10 +879,10 @@ internal sealed partial class TlsEngine
         }
     }
 
-    private bool TryAcceptTicket(ClientHelloView hello, byte[] message, out byte[]? psk, out byte alert)
+    private bool TryAcceptTicket(ClientHelloView hello, byte[] message, out byte alert, out bool transcriptAppended)
     {
-        psk = null;
         alert = 0;
+        transcriptAppended = false;
         _resumed = false;
         _resumptionOutcome = TlsResumptionOutcome.None;
         // A requested client certificate is not stored in the ticket. Resuming would skip CertificateRequest.
@@ -953,13 +960,17 @@ internal sealed partial class TlsEngine
                 ticket.LeafHash.SequenceEqual(CertificateKeys.LeafHash(_selection.Certificate));
             Span<byte> expected = stackalloc byte[48];
             Span<byte> transcriptHash = stackalloc byte[48];
-            _transcript!.HashWith(message.AsSpan(0, message.Length - binderTail), transcriptHash);
-            using var early = new TlsKeySchedule(hash);
-            early.InitializeEarly(ticket.Psk);
+            _transcript!.Append(message.AsSpan(0, message.Length - binderTail));
+            _transcript.CurrentHash(transcriptHash);
+            _transcript.Append(message.AsSpan(message.Length - binderTail));
+            transcriptAppended = true;
+            // The binder and the handshake share one early secret: deriving it here hands the main schedule its
+            // Early stage directly, so a resumed handshake extracts the PSK once rather than twice.
+            _schedule!.InitializeEarly(ticket.Psk);
             ReadOnlySpan<byte> empty = TlsHkdf.EmptyHash(hash);
             Span<byte> binderKey = stackalloc byte[48];
             Span<byte> finishedKey = stackalloc byte[48];
-            early.DeriveEarly("res binder"u8, empty, binderKey[..hashLength]);
+            _schedule.DeriveEarly("res binder"u8, empty, binderKey[..hashLength]);
             TlsKeySchedule.FinishedKey(hash, binderKey[..hashLength], finishedKey[..hashLength]);
             Mac(hash, finishedKey[..hashLength], transcriptHash[..hashLength], expected);
             // Stryker disable once statement: the temporary is not read after the bytes are copied
@@ -969,18 +980,19 @@ internal sealed partial class TlsEngine
             bool binderMatches = CryptographicOperations.FixedTimeEquals(expected[..hashLength], binder);
             if (!acceptable)
             {
+                _schedule.AbandonPreSharedKey();
                 _resumptionOutcome = TlsResumptionOutcome.MetadataMismatch;
                 return false;
             }
 
             if (!binderMatches)
             {
+                _schedule.AbandonPreSharedKey();
                 alert = AlertDecryptError;
                 _resumptionOutcome = TlsResumptionOutcome.BinderMismatch;
                 return false;
             }
 
-            psk = ticket.Psk.ToArray();
             _resumed = true;
             _resumptionOutcome = TlsResumptionOutcome.Resumed;
             _ticketMaxEarlyData = ticket.MaxEarlyData;

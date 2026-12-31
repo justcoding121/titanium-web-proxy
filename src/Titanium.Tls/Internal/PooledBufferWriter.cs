@@ -47,7 +47,7 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>
     {
         if (_buffer.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_buffer);
             _buffer = [];
         }
 
@@ -108,7 +108,7 @@ internal sealed class PooledBufferWriter : IBufferWriter<byte>
 
         if (_buffer.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(_buffer, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_buffer);
         }
 
         _buffer = next;

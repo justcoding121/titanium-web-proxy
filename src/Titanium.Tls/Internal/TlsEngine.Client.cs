@@ -238,6 +238,10 @@ internal sealed partial class TlsEngine
         {
             PatchBinder(hello);
         }
+        else
+        {
+            _transcript!.Append(hello);
+        }
 
         if (!OffersTls12)
         {
@@ -249,7 +253,6 @@ internal sealed partial class TlsEngine
 
     private void EmitClientHello(TlsOutput output, byte[] hello)
     {
-        _transcript!.Append(hello);
         _offeringEarly = !OffersTls12 && OfferingEarlyData();
         if (_offeringEarly)
         {
@@ -1049,9 +1052,8 @@ internal sealed partial class TlsEngine
 
         Span<byte> key = stackalloc byte[32];
         Span<byte> iv = stackalloc byte[12];
-        TlsKeySchedule.DeriveTrafficKeys(_hash, _clientHandshakeSecret!.Span, key[.._keyLength], iv);
-        _write?.Dispose();
-        _write = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
+        // InstallHandshakeKeys already built the client handshake write protector, and nothing has sealed a
+        // record with it yet, so the Finished flight uses it directly instead of deriving the same key again.
         output.AddBytes([20, 3, 3, 0, 1, 1]);
         if (!clientSettings.IsEmpty)
         {
@@ -1069,7 +1071,7 @@ internal sealed partial class TlsEngine
         }
 
         ProtectHandshakeRecord(output, finished[..(4 + verifyData.Length)]);
-        _write.Dispose();
+        _write?.Dispose();
         _read?.Dispose();
         TlsKeySchedule.DeriveTrafficKeys(_hash, serverApp, key[.._keyLength], iv);
         _read = new TlsRecordProtector(_aead, key[.._keyLength], iv, _algorithmPolicy == TlsAlgorithmPolicy.FipsApprovedOnly);
@@ -1635,14 +1637,15 @@ internal sealed partial class TlsEngine
     {
         const int binderTail = 2 + 1 + 32;
         Span<byte> hash = stackalloc byte[32];
-        _transcript!.HashWith(hello.AsSpan(0, hello.Length - binderTail), hash);
-        Span<byte> empty = stackalloc byte[32];
-        SHA256.HashData(ReadOnlySpan<byte>.Empty, empty);
+        _transcript!.Append(hello.AsSpan(0, hello.Length - binderTail));
+        _transcript.CurrentHash(hash);
+        ReadOnlySpan<byte> empty = TlsHkdf.EmptyHash(HashAlgorithmName.SHA256);
         Span<byte> binderKey = stackalloc byte[32];
         Span<byte> finishedKey = stackalloc byte[32];
         _schedule!.DeriveEarly("res binder"u8, empty, binderKey);
         TlsKeySchedule.FinishedKey(HashAlgorithmName.SHA256, binderKey, finishedKey);
         HMACSHA256.HashData(finishedKey, hash, hello.AsSpan(hello.Length - 32));
+        _transcript.Append(hello.AsSpan(hello.Length - binderTail));
         // Stryker disable once statement: the temporary is not read after the bytes are copied
         CryptographicOperations.ZeroMemory(binderKey);
         // Stryker disable once statement: the temporary is not read after the bytes are copied
