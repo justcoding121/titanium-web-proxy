@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Buffers;
 using System.IO;
 using System.Net.Security;
@@ -885,7 +885,7 @@ public sealed class TlsStream : Stream
     /// <summary>
     ///     Rents one 64 KiB ciphertext batch for a single <c>Write</c>. The batch is returned to the
     ///     shared pool as soon as that write completes, so a connection that bulk-writes once and then
-    ///     idles â€” or one of many connections each writing one body â€” never holds a slab between
+    ///     idles — or one of many connections each writing one body — never holds a slab between
     ///     writes. The buffer is not cleared on return: it only ever holds sealed records.
     /// </summary>
     private byte[] RentCiphertextBatch()
@@ -897,7 +897,7 @@ public sealed class TlsStream : Stream
 
     /// <summary>
     /// Returns a ciphertext slab to the shared pool without clearing it. The bytes are sealed TLS
-    /// records â€” public wire material with no plaintext and no key material in them â€” so wiping
+    /// records — public wire material with no plaintext and no key material in them — so wiping
     /// 64 KiB per batch would cost a memset per write and buy nothing.
     /// </summary>
     private void ReturnCiphertextBatch(byte[] batch)

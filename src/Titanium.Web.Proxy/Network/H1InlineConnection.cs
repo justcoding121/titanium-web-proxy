@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Buffers;
 using System.IO;
 using System.Net;
@@ -45,8 +45,8 @@ internal enum H1InlineBodyMode : byte
 /// <summary>
 ///     What a non-blocking <c>send</c> or <c>recv</c> result means for the relay.
 ///     <para>
-///         This is separated from the syscall on purpose. The interesting cases â€” a short write, <c>EAGAIN</c>, or a
-///         fatal error â€” are exactly the ones normal traffic does not produce, so the decision is a pure function that
+///         This is separated from the syscall on purpose. The interesting cases — a short write, <c>EAGAIN</c>, or a
+///         fatal error — are exactly the ones normal traffic does not produce, so the decision is a pure function that
 ///         a test can drive through every branch, while the hot path stays a single inlined call with no indirection.
 ///     </para>
 /// </summary>
@@ -226,15 +226,15 @@ internal sealed class H1InlineConnection
 
     /// <summary>
     ///     True once this pair has contributed to <see cref="H1InlineCounters.InFlightExchanges" />, so the decrement
-    ///     happens exactly once however the exchange ends â€” completed, failed, dropped, or swept by a shutdown.
+    ///     happens exactly once however the exchange ends — completed, failed, dropped, or swept by a shutdown.
     /// </summary>
     private int _inFlightCounted;
 
     // Readability stays registered on both descriptors for the life of the connection, so a keep-alive exchange issues
     // no registration change at all: the interest genuinely does not change between "request in flight" and "waiting
     // for one". A write interest is the only thing that toggles, and it toggles only on a real short write. The parked
-    // flags exist for the one case permanent arming cannot cover â€” an event that arrives while the side cannot be
-    // consumed, such as a pipelined request this relay deliberately does not serve â€” where the read interest is
+    // flags exist for the one case permanent arming cannot cover — an event that arrives while the side cannot be
+    // consumed, such as a pipelined request this relay deliberately does not serve — where the read interest is
     // disabled until the blocking state clears. That conversion is rare, so the amortised cost on a steady connection
     // is zero.
     private byte _clientInterest;
@@ -260,8 +260,8 @@ internal sealed class H1InlineConnection
 
     /// <summary>
     ///     Bytes at the front of <see cref="_originRead" /> that are an incomplete response head carried over from the
-    ///     previous read. The origin can end a read in the middle of a head â€” typically the final head right after an
-    ///     interim one â€” and discarding those bytes would leave the client waiting for a response that already arrived.
+    ///     previous read. The origin can end a read in the middle of a head — typically the final head right after an
+    ///     interim one — and discarding those bytes would leave the client waiting for a response that already arrived.
     /// </summary>
     private int _pendingOriginStart;
 
@@ -1602,7 +1602,7 @@ internal sealed class H1InlineConnection
     ///     A steady keep-alive exchange must not cost a registration call at all, so each side's need below is "what can
     ///     this side do right now" and comes out identical on every request of a healthy connection: the client is
     ///     always readable, and once the request has fully left, so is the origin. Only a genuinely rare transition
-    ///     changes it â€” a write that hit <c>EAGAIN</c> and needs a writable signal, or a pipelined request this serial
+    ///     changes it — a write that hit <c>EAGAIN</c> and needs a writable signal, or a pipelined request this serial
     ///     relay parks.
     ///     <para>
     ///         A half-close needs no separate interest: it is reported by readability followed by a zero-byte read, and
@@ -1647,7 +1647,7 @@ internal sealed class H1InlineConnection
 
         // The origin is read whenever nothing is still queued for the client. Reading a response while unsent client
         // bytes remain would need a second staging buffer and, without one, the relay would have to drop the pair on
-        // the next send â€” which loses body bytes under sustained backpressure. Gating the read here is what makes a
+        // the next send — which loses body bytes under sustained backpressure. Gating the read here is what makes a
         // slow client throttle the origin instead. The request write is deliberately not part of this gate: an origin
         // may answer before the request body finishes, and the relay must observe that early response.
         var originWrite = HasPendingOriginWrite;
@@ -1658,7 +1658,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     Brings one side's interest to the state it needs, and reports whether the connection is still usable. The
     ///     stored byte is the interest the kernel currently has, so an unchanged need costs a comparison rather than a
-    ///     syscall â€” which is what makes a steady keep-alive exchange registration-free.
+    ///     syscall — which is what makes a steady keep-alive exchange registration-free.
     /// </summary>
     private bool ApplyInterest(int descriptor, ref byte applied, bool readEnabled, bool writeWanted)
     {
@@ -1926,7 +1926,7 @@ internal sealed class H1InlineConnection
         // session path does for a cleartext forward listener. It is reproduced byte for byte in
         // BuildRequestForOrigin, so a keep-alive request whose Connection field the session path would delete stays
         // here instead of paying a session handoff for a single line. A Connection field that also names hop-by-hop
-        // headers is a different edit â€” those headers have to disappear too â€” so that shape still hands off.
+        // headers is a different edit — those headers have to disappear too — so that shape still hands off.
         stripsConnection = rewrite.StripConnection
                            && _target.Lane.StripsCloseConnection
                            && head.HopCount == 0;
@@ -3491,8 +3491,8 @@ internal sealed class H1InlineConnection
     internal bool HasInFlightExchange => Volatile.Read(ref _inFlightCounted) != 0;
 
     /// <summary>
-    ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here â€” normal
-    ///     completion, the 502 fallback, and the shard's shutdown sweep â€” so a connection that ends early is still
+    ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here — normal
+    ///     completion, the 502 fallback, and the shard's shutdown sweep — so a connection that ends early is still
     ///     attributed, and one that never relayed a request records nothing at all.
     /// </summary>
     private void RecordExchange()
@@ -4280,8 +4280,8 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
-    ///     Sends <paramref name="count" /> bytes to the client. The common case â€” the whole read fits in the socket
-    ///     buffer â€” goes out directly from the origin read buffer with no copy. Only a short write stages the
+    ///     Sends <paramref name="count" /> bytes to the client. The common case — the whole read fits in the socket
+    ///     buffer — goes out directly from the origin read buffer with no copy. Only a short write stages the
     ///     remainder, because the read buffer is about to be reused for the next read.
     /// </summary>
     private void Send(byte[] buffer, int offset, int count)
@@ -4929,8 +4929,8 @@ internal sealed class H1InlineConnection
         }
 
         // The client outlives this shard: the session path now owns the descriptor. Its registration has to go first,
-        // because a filter the kernel already holds survives the close and the next descriptor to take that number â€”
-        // possibly the session path's own â€” would have its readiness delivered to this shard instead.
+        // because a filter the kernel already holds survives the close and the next descriptor to take that number —
+        // possibly the session path's own — would have its readiness delivered to this shard instead.
         if (client >= 0)
         {
             _kernel.Release(client);
@@ -4938,7 +4938,7 @@ internal sealed class H1InlineConnection
 
         // The admission slot passes to the session handler, which releases it when it returns. Only the inline share of
         // the count moves, so a drain stops treating this connection as inline work without ever decrementing the
-        // global cap twice â€” and marking it released here keeps a later Close from doing so as well.
+        // global cap twice — and marking it released here keeps a later Close from doing so as well.
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
             ProxyServer.TransferInlineAdmissionToSessionPath(_server);

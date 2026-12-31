@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -392,7 +392,7 @@ internal sealed class MacH1InlineReactor
         /// <summary>
         ///     How long a wait is bounded while overload protection is enabled. That is the one piece of drain state a
         ///     sampler flips without waking the shards, and a shard that never re-read it would keep accepting under a
-        ///     critical overload. With the feature off â€” the shipped default â€” the wait has no deadline at all.
+        ///     critical overload. With the feature off — the shipped default — the wait has no deadline at all.
         /// </summary>
         internal const int OverloadPollMilliseconds = 50;
 
@@ -457,7 +457,7 @@ internal sealed class MacH1InlineReactor
         public int RecvFlags => MacKqueueInterop.MsgDontWait;
 
         /// <summary>
-        ///     Creates this shard's queue, its wake event, its intake event, and â€” for the accepting shard only â€” the
+        ///     Creates this shard's queue, its wake event, its intake event, and — for the accepting shard only — the
         ///     shared listener registration.
         /// </summary>
         /// <param name="ownsListener">True for the one shard that accepts on the reactor's shared listener.</param>
@@ -654,8 +654,8 @@ internal sealed class MacH1InlineReactor
             //
             // The wait normally has no deadline: a stop, a drain, and a handoff all arrive as a user event, so a silent
             // shard sleeps in the kernel instead of waking on a timer to re-read server state that has not changed.
-            // Overload protection is the one state change that flips without a wake â€” a sampler decides it on another
-            // thread â€” so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
+            // Overload protection is the one state change that flips without a wake — a sampler decides it on another
+            // thread — so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
             // A tunnel drain deadline and an origin TLS handshake deadline are the others: both must fire even when
             // neither peer sends another byte.
             var poll = _reactor.Server.OverloadProtectionEnabled
@@ -721,8 +721,8 @@ internal sealed class MacH1InlineReactor
 
         /// <summary>
         ///     Submits every collected change in one <c>kevent</c> call. A submission the kernel refuses with
-        ///     <c>ENOENT</c> â€” a one-shot write filter that was already spent, or a filter for a descriptor that has
-        ///     gone â€” is retried one at a time, so one harmless miss cannot discard the rest of the batch. Any other
+        ///     <c>ENOENT</c> — a one-shot write filter that was already spent, or a filter for a descriptor that has
+        ///     gone — is retried one at a time, so one harmless miss cannot discard the rest of the batch. Any other
         ///     error is left alone: the shard cannot repair its own queue, and dropping the connection here would turn
         ///     a kernel-level condition into a client-visible reset.
         /// </summary>
@@ -942,7 +942,7 @@ internal sealed class MacH1InlineReactor
             {
                 // A draining server must stop taking new connections, and it must not swallow them either: closing the
                 // listener hands those clients to whoever is still listening, and when nobody is, the kernel refuses
-                // the connect outright â€” the refusal an orderly drain should produce.
+                // the connect outright — the refusal an orderly drain should produce.
                 if (_reactor.Server.IsDrainingNewConnections)
                 {
                     CloseListenerForDrain();
