@@ -1644,7 +1644,23 @@ internal sealed class H1InlineConnection
         // may answer before the request body finishes, and the relay must observe that early response.
         var originWrite = HasPendingOriginWrite;
         var originRead = !clientWrite && (!originWrite || _requestBodyStreaming);
+        if (_originTlsClient is not null)
+        {
+            Diag($"UpdateInterest during handshake: applied={_originInterest} connectPending={_originConnectPending} pendingOut={_originTlsClient.HasPendingOutput} finalizing={_originHandshakeFinalizing} clientWrite={clientWrite} originWrite={originWrite} originRead={originRead}");
+        }
+
         ApplyInterest(_origin, ref _originInterest, originRead, originWrite);
+    }
+
+    private static void Diag(string message)
+    {
+        try
+        {
+            System.IO.File.AppendAllText("/tmp/origin-tls-diag.txt", message + "\n");
+        }
+        catch
+        {
+        }
     }
 
     /// <summary>
@@ -1658,6 +1674,11 @@ internal sealed class H1InlineConnection
         if (writeWanted)
         {
             wanted |= WriteInterest;
+        }
+
+        if (_originTlsClient is not null && descriptor == _origin)
+        {
+            Diag($"ApplyInterest origin applied={applied} wanted={wanted} readEnabled={readEnabled} writeWanted={writeWanted}");
         }
 
         if (wanted == applied)
@@ -3693,6 +3714,7 @@ internal sealed class H1InlineConnection
         _originConnectPending = !connected;
         _originHandshakeFinalizing = false;
         ArmOriginHandshakeDeadline();
+        Diag($"StartOriginTlsDial connected={connected} origin={originFd} host={host} timeoutSeconds={_server.ConnectTimeOutSeconds} handshakes={H1InlineCounters.OriginHandshakes}");
 
         if (connected)
         {
@@ -3875,6 +3897,7 @@ internal sealed class H1InlineConnection
 
         var writeWanted = _originConnectPending || _originTlsClient.HasPendingOutput;
         var readEnabled = !_originConnectPending && !_originHandshakeFinalizing;
+        Diag($"UpdateOriginHandshakeInterest readEnabled={readEnabled} writeWanted={writeWanted} applied={_originInterest} connectPending={_originConnectPending} finalizing={_originHandshakeFinalizing}");
         ApplyInterest(_origin, ref _originInterest, readEnabled, writeWanted);
     }
 
