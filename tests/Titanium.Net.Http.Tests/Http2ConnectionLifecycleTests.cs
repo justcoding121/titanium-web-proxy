@@ -212,6 +212,39 @@ public sealed class Http2ConnectionLifecycleTests
     }
 
     [TestMethod]
+    public async Task SendRequestAsyncRethrowsStreamErrorWhileSendingBody()
+    {
+        StubDuplexStream transport = new();
+        using Http2Connection connection = new(transport, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://example.test/")
+        {
+            Content = new StringContent("payload"),
+        };
+        Assert.IsTrue(connection.TryAcquireStream());
+        Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
+        InvalidOperationException error = new("stream failed");
+        stream.Error = error;
+
+        InvalidOperationException thrown = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => connection.SendRequestAsync(stream, MinimalFields, cancel.Token));
+        Assert.AreSame(error, thrown);
+    }
+
+    [TestMethod]
+    public async Task ResetStreamAsyncDoesNothingOnceConnectionIsClosed()
+    {
+        StubDuplexStream transport = new();
+        Http2Connection connection = new(transport, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        connection.Dispose();
+        Assert.IsTrue(connection.IsClosed);
+
+        await connection.ResetStreamAsync(1, 8, cancel.Token);
+        Assert.AreEqual(0, transport.TotalBytes);
+    }
+
+    [TestMethod]
     public async Task SendRequestAsyncBlocksOnFlowControlUntilCancelled()
     {
         StubDuplexStream transport = new();
@@ -289,6 +322,26 @@ public sealed class Http2ConnectionLifecycleTests
     }
 
     [TestMethod]
+    public async Task TransportWriteUnexpectedExceptionFailsConnectionAndRegisteredStreams()
+    {
+        StubDuplexStream transport = new() { WriteFailure = new InvalidOperationException("unexpected transport failure") };
+        using Http2Connection connection = new(transport, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://example.test/");
+        Assert.IsTrue(connection.TryAcquireStream());
+        Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
+
+        await connection.SendRequestAsync(stream, MinimalFields, cancel.Token);
+        await WaitUntilAsync(() => connection.IsClosed, cancel.Token);
+
+        Assert.IsNotNull(stream.Error);
+        Assert.IsTrue(stream.Error is InvalidOperationException);
+        Assert.IsTrue(stream.ResponseTcs.Task.IsFaulted);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => connection.WriteFrameAsync(PingFrame, 0, 0, new byte[8], cancel.Token));
+    }
+
+    [TestMethod]
     public async Task TransportWriteCancellationFaultsOutboundWithoutClosingConnection()
     {
         StubDuplexStream transport = new() { WriteFailure = new OperationCanceledException("transport canceled") };
@@ -354,6 +407,7 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsFalse(body.CanWrite);
         Assert.ThrowsExactly<NotSupportedException>(() => _ = body.Length);
         Assert.ThrowsExactly<NotSupportedException>(() => _ = body.Position);
+        Assert.ThrowsExactly<NotSupportedException>(() => { body.Position = 0; });
         Assert.ThrowsExactly<NotSupportedException>(() => body.Seek(0, SeekOrigin.Begin));
         Assert.ThrowsExactly<NotSupportedException>(() => body.SetLength(0));
         Assert.ThrowsExactly<NotSupportedException>(() => body.Write(new byte[1], 0, 1));
