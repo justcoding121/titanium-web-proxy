@@ -107,7 +107,7 @@ public sealed class Http2ConnectionLifecycleTests
     }
 
     [TestMethod]
-    public async Task GrantReceiveCreditWritesConnectionAndStreamUpdatesUntilEnded()
+    public async Task GrantReceiveCreditWritesStreamUpdatesUntilEnded()
     {
         StubDuplexStream transport = new();
         using Http2Connection connection = new(transport, static () => { });
@@ -120,21 +120,61 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.AreEqual(0, transport.TotalBytes);
 
         await connection.GrantReceiveCreditAsync(stream, 100, cancel.Token);
+        await WaitUntilAsync(() => transport.TotalBytes >= 13, cancel.Token);
+        List<(byte Type, int StreamId, byte[] Payload)> frames = transport.ParseFrames();
+        Assert.AreEqual(1, frames.Count);
+        Assert.AreEqual(WindowUpdateFrame, frames[0].Type);
+        Assert.AreEqual(1, frames[0].StreamId);
+        Assert.AreEqual(100, ReadInt(frames[0].Payload));
+
+        stream.Ended = true;
+        int before = transport.TotalBytes;
+        await connection.GrantReceiveCreditAsync(stream, 50, cancel.Token);
+        Assert.AreEqual(before, transport.TotalBytes);
+    }
+
+    [TestMethod]
+    public async Task GrantReceiveCreditBatchesConnectionUpdateUntilThreshold()
+    {
+        StubDuplexStream transport = new();
+        using Http2Connection connection = new(transport, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        using HttpRequestMessage request = new(HttpMethod.Get, "https://example.test/");
+
+        Http2Stream ended = connection.CreateStream(request, DecompressionMethods.None);
+        ended.Id = 1;
+        ended.Ended = true;
+        await connection.GrantReceiveCreditAsync(ended, 1024, cancel.Token);
+        connection.CompleteResponseBody(ended, disposeEarly: false);
+        Assert.AreEqual(0, transport.TotalBytes);
+
+        Http2Stream closed = connection.CreateStream(request, DecompressionMethods.None);
+        closed.Id = 3;
+        closed.Ended = true;
+        await connection.GrantReceiveCreditAsync(closed, 16000, cancel.Token);
+        connection.CompleteResponseBody(closed, disposeEarly: false);
+        Assert.AreEqual(0, transport.TotalBytes);
+
+        Http2Stream active = connection.CreateStream(request, DecompressionMethods.None);
+        active.Id = 5;
+        await connection.GrantReceiveCreditAsync(active, 16384, cancel.Token);
         await WaitUntilAsync(() => transport.TotalBytes >= 26, cancel.Token);
         List<(byte Type, int StreamId, byte[] Payload)> frames = transport.ParseFrames();
         Assert.AreEqual(2, frames.Count);
         Assert.AreEqual(WindowUpdateFrame, frames[0].Type);
         Assert.AreEqual(0, frames[0].StreamId);
+        Assert.AreEqual(1024 + 16000 + 16384, ReadInt(frames[0].Payload));
         Assert.AreEqual(WindowUpdateFrame, frames[1].Type);
-        Assert.AreEqual(1, frames[1].StreamId);
+        Assert.AreEqual(5, frames[1].StreamId);
+        Assert.AreEqual(16384, ReadInt(frames[1].Payload));
 
-        stream.Ended = true;
-        int before = transport.TotalBytes;
-        await connection.GrantReceiveCreditAsync(stream, 50, cancel.Token);
-        await WaitUntilAsync(() => transport.TotalBytes >= before + 13, cancel.Token);
-        List<(byte Type, int StreamId, byte[] Payload)> endedFrames = transport.ParseFrames();
-        Assert.AreEqual(3, endedFrames.Count);
-        Assert.AreEqual(0, endedFrames[2].StreamId);
+        await connection.GrantReceiveCreditAsync(active, 100, cancel.Token);
+        await WaitUntilAsync(() => transport.TotalBytes >= 39, cancel.Token);
+        frames = transport.ParseFrames();
+        Assert.AreEqual(3, frames.Count);
+        Assert.AreEqual(WindowUpdateFrame, frames[2].Type);
+        Assert.AreEqual(5, frames[2].StreamId);
+        Assert.AreEqual(100, ReadInt(frames[2].Payload));
     }
 
     [TestMethod]
@@ -425,7 +465,7 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsTrue(stream.BodyClosed);
         Assert.IsTrue(stream.Released);
         Assert.AreEqual(0, connection.ActiveStreams);
-        await WaitUntilAsync(() => transport.TotalBytes >= 26, cancel.Token);
+        Assert.AreEqual(0, transport.TotalBytes);
         body.Dispose();
     }
 
@@ -490,6 +530,9 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsFalse(connection.IsExpired(Timeout.InfiniteTimeSpan, now + 1000));
         Assert.IsTrue(connection.IsExpired(TimeSpan.FromMilliseconds(1), connection.CreatedMs + 1));
     }
+
+    private static int ReadInt(byte[] payload) =>
+        (payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
 
     private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken cancellationToken)
     {

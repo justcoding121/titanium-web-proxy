@@ -24,6 +24,7 @@ internal sealed class Http2Connection : IDisposable
     private const int OutboundChunkBytes = 16384;
     private const int OutboundBufferMask = OutboundBufferBytes - 1;
     private const int MaxConcurrentStreams = 100;
+    private const int PendingConnectionWindowThreshold = 32768;
     private const byte DataFrame = 0;
     private const byte HeadersFrame = 1;
     private const byte ResetStreamFrame = 3;
@@ -72,6 +73,7 @@ internal sealed class Http2Connection : IDisposable
     private int _closed;
     private int _retired;
     private int _disposed;
+    private int _pendingConnectionCredit;
     private int _pendingHeaderStreamId;
     private byte _pendingHeaderFlags;
     private byte[]? _pendingHeaderBlock;
@@ -331,18 +333,35 @@ internal sealed class Http2Connection : IDisposable
     {
         try
         {
-            byte[] update = new byte[4];
-            WriteInt(update, consumed);
-            await WriteFrameAsync(WindowUpdateFrame, 0, 0, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
             bool ended;
             lock (stream.DataLock)
             {
                 ended = stream.Ended;
             }
 
+            int connectionCredit = 0;
+            lock (_sync)
+            {
+                _pendingConnectionCredit += consumed;
+                if (_pendingConnectionCredit >= PendingConnectionWindowThreshold)
+                {
+                    connectionCredit = _pendingConnectionCredit;
+                    _pendingConnectionCredit = 0;
+                }
+            }
+
+            if (connectionCredit > 0)
+            {
+                byte[] connectionUpdate = new byte[4];
+                WriteInt(connectionUpdate, connectionCredit);
+                await WriteFrameAsync(WindowUpdateFrame, 0, 0, connectionUpdate, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
+            }
+
             if (!ended)
             {
-                await WriteFrameAsync(WindowUpdateFrame, 0, stream.Id, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
+                byte[] streamUpdate = new byte[4];
+                WriteInt(streamUpdate, consumed);
+                await WriteFrameAsync(WindowUpdateFrame, 0, stream.Id, streamUpdate, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
