@@ -2345,10 +2345,13 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                // The managed origin server keeps TLS 1.3 available on macOS, where the platform stream
+                // negotiates only TLS 1.2.
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
