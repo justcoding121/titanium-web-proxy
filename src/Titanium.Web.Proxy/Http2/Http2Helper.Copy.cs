@@ -456,8 +456,6 @@ namespace Titanium.Web.Proxy.Http2
             // frame is required to be SETTINGS too, even though it has no separate textual preface).
             bool isFirstFrame = true;
 
-            try
-            {
             // Best-effort graceful shutdown notice sent to `output` (the *other* leg) when this task's own
             // `input` peer disconnects or the connection is otherwise ending on this side - so that peer
             // learns the connection is going away (and which streams were actually seen) via GOAWAY instead
@@ -484,6 +482,8 @@ namespace Titanium.Web.Proxy.Http2
                 }
             }
 
+            try
+            {
             Func<int, int, ValueTask> grantStreamCredit = GrantStreamCreditAsync;
             if (isClient)
                 connectionState.DeferredStreamCredit = GrantDeferredStreamCredit;
@@ -3433,6 +3433,14 @@ namespace Titanium.Web.Proxy.Http2
                 logger.LogDebug(ex, "Origin HTTP/2 relay leg ended with an error");
                 originReceiveLeg.MarkFaulted();
                 RetireOriginLeg(originReceiveLeg, connectionState, removeAndFinalizeStream);
+            }
+            catch (Exception ex) when (originReceiveLeg == null && !isClient && !cancellationToken.IsCancellationRequested)
+            {
+                // A single-origin origin read can surface as an abortive IOException instead of a clean
+                // EOF. Signal the client the same way the clean-EOF path does so it is not left with a
+                // bare connection close.
+                logger.LogDebug(ex, "Origin HTTP/2 relay ended with an error");
+                await TrySendGracefulGoAwayAsync();
             }
             finally
             {
