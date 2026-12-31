@@ -79,6 +79,49 @@ public sealed class Http2OutboundCoalescingTests
 
     [TestMethod]
     [Timeout(30000)]
+    public async Task Http2OutboundHoldsFlushForGraceAndCoalescesLaterFrames()
+    {
+        RecordingDuplexStream stream = new();
+        using Http2Connection connection = new(stream, static () => { }, TimeSpan.FromMilliseconds(500));
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        byte[] pingPayload = [1, 2, 3, 4, 5, 6, 7, 8];
+        byte[] windowPayload = [0, 0, 0x10, 0];
+
+        await connection.WriteFrameAsync(PingFrame, 0, 0, pingPayload, cancel.Token);
+        await stream.WaitForWriteCountAsync(1, cancel.Token);
+        await Task.Delay(50, cancel.Token);
+        Assert.AreEqual(0, stream.FlushCount, "Drain must not flush an empty queue immediately.");
+        Assert.AreEqual(1, stream.WriteCount);
+
+        await connection.WriteFrameAsync(WindowUpdateFrame, 0, 1, windowPayload, cancel.Token);
+        await stream.WaitForWriteCountAsync(2, cancel.Token);
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
+        await Task.Delay(50, cancel.Token);
+
+        Assert.AreEqual(1, stream.FlushCount);
+        byte[][] writes = stream.Writes;
+        Assert.AreEqual(2, writes.Length);
+        CollectionAssert.AreEqual(Frame(PingFrame, 0, 0, pingPayload), writes[0]);
+        CollectionAssert.AreEqual(Frame(WindowUpdateFrame, 0, 1, windowPayload), writes[1]);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundHardFlushAtChunkSizeIgnoresGrace()
+    {
+        RecordingDuplexStream stream = new();
+        using Http2Connection connection = new(stream, static () => { }, TimeSpan.FromSeconds(30));
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(5));
+        byte[] payload = new byte[16384];
+
+        await connection.WriteFrameAsync(DataFrame, 0, 1, payload, cancel.Token);
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
+
+        Assert.AreEqual(16384, stream.Writes[0].Length);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task Http2OutboundCanceledTokenDoesNotWrite()
     {
         RecordingDuplexStream stream = new();
@@ -250,6 +293,17 @@ public sealed class Http2OutboundCoalescingTests
             }
         }
 
+        public int WriteCount
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _writes.Count;
+                }
+            }
+        }
+
         public byte[][] Writes
         {
             get
@@ -301,6 +355,25 @@ public sealed class Http2OutboundCoalescingTests
                 lock (_sync)
                 {
                     if (_flushCount >= expected)
+                    {
+                        return;
+                    }
+
+                    wait = _signal.Task;
+                }
+
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public async Task WaitForWriteCountAsync(int expected, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task wait;
+                lock (_sync)
+                {
+                    if (_writes.Count >= expected)
                     {
                         return;
                     }

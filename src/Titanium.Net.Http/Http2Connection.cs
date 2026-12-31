@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -23,6 +24,8 @@ internal sealed class Http2Connection : IDisposable
     private const int OutboundBufferBytes = 65536;
     private const int OutboundChunkBytes = 16384;
     private const int OutboundBufferMask = OutboundBufferBytes - 1;
+    internal const int DefaultReceiveCreditBatchThreshold = 16384;
+    private static readonly TimeSpan DefaultFlushGrace = TimeSpan.FromMicroseconds(500);
     private const int MaxConcurrentStreams = 100;
     private const byte DataFrame = 0;
     private const byte HeadersFrame = 1;
@@ -59,6 +62,7 @@ internal sealed class Http2Connection : IDisposable
     private TaskCompletionSource _outboundSignal = NewSignal();
     private Task _readLoop = Task.CompletedTask;
     private TaskCompletionSource _windowChanged = NewSignal();
+    private readonly long _flushGraceTicks;
     private long _outboundHead;
     private long _outboundTail;
     private bool _outboundDrainStarted;
@@ -69,6 +73,8 @@ internal sealed class Http2Connection : IDisposable
     private int _connectionSendWindow = 65535;
     private int _peerInitialWindow = 65535;
     private int _peerMaxFrameSize = 16384;
+    private int _receiveCreditThreshold = DefaultReceiveCreditBatchThreshold;
+    private int _pendingConnectionReceiveCredit;
     private int _closed;
     private int _retired;
     private int _disposed;
@@ -78,10 +84,16 @@ internal sealed class Http2Connection : IDisposable
     private int _pendingHeaderLength;
 
     internal Http2Connection(Stream tls, Action onStateChanged)
+        : this(tls, onStateChanged, DefaultFlushGrace)
+    {
+    }
+
+    internal Http2Connection(Stream tls, Action onStateChanged, TimeSpan flushGrace)
     {
         _tls = tls;
         _onStateChanged = onStateChanged;
         _lifetimeToken = _lifetime.Token;
+        _flushGraceTicks = Math.Max(1, (long)(flushGrace.TotalSeconds * Stopwatch.Frequency));
         CreatedMs = Environment.TickCount64;
     }
 
@@ -198,6 +210,7 @@ internal sealed class Http2Connection : IDisposable
         settings[0] = 0;
         settings[1] = 4;
         int value = initialWindow < 0 ? 65535 : initialWindow;
+        _receiveCreditThreshold = Math.Max(1, Math.Min(DefaultReceiveCreditBatchThreshold, value / 2));
         settings[2] = (byte)((value >> 24) & 0xFF);
         settings[3] = (byte)((value >> 16) & 0xFF);
         settings[4] = (byte)((value >> 8) & 0xFF);
@@ -329,21 +342,66 @@ internal sealed class Http2Connection : IDisposable
 
     private async Task GrantReceiveCreditCoreAsync(Http2Stream stream, int consumed, CancellationToken cancellationToken)
     {
+        bool ended;
+        lock (stream.DataLock)
+        {
+            ended = stream.Ended;
+        }
+
+        int connectionBytes;
+        int streamBytes;
+        lock (_sync)
+        {
+            _pendingConnectionReceiveCredit += consumed;
+            if (ended)
+            {
+                stream.PendingReceiveCredit = 0;
+            }
+            else
+            {
+                stream.PendingReceiveCredit += consumed;
+            }
+
+            if (ended || _pendingConnectionReceiveCredit >= _receiveCreditThreshold)
+            {
+                connectionBytes = _pendingConnectionReceiveCredit;
+                _pendingConnectionReceiveCredit = 0;
+            }
+            else
+            {
+                connectionBytes = 0;
+            }
+
+            if (!ended && stream.PendingReceiveCredit >= _receiveCreditThreshold)
+            {
+                streamBytes = stream.PendingReceiveCredit;
+                stream.PendingReceiveCredit = 0;
+            }
+            else
+            {
+                streamBytes = 0;
+            }
+        }
+
+        if (connectionBytes > 0)
+        {
+            await WriteWindowUpdateSafeAsync(0, connectionBytes, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (streamBytes > 0)
+        {
+            await WriteWindowUpdateSafeAsync(stream.Id, streamBytes, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task WriteWindowUpdateSafeAsync(int streamId, int increment, CancellationToken cancellationToken)
+    {
         try
         {
             byte[] update = new byte[4];
-            WriteInt(update, consumed);
-            await WriteFrameAsync(WindowUpdateFrame, 0, 0, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
-            bool ended;
-            lock (stream.DataLock)
-            {
-                ended = stream.Ended;
-            }
-
-            if (!ended)
-            {
-                await WriteFrameAsync(WindowUpdateFrame, 0, stream.Id, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
-            }
+            WriteInt(update, increment);
+            await WriteFrameAsync(WindowUpdateFrame, 0, streamId, update, cancellationToken, throwOnFailure: false)
+                .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -354,6 +412,24 @@ internal sealed class Http2Connection : IDisposable
         catch (ObjectDisposedException)
         {
         }
+    }
+
+    private Task FlushClosedStreamReceiveCreditAsync(Http2Stream stream)
+    {
+        int connectionBytes;
+        lock (_sync)
+        {
+            stream.PendingReceiveCredit = 0;
+            connectionBytes = _pendingConnectionReceiveCredit;
+            _pendingConnectionReceiveCredit = 0;
+        }
+
+        if (connectionBytes <= 0 || IsClosed)
+        {
+            return Task.CompletedTask;
+        }
+
+        return WriteWindowUpdateSafeAsync(0, connectionBytes, _lifetimeToken);
     }
 
     internal async Task SendRequestAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken)
@@ -569,6 +645,8 @@ internal sealed class Http2Connection : IDisposable
             return;
         }
 
+        _ = FlushClosedStreamReceiveCreditAsync(stream);
+
         if (!ended && disposeEarly)
         {
             _ = ResetStreamAsync(stream.Id, CancelError, _lifetime.Token);
@@ -713,6 +791,7 @@ internal sealed class Http2Connection : IDisposable
     {
         CancellationToken token = _lifetimeToken;
         int batch = 0;
+        long graceDeadline = 0;
         try
         {
             await Task.Yield();
@@ -720,6 +799,8 @@ internal sealed class Http2Connection : IDisposable
             {
                 Task? waitTask = null;
                 int chunkLength = 0;
+                TimeSpan waitTimeout = Timeout.InfiniteTimeSpan;
+                bool flushPending = false;
                 lock (_outboundSync)
                 {
                     if (_outboundFaulted)
@@ -730,7 +811,29 @@ internal sealed class Http2Connection : IDisposable
                     int count = (int)(_outboundTail - _outboundHead);
                     if (count == 0)
                     {
-                        waitTask = _outboundSignal.Task;
+                        if (batch == 0)
+                        {
+                            waitTask = _outboundSignal.Task;
+                        }
+                        else
+                        {
+                            long now = Stopwatch.GetTimestamp();
+                            if (graceDeadline == 0)
+                            {
+                                graceDeadline = now + _flushGraceTicks;
+                            }
+
+                            long remainingTicks = graceDeadline - now;
+                            if (remainingTicks <= 0)
+                            {
+                                flushPending = true;
+                            }
+                            else
+                            {
+                                waitTask = _outboundSignal.Task;
+                                waitTimeout = TimeSpan.FromSeconds(remainingTicks / (double)Stopwatch.Frequency);
+                            }
+                        }
                     }
                     else
                     {
@@ -741,30 +844,62 @@ internal sealed class Http2Connection : IDisposable
                     }
                 }
 
+                if (flushPending)
+                {
+                    await _tls.FlushAsync(token).ConfigureAwait(false);
+                    batch = 0;
+                    graceDeadline = 0;
+                    continue;
+                }
+
                 if (waitTask is not null)
                 {
-                    batch = 0;
-                    await waitTask.WaitAsync(token).ConfigureAwait(false);
+                    if (waitTimeout == Timeout.InfiniteTimeSpan)
+                    {
+                        await waitTask.WaitAsync(token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await waitTask.WaitAsync(waitTimeout, token).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            // Grace elapsed; loop back to flush or drain data that raced in.
+                        }
+                    }
+
                     continue;
                 }
 
                 await _tls.WriteAsync(_outboundChunk.AsMemory(0, chunkLength), token).ConfigureAwait(false);
                 batch += chunkLength;
-                bool flush;
+                bool flushNow;
                 TaskCompletionSource signal;
                 lock (_outboundSync)
                 {
                     _outboundHead += chunkLength;
                     int remaining = (int)(_outboundTail - _outboundHead);
-                    flush = batch >= OutboundChunkBytes || remaining == 0;
+                    flushNow = batch >= OutboundChunkBytes;
+                    if (flushNow)
+                    {
+                        graceDeadline = 0;
+                    }
+                    else if (remaining == 0 && graceDeadline == 0)
+                    {
+                        graceDeadline = Stopwatch.GetTimestamp() + _flushGraceTicks;
+                    }
+
                     signal = SwapOutboundSignalLocked();
                 }
 
                 signal.TrySetResult();
-                if (flush)
+                if (flushNow)
                 {
                     await _tls.FlushAsync(token).ConfigureAwait(false);
                     batch = 0;
+                    graceDeadline = 0;
                 }
             }
         }
@@ -1450,6 +1585,8 @@ internal sealed class Http2Stream
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal int SendWindow { get; set; }
+
+    internal int PendingReceiveCredit { get; set; }
 
     internal int ResetCode { get; set; }
 
