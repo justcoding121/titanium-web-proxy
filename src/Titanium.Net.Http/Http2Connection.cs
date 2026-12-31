@@ -1092,6 +1092,11 @@ internal sealed class Http2Connection : IDisposable
     {
         lock (stream.DataLock)
         {
+            if (stream.Ended)
+            {
+                return;
+            }
+
             stream.Error ??= error;
         }
 
@@ -1319,11 +1324,6 @@ internal sealed class Http2ResponseBody : Stream
                 bool ended = false;
                 lock (_stream.DataLock)
                 {
-                    if (_stream.Error is Exception error)
-                    {
-                        throw error;
-                    }
-
                     if (_stream.CurrentChunk is not null)
                     {
                         chunk = _stream.CurrentChunk;
@@ -1343,6 +1343,10 @@ internal sealed class Http2ResponseBody : Stream
                     else if (_stream.Ended)
                     {
                         ended = true;
+                    }
+                    else if (_stream.Error is Exception error)
+                    {
+                        throw error;
                     }
                     else
                     {

@@ -15209,6 +15209,66 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2BodyDrainsAfterConnectionCloseFollowingEndStream()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        const string Body = "completed-body";
+        Task server = ServeHttp2EndedBodyThenCloseAsync(listener, certificate, Body, cancel.Token);
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            Http2Connection connection = await Http2Connection.ConnectAsync(handler, uri, port, static () => { }, cancel.Token);
+            try
+            {
+                Assert.IsTrue(connection.TryAcquireStream());
+                using HttpRequestMessage request = new(HttpMethod.Get, uri);
+                Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
+                List<(string Name, string Value)> fields =
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", uri.Authority),
+                    (":path", "/hello"),
+                ];
+                await connection.SendRequestAsync(stream, fields, cancel.Token);
+                using HttpResponseMessage response = await stream.ResponseTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                while (!connection.IsClosed)
+                {
+                    await Task.Delay(10, cancel.Token);
+                }
+
+                Assert.IsNull(stream.Error);
+                string body = await response.Content.ReadAsStringAsync(cancel.Token);
+                Assert.AreEqual(Body, body);
+                Assert.IsNull(stream.Error);
+            }
+            finally
+            {
+                connection.Dispose();
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2UsesTargetHostAsTheServerName()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -18528,6 +18588,32 @@ public sealed class TitaniumHttpHandlerTests
         await stream.WriteAsync(Http2Text(streamId, "ok"), cancellationToken);
         await stream.FlushAsync(cancellationToken);
         return negotiated;
+    }
+
+    private static async Task ServeHttp2EndedBodyThenCloseAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        string body,
+        CancellationToken cancellationToken)
+    {
+        using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+        client.NoDelay = true;
+        await using SslStream stream = new(client.GetStream());
+        await AuthenticateServerAsync(stream, certificate, cancellationToken);
+        byte[] preface = new byte[24];
+        await ReadExactAsync(stream, preface, cancellationToken);
+        (int streamId, _) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
+        byte[] payload = System.Text.Encoding.ASCII.GetBytes(body);
+        int split = payload.Length / 2;
+        byte[] headers = Http2Frame(1, 0x4, streamId, [0x88]);
+        byte[] first = Http2Frame(0, 0x0, streamId, payload[..split]);
+        byte[] second = Http2Frame(0, 0x1, streamId, payload[split..]);
+        byte[] response = new byte[headers.Length + first.Length + second.Length];
+        headers.CopyTo(response, 0);
+        first.CopyTo(response.AsSpan(headers.Length));
+        second.CopyTo(response.AsSpan(headers.Length + first.Length));
+        await stream.WriteAsync(response, cancellationToken);
+        await stream.FlushAsync(cancellationToken);
     }
 
     [TestMethod]
