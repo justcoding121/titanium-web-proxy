@@ -1788,11 +1788,14 @@ public class H1InlineOriginTlsCoverageTests
         }
     }
 
-    [TestMethod]
-    public async Task ReadClientTls_OriginDialPending_ReturnsAndParks()
+        [TestMethod]
+    public void ReadClientTls_OriginDialPending_ReturnsAndParks()
     {
         RequireInlineHost();
-        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 1);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: port);
         using (proxy)
         {
             var (clientRead, clientWrite, clientSender, _, _) = CreateKeys();
@@ -1806,18 +1809,23 @@ public class H1InlineOriginTlsCoverageTests
                     Handoff(clientRead, clientWrite, clientCiphertext));
                 InvokePrivate(connection, "ReadClientTls");
 
-                var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
-                Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+                Assert.IsTrue(connection.Origin >= 0, "the on-shard connect owns the origin descriptor");
+                Assert.IsFalse(kernel.OriginOffer.Task.IsCompleted,
+                    "the origin connect stays on the shard and never offers an off-shard handoff");
+                Assert.IsTrue(H1InlineCounters.OriginHandshakes > 0,
+                    "the shard state machine is waiting on origin readiness");
+                connection.Close();
             }
         }
     }
-
-    [TestMethod]
-    public async Task ReadClient_OriginDialPending_ReturnsAndParks()
+        [TestMethod]
+    public void ReadClient_OriginDialPending_ReturnsAndParks()
     {
         RequireInlineHost();
-        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 1);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: port);
         using (proxy)
         {
             var kernel = new OriginTlsKernel();
@@ -1826,12 +1834,12 @@ public class H1InlineOriginTlsCoverageTests
             Assert.IsTrue(connection.Register());
             connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
 
-            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
-            Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+            Assert.IsTrue(connection.Origin >= 0, "the on-shard connect owns the origin descriptor");
+            Assert.IsFalse(kernel.OriginOffer.Task.IsCompleted,
+                "the origin connect stays on the shard and never offers an off-shard handoff");
+            connection.Close();
         }
     }
-
     [TestMethod]
     public async Task DialOriginTlsForInlineAsync_Success_OffersDetachedOriginTls()
     {
@@ -2322,6 +2330,144 @@ public class H1InlineOriginTlsCoverageTests
         return X509CertificateLoader.LoadPkcs12(pfx, (string?)null, X509KeyStorageFlags.Exportable);
     }
 
+    [TestMethod]
+    public void OriginTlsClient_NonBlockingHandshake_SucceedsOnLoopback()
+    {
+        RequireInlineHost();
+        using var cert = CreateOriginCert();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        int fd = -1;
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            Assert.IsTrue(H1InlineOriginConnect.TryStart(endpoint, out fd, out var connected));
+            using var client = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
+            Assert.IsNotNull(client, "the managed client handshake is prepared without a thread hop");
+            var input = new byte[65536];
+            var deadline = Environment.TickCount64 + 10000;
+            var poll = new H1InlineNative.PollFd { Fd = fd, Events = H1InlineNative.PollOut };
+            while (!connected && Environment.TickCount64 < deadline)
+            {
+                Assert.IsTrue(H1InlineNative.Poll(ref poll, 1, 1000) > 0, "connect readiness arrives");
+                Assert.AreEqual(0, H1InlineOriginConnect.GetSocketError(fd), "the loopback connect completed cleanly");
+                connected = true;
+            }
+
+            Assert.IsTrue(connected, "the non-blocking connect completed");
+            var complete = false;
+            while (!complete && Environment.TickCount64 < deadline)
+            {
+                while (true)
+                {
+                    var read = H1InlineLibcIo.Recv(fd, input, 0);
+                    if (read.Count > 0)
+                    {
+                        client!.AppendInput(input.AsSpan(0, (int)read.Count));
+                        continue;
+                    }
+
+                    if (read.Count < 0 && H1InlineErrors.IsRetry(read.Error))
+                    {
+                        break;
+                    }
+
+                    if (read.Count == 0)
+                    {
+                        break;
+                    }
+
+                    Assert.Fail($"origin recv failed with errno {read.Error}");
+                }
+
+                complete = client!.Advance();
+                while (client.HasPendingOutput)
+                {
+                    var pending = client.PendingOutput;
+                    var sent = H1InlineLibcIo.Send(fd, pending, 0);
+                    if (sent.Count > 0)
+                    {
+                        client.ConsumeOutput((int)sent.Count);
+                        continue;
+                    }
+
+                    Assert.IsTrue(sent.Count < 0 && H1InlineErrors.IsRetry(sent.Error),
+                        $"origin send failed with errno {sent.Error} and no bytes sent");
+                    break;
+                }
+
+                if (complete)
+                {
+                    break;
+                }
+
+                poll = new H1InlineNative.PollFd
+                {
+                    Fd = fd,
+                    Events = (short)(client.HasPendingOutput ? H1InlineNative.PollOut : 1),
+                };
+                _ = H1InlineNative.Poll(ref poll, 1, 1000);
+            }
+
+            Assert.IsTrue(complete, "the non-blocking managed origin TLS handshake completed");
+            Assert.AreEqual(SslProtocols.Tls13, client!.NegotiatedProtocol);
+            Assert.AreEqual(SslApplicationProtocol.Http11, client.NegotiatedApplicationProtocol);
+            var detach = client.TryDetach();
+            Assert.IsNotNull(detach, "the completed handshake detaches its traffic keys");
+            detach!.Keys.Read?.Dispose();
+            detach.Keys.Write?.Dispose();
+            detach.Dispose();
+        }
+        finally
+        {
+            if (fd >= 0)
+            {
+                if (OperatingSystem.IsMacOS())
+                {
+                    MacKqueueInterop.Close(fd);
+                }
+                else
+                {
+                    LinuxEpollNative.Close(fd);
+                }
+            }
+
+            listener.Stop();
+            serverTask.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        }
+    }
     private sealed class OriginTlsKernel : IH1InlineKernel
     {
         private readonly Dictionary<int, Queue<RecvStep>> _recv = new();

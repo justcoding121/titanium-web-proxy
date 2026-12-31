@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.IO;
 using System.Net;
@@ -8,6 +8,7 @@ using System.Security.Authentication;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Helpers;
@@ -44,8 +45,8 @@ internal enum H1InlineBodyMode : byte
 /// <summary>
 ///     What a non-blocking <c>send</c> or <c>recv</c> result means for the relay.
 ///     <para>
-///         This is separated from the syscall on purpose. The interesting cases — a short write, <c>EAGAIN</c>, or a
-///         fatal error — are exactly the ones normal traffic does not produce, so the decision is a pure function that
+///         This is separated from the syscall on purpose. The interesting cases â€” a short write, <c>EAGAIN</c>, or a
+///         fatal error â€” are exactly the ones normal traffic does not produce, so the decision is a pure function that
 ///         a test can drive through every branch, while the hot path stays a single inlined call with no indirection.
 ///     </para>
 /// </summary>
@@ -166,6 +167,14 @@ internal sealed class H1InlineConnection
     /// <summary>Cancels the in-flight origin-TLS dial when the connection closes.</summary>
     private CancellationTokenSource? _originDialCts;
 
+    /// <summary>The on-shard origin TLS connect and handshake, null when no origin-TLS handshake is in flight.</summary>
+    private H1InlineOriginTlsClient? _originTlsClient;
+
+    private long _originHandshakeDeadline;
+    private int _originHandshakeCounted;
+    private bool _originConnectPending;
+    private bool _originHandshakeFinalizing;
+
     private int _client;
     private int _origin;
     private int _toOriginLength;
@@ -220,15 +229,15 @@ internal sealed class H1InlineConnection
 
     /// <summary>
     ///     True once this pair has contributed to <see cref="H1InlineCounters.InFlightExchanges" />, so the decrement
-    ///     happens exactly once however the exchange ends — completed, failed, dropped, or swept by a shutdown.
+    ///     happens exactly once however the exchange ends â€” completed, failed, dropped, or swept by a shutdown.
     /// </summary>
     private int _inFlightCounted;
 
     // Readability stays registered on both descriptors for the life of the connection, so a keep-alive exchange issues
     // no registration change at all: the interest genuinely does not change between "request in flight" and "waiting
     // for one". A write interest is the only thing that toggles, and it toggles only on a real short write. The parked
-    // flags exist for the one case permanent arming cannot cover — an event that arrives while the side cannot be
-    // consumed, such as a pipelined request this relay deliberately does not serve — where the read interest is
+    // flags exist for the one case permanent arming cannot cover â€” an event that arrives while the side cannot be
+    // consumed, such as a pipelined request this relay deliberately does not serve â€” where the read interest is
     // disabled until the blocking state clears. That conversion is rare, so the amortised cost on a steady connection
     // is zero.
     private byte _clientInterest;
@@ -254,8 +263,8 @@ internal sealed class H1InlineConnection
 
     /// <summary>
     ///     Bytes at the front of <see cref="_originRead" /> that are an incomplete response head carried over from the
-    ///     previous read. The origin can end a read in the middle of a head — typically the final head right after an
-    ///     interim one — and discarding those bytes would leave the client waiting for a response that already arrived.
+    ///     previous read. The origin can end a read in the middle of a head â€” typically the final head right after an
+    ///     interim one â€” and discarding those bytes would leave the client waiting for a response that already arrived.
     /// </summary>
     private int _pendingOriginStart;
 
@@ -423,6 +432,9 @@ internal sealed class H1InlineConnection
         }
 
         var originTls = _originTlsRead is not null;
+        ReleaseOriginTlsClient();
+        _originHandshakePending = false;
+        _clientReadParked = false;
         CancelOriginDial();
         DisposeOriginTls();
 
@@ -569,6 +581,12 @@ internal sealed class H1InlineConnection
 
     internal void OnEvent(int descriptor, H1InlineReady ready)
     {
+        if (_originTlsClient is not null && descriptor == _origin)
+        {
+            OnOriginTlsHandshakeEvent(ready);
+            return;
+        }
+
         if ((ready & H1InlineReady.Closed) != 0 && (ready & H1InlineReady.Read) == 0)
         {
             Drop();
@@ -1588,7 +1606,7 @@ internal sealed class H1InlineConnection
     ///     A steady keep-alive exchange must not cost a registration call at all, so each side's need below is "what can
     ///     this side do right now" and comes out identical on every request of a healthy connection: the client is
     ///     always readable, and once the request has fully left, so is the origin. Only a genuinely rare transition
-    ///     changes it — a write that hit <c>EAGAIN</c> and needs a writable signal, or a pipelined request this serial
+    ///     changes it â€” a write that hit <c>EAGAIN</c> and needs a writable signal, or a pipelined request this serial
     ///     relay parks.
     ///     <para>
     ///         A half-close needs no separate interest: it is reported by readability followed by a zero-byte read, and
@@ -1625,7 +1643,7 @@ internal sealed class H1InlineConnection
 
         // The origin is read whenever nothing is still queued for the client. Reading a response while unsent client
         // bytes remain would need a second staging buffer and, without one, the relay would have to drop the pair on
-        // the next send — which loses body bytes under sustained backpressure. Gating the read here is what makes a
+        // the next send â€” which loses body bytes under sustained backpressure. Gating the read here is what makes a
         // slow client throttle the origin instead. The request write is deliberately not part of this gate: an origin
         // may answer before the request body finishes, and the relay must observe that early response.
         var originWrite = HasPendingOriginWrite;
@@ -1636,7 +1654,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     Brings one side's interest to the state it needs, and reports whether the connection is still usable. The
     ///     stored byte is the interest the kernel currently has, so an unchanged need costs a comparison rather than a
-    ///     syscall — which is what makes a steady keep-alive exchange registration-free.
+    ///     syscall â€” which is what makes a steady keep-alive exchange registration-free.
     /// </summary>
     private bool ApplyInterest(int descriptor, ref byte applied, bool readEnabled, bool writeWanted)
     {
@@ -1904,7 +1922,7 @@ internal sealed class H1InlineConnection
         // session path does for a cleartext forward listener. It is reproduced byte for byte in
         // BuildRequestForOrigin, so a keep-alive request whose Connection field the session path would delete stays
         // here instead of paying a session handoff for a single line. A Connection field that also names hop-by-hop
-        // headers is a different edit — those headers have to disappear too — so that shape still hands off.
+        // headers is a different edit â€” those headers have to disappear too â€” so that shape still hands off.
         stripsConnection = rewrite.StripConnection
                            && _target.Lane.StripsCloseConnection
                            && head.HopCount == 0;
@@ -2941,7 +2959,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     How the response body is delimited.
     ///     <para>
-    ///         204 and 304 are bodiless by definition (RFC 9110 §6.4.1): no Content-Length and no chunked framing
+    ///         204 and 304 are bodiless by definition (RFC 9110 Â§6.4.1): no Content-Length and no chunked framing
     ///         follows, so treating a missing length as "until close" would park the client until the origin happened
     ///         to hang up. The same applies to a response to a HEAD request, which never carries a body regardless of
     ///         what its Content-Length advertises.
@@ -3015,7 +3033,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     Sends the final response head and any body bytes that arrived with it, forcing
     ///     <c>Connection: close</c> when the client asked to close so the hop-by-hop framing matches the close that
-    ///     follows the response (RFC 9112 §9.6).
+    ///     follows the response (RFC 9112 Â§9.6).
     /// </summary>
     private void SendResponseHeadAndBody(int offset, in H1FlatResponseHead head, int bodyLength)
     {
@@ -3469,8 +3487,8 @@ internal sealed class H1InlineConnection
     internal bool HasInFlightExchange => Volatile.Read(ref _inFlightCounted) != 0;
 
     /// <summary>
-    ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here — normal
-    ///     completion, the 502 fallback, and the shard's shutdown sweep — so a connection that ends early is still
+    ///     Records the exchange in the metrics sink exactly once. Every terminal path funnels through here â€” normal
+    ///     completion, the 502 fallback, and the shard's shutdown sweep â€” so a connection that ends early is still
     ///     attributed, and one that never relayed a request records nothing at all.
     /// </summary>
     private void RecordExchange()
@@ -3633,7 +3651,9 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
-    ///     Starts the origin-TLS dial+handshake on a pool thread and parks the client read until the handoff arrives.
+    ///     Starts the origin connect and TLS handshake on the shard thread: a non-blocking connect yields to
+    ///     EPOLLOUT/kqueue write readiness, then the handshake is stepped by origin read/write events. No
+    ///     pool thread or socket-async engine is involved, and the client read stays parked until it completes.
     /// </summary>
     private OriginDialOutcome StartOriginTlsDial(string? host)
     {
@@ -3647,20 +3667,387 @@ internal sealed class H1InlineConnection
             return OriginDialOutcome.Failed;
         }
 
+        if (!H1InlineOriginConnect.TryStart(_target.EndPoint, out var originFd, out var connected))
+        {
+            return OriginDialOutcome.Failed;
+        }
+
+        var client = H1InlineOriginTlsClient.TryCreate(_server, host!, _target.EndPoint);
+        if (client is null)
+        {
+            CloseUnregisteredOrigin(originFd);
+            return OriginDialOutcome.Failed;
+        }
+
+        _origin = originFd;
+        _originInterest = ReadInterest;
+        if (!_kernel.RegisterRead(originFd))
+        {
+            _origin = -1;
+            _originInterest = 0;
+            client.Dispose();
+            CloseUnregisteredOrigin(originFd);
+            return OriginDialOutcome.Failed;
+        }
+
+        _kernel.Attach(this, _client, originFd);
+        _originTlsClient = client;
         _originHandshakePending = true;
         _clientReadParked = true;
-        var cts = new CancellationTokenSource();
-        _originDialCts = cts;
-        var port = _target.EndPoint.ForwardPort ?? 443;
-        var server = _server;
-        var kernel = _kernel;
-        var connection = this;
-        _ = Task.Run(
-            () => server.DialOriginTlsForInlineAsync(connection, kernel, host, port, _target.EndPoint, cts),
-            cts.Token);
+        _originConnectPending = !connected;
+        _originHandshakeFinalizing = false;
+        ArmOriginHandshakeDeadline();
+
+        if (connected)
+        {
+            // The SYN completed immediately; step the handshake and arm whichever readiness it now needs.
+            if (!AdvanceOriginTlsHandshake())
+            {
+                return OriginDialOutcome.Pending;
+            }
+
+            UpdateOriginHandshakeInterest();
+        }
+        else
+        {
+            UpdateOriginHandshakeInterest();
+        }
+
         return OriginDialOutcome.Pending;
     }
 
+    private void CloseUnregisteredOrigin(int originFd)
+    {
+        if (originFd < 0)
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            MacKqueueInterop.Close(originFd);
+        }
+        else
+        {
+            LinuxEpollNative.Close(originFd);
+        }
+    }
+
+    /// <summary>
+    ///     Drives one origin handshake step on the shard thread: checks connect completion, feeds received
+    ///     ciphertext to the managed handshake, flushes its output, and installs the detached keys once done.
+    /// </summary>
+    private void OnOriginTlsHandshakeEvent(H1InlineReady ready)
+    {
+        var client = _originTlsClient;
+        if (client is null || _origin < 0)
+        {
+            return;
+        }
+
+        if (_kernel.WriteInterestIsOneShot && (ready & H1InlineReady.Write) != 0)
+        {
+            _originInterest &= unchecked((byte)~WriteInterest);
+        }
+
+        if (_originConnectPending)
+        {
+            var error = H1InlineOriginConnect.GetSocketError(_origin);
+            if (error != 0 || (ready & H1InlineReady.Closed) != 0)
+            {
+                FailOriginTlsHandshake();
+                return;
+            }
+
+            _originConnectPending = false;
+        }
+        else if ((ready & (H1InlineReady.Read | H1InlineReady.Closed)) != 0 && !_originHandshakeFinalizing)
+        {
+            while (true)
+            {
+                var result = _kernel.Recv(_origin, _originRead.AsSpan(0, ReadBufferBytes), _kernel.RecvFlags);
+                if (result.Count > 0)
+                {
+                    client.AppendInput(_originRead.AsSpan(0, (int)result.Count));
+                    continue;
+                }
+
+                if (result.Count < 0 && H1InlineErrors.IsRetry(result.Error))
+                {
+                    break;
+                }
+
+                // A read error or EOF before the handshake finishes cannot produce a usable origin.
+                FailOriginTlsHandshake();
+                return;
+            }
+        }
+
+        if (!AdvanceOriginTlsHandshake())
+        {
+            return;
+        }
+
+        UpdateOriginHandshakeInterest();
+    }
+
+    private bool AdvanceOriginTlsHandshake()
+    {
+        var client = _originTlsClient;
+        if (client is null || _origin < 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (_originConnectPending)
+            {
+                var error = H1InlineOriginConnect.GetSocketError(_origin);
+                if (error != 0)
+                {
+                    FailOriginTlsHandshake();
+                    return false;
+                }
+
+                _originConnectPending = false;
+            }
+
+            if (!_originHandshakeFinalizing)
+            {
+                if (client.Advance())
+                {
+                    _originHandshakeFinalizing = true;
+                }
+            }
+
+            if (!FlushOriginHandshakeOutput())
+            {
+                return false;
+            }
+
+            if (_originHandshakeFinalizing && !client.HasPendingOutput)
+            {
+                return FinalizeOriginTlsHandshake(client);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is AuthenticationException or IOException or TlsAlertException
+                                       or NotSupportedException or InvalidOperationException or ObjectDisposedException)
+        {
+            FailOriginTlsHandshake();
+            return false;
+        }
+    }
+
+    private bool FlushOriginHandshakeOutput()
+    {
+        var client = _originTlsClient;
+        if (client is null || _origin < 0)
+        {
+            return false;
+        }
+
+        while (client.HasPendingOutput)
+        {
+            var pending = client.PendingOutput;
+            var result = _kernel.Send(_origin, pending, _kernel.SendFlags);
+            switch (ClassifySend(result.Count, pending.Length, result.Error))
+            {
+                case H1InlineIoOutcome.Complete:
+                case H1InlineIoOutcome.Partial:
+                    client.ConsumeOutput((int)result.Count);
+                    continue;
+                case H1InlineIoOutcome.Retry:
+                    return true;
+                default:
+                    FailOriginTlsHandshake();
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void UpdateOriginHandshakeInterest()
+    {
+        if (_origin < 0 || _originTlsClient is null)
+        {
+            return;
+        }
+
+        var writeWanted = _originConnectPending || _originTlsClient.HasPendingOutput;
+        var readEnabled = !_originConnectPending && !_originHandshakeFinalizing;
+        ApplyInterest(_origin, ref _originInterest, readEnabled, writeWanted);
+    }
+
+    private bool FinalizeOriginTlsHandshake(H1InlineOriginTlsClient client)
+    {
+        TlsStreamDetach? detach;
+        try
+        {
+            detach = client.TryDetach();
+        }
+        catch (Exception)
+        {
+            detach = null;
+        }
+
+        if (detach is null)
+        {
+            FailOriginTlsHandshake();
+            return false;
+        }
+
+        var cipher = new byte[detach.CiphertextTail.Length];
+        detach.CiphertextTail.Span.CopyTo(cipher);
+        var plain = new byte[detach.PlaintextTail.Length];
+        detach.PlaintextTail.Span.CopyTo(plain);
+        var handoff = new H1InlineOriginTlsHandoff(detach.Keys, cipher, plain, detach.Protocol,
+            detach.CipherSuite);
+        detach.TakeKeys();
+        detach.ReleaseTransportOwnership();
+        detach.Dispose();
+
+        if (!IsSupportedOriginTlsHandoff(handoff, out var failureReason))
+        {
+            handoff.DisposeKeys();
+            FailOriginTlsHandshake(failureReason);
+            return false;
+        }
+
+        InstallOriginTlsState(handoff);
+        _originTlsClient = null;
+        client.Dispose();
+        _originHandshakePending = false;
+        _clientReadParked = false;
+        _originHandshakeFinalizing = false;
+        _originConnectPending = false;
+        _originHandshakeDeadline = 0;
+        ReleaseOriginHandshakeCount();
+
+        if (_tlsRead is not null)
+        {
+            ReadClientTls();
+        }
+        else
+        {
+            ReadClient();
+        }
+
+        if (_client >= 0)
+        {
+            UpdateInterest();
+        }
+
+        return true;
+    }
+
+    private void ArmOriginHandshakeDeadline()
+    {
+        _originHandshakeDeadline = 0;
+        var seconds = _server.ConnectTimeOutSeconds;
+        if (seconds > 0)
+        {
+            var milliseconds = (long)seconds * 1000L;
+            if (milliseconds > int.MaxValue)
+            {
+                milliseconds = int.MaxValue;
+            }
+
+            _originHandshakeDeadline = Environment.TickCount64 + milliseconds;
+            if (Interlocked.Exchange(ref _originHandshakeCounted, 1) == 0)
+            {
+                Interlocked.Increment(ref H1InlineCounters.OriginHandshakes);
+            }
+        }
+    }
+
+    private void ReleaseOriginHandshakeCount()
+    {
+        if (Interlocked.Exchange(ref _originHandshakeCounted, 0) != 0)
+        {
+            Interlocked.Decrement(ref H1InlineCounters.OriginHandshakes);
+        }
+    }
+
+    private void ReleaseOriginTlsClient()
+    {
+        _originHandshakeDeadline = 0;
+        _originConnectPending = false;
+        _originHandshakeFinalizing = false;
+        ReleaseOriginHandshakeCount();
+        var client = _originTlsClient;
+        _originTlsClient = null;
+        client?.Dispose();
+    }
+
+    internal void CheckOriginHandshakeDeadline()
+    {
+        if (_originTlsClient is null || _originHandshakeDeadline == 0
+            || Environment.TickCount64 < _originHandshakeDeadline)
+        {
+            return;
+        }
+
+        FailOriginTlsHandshake();
+    }
+
+    private void FailOriginTlsHandshake(H1InlineHandoffReason reason = H1InlineHandoffReason.OriginUnavailable)
+    {
+        _originHandshakePending = false;
+        _originHandshakeFinalizing = false;
+        _originHandshakeDeadline = 0;
+        _originConnectPending = false;
+        ReleaseOriginHandshakeCount();
+        var client = _originTlsClient;
+        _originTlsClient = null;
+        client?.Dispose();
+
+        var origin = _origin;
+        _origin = -1;
+        _originInterest = 0;
+        if (origin >= 0)
+        {
+            _kernel.Detach(this, client: -1, origin: origin);
+            _kernel.Release(origin);
+            _kernel.Close(origin);
+        }
+
+        OnOriginTlsDialFailed(reason);
+    }
+
+    /// <summary>Installs detached origin TLS traffic keys and buffered tails on the shard thread.</summary>
+    private void InstallOriginTlsState(H1InlineOriginTlsHandoff handoff)
+    {
+        _originTlsRead = handoff.Keys.Read;
+        _originTlsWrite = handoff.Keys.Write;
+        _originTlsDisposed = 0;
+        _originCipher = InboundBufferPool.Rent();
+        if (handoff.Ciphertext.Length > _originCipher.Length)
+        {
+            InboundBufferPool.Return(_originCipher);
+            _originCipher = new byte[handoff.Ciphertext.Length];
+        }
+
+        _originCipherOut = InboundBufferPool.Rent();
+        _originCipherLength = handoff.Ciphertext.Length;
+        _originCipherOffset = 0;
+        if (handoff.Ciphertext.Length > 0)
+        {
+            handoff.Ciphertext.CopyTo(_originCipher, 0);
+        }
+
+        _originPlainLength = handoff.Plaintext.Length;
+        if (handoff.Plaintext.Length > 0)
+        {
+            handoff.Plaintext.CopyTo(_originRead, 0);
+        }
+
+        _originTlsPendingCipherLength = 0;
+        _originTlsPendingCipherOffset = 0;
+    }
     /// <summary>
     ///     Installs the detached origin TLS state and origin descriptor produced by the async dial, then resumes the
     ///     parked request-consume path. Runs on the shard thread.
@@ -3907,8 +4294,8 @@ internal sealed class H1InlineConnection
     }
 
     /// <summary>
-    ///     Sends <paramref name="count" /> bytes to the client. The common case — the whole read fits in the socket
-    ///     buffer — goes out directly from the origin read buffer with no copy. Only a short write stages the
+    ///     Sends <paramref name="count" /> bytes to the client. The common case â€” the whole read fits in the socket
+    ///     buffer â€” goes out directly from the origin read buffer with no copy. Only a short write stages the
     ///     remainder, because the read buffer is about to be reused for the next read.
     /// </summary>
     private void Send(byte[] buffer, int offset, int count)
@@ -4465,6 +4852,8 @@ internal sealed class H1InlineConnection
 
     private void HandOff(H1InlineHandoffReason reason)
     {
+        _originHandshakePending = false;
+        ReleaseOriginTlsClient();
         LastHandoffReason = reason;
         if (_tlsRead is not null)
         {
@@ -4479,6 +4868,9 @@ internal sealed class H1InlineConnection
     {
         Interlocked.Increment(ref H1InlineCounters.Handoffs);
         var originTls = _originTlsRead is not null;
+        ReleaseOriginTlsClient();
+        _originHandshakePending = false;
+        _clientReadParked = false;
         CancelOriginDial();
         DisposeOriginTls();
         var client = _client;
@@ -4552,8 +4944,8 @@ internal sealed class H1InlineConnection
         }
 
         // The client outlives this shard: the session path now owns the descriptor. Its registration has to go first,
-        // because a filter the kernel already holds survives the close and the next descriptor to take that number —
-        // possibly the session path's own — would have its readiness delivered to this shard instead.
+        // because a filter the kernel already holds survives the close and the next descriptor to take that number â€”
+        // possibly the session path's own â€” would have its readiness delivered to this shard instead.
         if (client >= 0)
         {
             _kernel.Release(client);
@@ -4561,7 +4953,7 @@ internal sealed class H1InlineConnection
 
         // The admission slot passes to the session handler, which releases it when it returns. Only the inline share of
         // the count moves, so a drain stops treating this connection as inline work without ever decrementing the
-        // global cap twice — and marking it released here keeps a later Close from doing so as well.
+        // global cap twice â€” and marking it released here keeps a later Close from doing so as well.
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
             ProxyServer.TransferInlineAdmissionToSessionPath(_server);

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
@@ -558,7 +558,7 @@ internal sealed class H1InlineReactor
         /// <summary>Sets <c>SO_LINGER</c> on a descriptor, for the close paths that must not reset a peer.</summary>
         internal static bool SetLinger(int descriptor, int seconds)
         {
-            // struct linger { int l_onoff; int l_linger; } — a graceful close waits up to the given seconds for the
+            // struct linger { int l_onoff; int l_linger; } â€” a graceful close waits up to the given seconds for the
             // peer to take what was already written instead of discarding it.
             Span<int> option = stackalloc int[2];
             option[0] = 1;
@@ -575,7 +575,7 @@ internal sealed class H1InlineReactor
             {
                 while (Volatile.Read(ref _reactor._stop) == 0)
                 {
-                    var timeout = H1InlineCounters.TunnelDrains > 0
+                    var timeout = H1InlineCounters.TunnelDrains > 0 || H1InlineCounters.OriginHandshakes > 0
                         ? TunnelDrainPollMilliseconds
                         : -1;
                     var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, timeout);
@@ -593,6 +593,7 @@ internal sealed class H1InlineReactor
 
                     DispatchAll(count);
                     SweepTunnelDrains();
+                    SweepOriginHandshakeDeadlines();
                 }
             }
             catch (Exception)
@@ -626,6 +627,19 @@ internal sealed class H1InlineReactor
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
                 connection.CheckTunnelDrainDeadline();
+            }
+        }
+
+        private void SweepOriginHandshakeDeadlines()
+        {
+            if (H1InlineCounters.OriginHandshakes == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckOriginHandshakeDeadline();
             }
         }
 
@@ -830,7 +844,7 @@ internal sealed class H1InlineReactor
                 // handover another process is already listening on the same port through SO_REUSEPORT, and accepting
                 // then closing would steal a connection the successor would have served. Closing this shard's
                 // listener hands those clients to whoever is still listening, and when nobody is, the kernel refuses
-                // the connect outright — the refusal an orderly drain should produce.
+                // the connect outright â€” the refusal an orderly drain should produce.
                 if (_reactor.Server.IsDrainingNewConnections)
                 {
                     CloseListenerForDrain();
@@ -927,7 +941,7 @@ internal sealed class H1InlineReactor
 
         /// <summary>
         ///     Removes one descriptor from this shard's <c>epoll</c> set without closing it, for a descriptor that is
-        ///     leaving the shard — a handed-off client, or an origin dialled fresh. <c>ENOENT</c> and <c>EINVAL</c> both
+        ///     leaving the shard â€” a handed-off client, or an origin dialled fresh. <c>ENOENT</c> and <c>EINVAL</c> both
         ///     mean the kernel has no such entry, which is the state this call wants, so neither is a failure.
         /// </summary>
         internal void ReleaseDescriptor(int descriptor)

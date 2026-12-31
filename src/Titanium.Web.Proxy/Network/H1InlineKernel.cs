@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Titanium.Web.Proxy.Models;
@@ -42,7 +42,7 @@ internal readonly struct H1InlineIoResult
 ///     over <c>epoll</c> and on Darwin over <c>kqueue</c>.
 ///     <para>
 ///         A shard implements this and owns every descriptor on it, so the relay calls it from one thread with no lock.
-///         The interface is deliberately narrow — readiness, non-blocking I/O, and the descriptor table — so a backend
+///         The interface is deliberately narrow â€” readiness, non-blocking I/O, and the descriptor table â€” so a backend
 ///         changes how the relay waits but never what it decides.
 ///     </para>
 ///     <para>
@@ -266,8 +266,11 @@ internal static class H1InlineCounters
     /// <summary>Shard threads currently running, so a stop can be shown to have joined them.</summary>
     internal static int RunningThreads;
 
+    /// <summary>Origin TLS connect/handshake state machines currently waiting on shard readiness.</summary>
+    internal static int OriginHandshakes;
+
     /// <summary>
-    ///     Exchanges that have a request outstanding — the responses a drain must let finish before it closes the pairs
+    ///     Exchanges that have a request outstanding â€” the responses a drain must let finish before it closes the pairs
     ///     it owns. Live accounting rather than a statistic, so it is deliberately not reset with the counters: a drain
     ///     that cleared it would believe an in-flight response had already finished.
     /// </summary>

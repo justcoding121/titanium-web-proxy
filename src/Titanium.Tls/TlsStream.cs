@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.IO;
 using System.Net.Security;
@@ -212,6 +212,71 @@ public sealed class TlsStream : Stream
         }
     }
 
+    /// <summary>
+    ///     Prepares a client handshake without running it, so a caller that owns a non-blocking transport can
+    ///     step the handshake from readiness events on its own thread.
+    /// </summary>
+    internal void BeginClientHandshakeNonBlocking(SslClientAuthenticationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        PrepareClient(options);
+    }
+
+    /// <summary>
+    ///     Advances a prepared client handshake until it completes or its transport has no more input. The
+    ///     transport writes into an <see cref="ITlsHandshakeReadSource" /> when it has one, so a non-blocking
+    ///     caller never blocks a thread in a socket read.
+    /// </summary>
+    internal bool AdvanceClientHandshakeNonBlocking()
+    {
+        while (_engine!.State != TlsEngineState.Connected)
+        {
+            int consumed = Pump(WriteSync);
+            if (_engine.State == TlsEngineState.Connected)
+            {
+                return true;
+            }
+
+            if (consumed == 0 || _inboundUsed >= _inboundCount)
+            {
+                if (!TryFillNonBlocking())
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryFillNonBlocking()
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException(RecordTooLargeMessage);
+        }
+
+        if (_inner is not ITlsHandshakeReadSource source)
+        {
+            FillSync();
+            return true;
+        }
+
+        if (!source.TryReadHandshakeInput(_inbound.AsSpan(_inboundCount), out int read))
+        {
+            return false;
+        }
+
+        if (read == 0)
+        {
+            NoteTransportEof();
+            return true;
+        }
+
+        _inboundCount += read;
+        return true;
+    }
     /// <summary>Authenticates as the client.</summary>
     /// <param name="options">The client authentication options.</param>
     /// <param name="cancellationToken">Cancels the transport reads and writes.</param>
@@ -820,7 +885,7 @@ public sealed class TlsStream : Stream
     /// <summary>
     ///     Rents one 64 KiB ciphertext batch for a single <c>Write</c>. The batch is returned to the
     ///     shared pool as soon as that write completes, so a connection that bulk-writes once and then
-    ///     idles — or one of many connections each writing one body — never holds a slab between
+    ///     idles â€” or one of many connections each writing one body â€” never holds a slab between
     ///     writes. The buffer is not cleared on return: it only ever holds sealed records.
     /// </summary>
     private byte[] RentCiphertextBatch()
@@ -832,7 +897,7 @@ public sealed class TlsStream : Stream
 
     /// <summary>
     /// Returns a ciphertext slab to the shared pool without clearing it. The bytes are sealed TLS
-    /// records — public wire material with no plaintext and no key material in them — so wiping
+    /// records â€” public wire material with no plaintext and no key material in them â€” so wiping
     /// 64 KiB per batch would cost a memset per write and buy nothing.
     /// </summary>
     private void ReturnCiphertextBatch(byte[] batch)
