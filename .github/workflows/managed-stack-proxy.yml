@@ -69,7 +69,8 @@ jobs:
             ps -eo pid=,args= > "$DUMPDIR/processes.txt" 2>&1 || true
             echo "--- process list ---" >> "$out"
             cat "$DUMPDIR/processes.txt" >> "$out"
-            for pid in $(ps -eo pid=,args= | grep -E 'testhost|dotnet|vstest' | grep -v 'grep' | grep -v 'VBCSCompiler' | awk '{print $1}'); do
+            echo "--- testhost processes ---" >> "$out"
+            for pid in $(ps -eo pid=,comm= | awk '$2 ~ /testhost/ {print $1}'); do
               echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$out"
               dotnet-stack report -p "$pid" >> "$out" 2>&1 || true
             done
