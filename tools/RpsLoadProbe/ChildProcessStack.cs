@@ -114,14 +114,45 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             throw;
         }
 
-        if (mode == ProbeMode.OriginDirect)
+        if (mode is ProbeMode.OriginDirect or ProbeMode.OriginDirectH1Tls
+            or ProbeMode.OriginDirectH2Tls or ProbeMode.OriginDirectH3)
         {
-            var originHttp = Require(originLines, "origin_http");
-            var originOnlyTarget = new Uri(originHttp);
+            string targetUrl;
+            Version directHttpVersion;
+            HttpVersionPolicy directVersionPolicy;
+            int? directQuicPort;
+            if (mode == ProbeMode.OriginDirect)
+            {
+                targetUrl = Require(originLines, "origin_http");
+                directHttpVersion = System.Net.HttpVersion.Version11;
+                directVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
+                directQuicPort = TryParseInt(originLines, "origin_quic_port");
+            }
+            else if (mode == ProbeMode.OriginDirectH3)
+            {
+                var port = Require(originLines, "origin_quic_port");
+                targetUrl = $"https://127.0.0.1:{port}/";
+                directHttpVersion = System.Net.HttpVersion.Version30;
+                directVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+                directQuicPort = int.Parse(port, CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                targetUrl = Require(originLines, "origin_https");
+                directHttpVersion = mode == ProbeMode.OriginDirectH2Tls
+                    ? System.Net.HttpVersion.Version20
+                    : System.Net.HttpVersion.Version11;
+                directVersionPolicy = mode == ProbeMode.OriginDirectH2Tls
+                    ? HttpVersionPolicy.RequestVersionExact
+                    : HttpVersionPolicy.RequestVersionOrLower;
+                directQuicPort = TryParseInt(originLines, "origin_quic_port");
+            }
+
+            var originOnlyTarget = new Uri(targetUrl);
             var originOnly = new ChildProcessStack(origin, origin.StandardOutput, proxyProcess: null,
                 proxyStdout: null, originOnlyTarget, [originOnlyTarget], explicitProxyUrl: null,
-                nginxVersion: null, System.Net.HttpVersion.Version11, HttpVersionPolicy.RequestVersionOrLower,
-                originQuicPort: TryParseInt(originLines, "origin_quic_port"));
+                nginxVersion: null, directHttpVersion, directVersionPolicy,
+                originQuicPort: directQuicPort);
             if (originOnly.OriginProcessId is null)
                 throw new InvalidOperationException("Origin-direct requires an origin child.");
             return originOnly;
@@ -219,6 +250,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             OriginRecipe.HttpsOnly => $"--serve-origin --https --https-only{extra}",
             OriginRecipe.HttpsHttp1Only => $"--serve-origin --https --https-only --https-protocols http1{extra}",
             OriginRecipe.HttpsMulti => $"--serve-origin --https --https-only --extra-https-origins 15{extra}",
+            OriginRecipe.QuicManaged => $"--serve-origin --quic --managed-quic{extra}",
             OriginRecipe.Quic => $"--serve-origin --quic{extra}",
             _ => $"--serve-origin{extra}"
         };
@@ -240,6 +272,9 @@ internal sealed class ChildProcessStack : IAsyncDisposable
 
         return mode switch
         {
+        ProbeMode.OriginDirectH1Tls => OriginRecipe.HttpsHttp1Only,
+        ProbeMode.OriginDirectH2Tls => OriginRecipe.HttpsOnly,
+        ProbeMode.OriginDirectH3 => OriginRecipe.QuicManaged,
         // The shipped CLI's Auto mode offers h2 to a client only after it has probed the origin and
         // seen an h2 ALPN answer over TLS. A cleartext H1 origin therefore makes it advertise
         // http/1.1 only, and a client h2 request dies with "no application protocol". The arm
@@ -289,7 +324,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         HttpsOnly,
         HttpsHttp1Only,
         HttpsMulti,
-        Quic
+        Quic,
+        QuicManaged
     }
 
     private static Dictionary<string, string> BuildChildEnv(WorkloadOptions workload, string certDir,
@@ -307,6 +343,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         // "An unknown chain building error", which fails every TLS arm for the measured proxy and
         // its peer alike. CI and GITHUB_ACTIONS already imply this; a local run does not.
         env["TITANIUM_SKIP_ROOT_STORE_UI"] = "1";
+        env["TITANIUM_NO_ELEVATE"] = "1";
         // SKIP is what QuicListenPolicy treats as "developer test host" on Windows, and a
         // proxy child has no BeforeListen callback, so it would skip the QUIC listen and
         // leave every local H3 arm at 100% "unreachable host" while YARP (Kestrel) still
