@@ -34,6 +34,7 @@ public partial class ProxyServer
     /// <returns>The task.</returns>
     private async Task HandleClient(ExplicitProxyEndPoint endPoint, TcpClientConnection clientConnection) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
+        SpikeAlpnDiag.Begin("HandleClient");
         var cancellationTokenSource = RentSessionCancellation();
         RegisterSessionCancellation(cancellationTokenSource);
         var cancellationToken = cancellationTokenSource.Token;
@@ -83,6 +84,7 @@ public partial class ProxyServer
             // Client wants to create a secure tcp tunnel (probably its a HTTPS or Websocket request)
             if (method == KnownMethod.Connect)
             {
+                SpikeAlpnDiag.Event("CONNECT method received");
                 // read the first line HTTP command
                 var requestLine = await clientStream.ReadRequestLine(cancellationToken);
                 if (requestLine.IsEmpty()) return;
@@ -182,6 +184,8 @@ public partial class ProxyServer
                     ParseHostAndPort(requestLine.RequestUri.GetString(), 443);
                 var connectHost = connectHostname;
                 var connectPort = connectHostnamePort;
+                if (SpikeAlpnDiag.Enabled)
+                    SpikeAlpnDiag.Event($"CONNECT target {connectHostname}:{connectHostnamePort} decrypt={decryptSsl}");
 
                 var connectTiming = EnableRequestTimingCapture
                     ? new Diagnostics.TunnelConnectTiming(DateTime.UtcNow)
@@ -193,6 +197,7 @@ public partial class ProxyServer
 
                 if (decryptSsl)
                 {
+                    SpikeAlpnDiag.Event("cert-mint start");
                     certGenerationTask = endPoint.GenericCertificate != null
                         ? Task.FromResult<X509Certificate2?>(endPoint.GenericCertificate)
                         : CertificateManager.CreateServerCertificate(
@@ -231,8 +236,11 @@ public partial class ProxyServer
                 connectArgs.HttpClient.Response = response;
 
                 await clientStream.WriteResponseAsync(response, cancellationToken);
+                SpikeAlpnDiag.Event("CONNECT 200 written");
 
+                SpikeAlpnDiag.Begin("peek-clienthello");
                 var clientHelloInfo = await SslTools.PeekClientHello(clientStream, BufferPool, cancellationToken);
+                SpikeAlpnDiag.End("peek-clienthello");
                 if (clientStream.IsClosed) return;
 
                 var isClientHello = clientHelloInfo != null;
@@ -311,17 +319,21 @@ public partial class ProxyServer
                     X509Certificate2? certificate = null;
                     SslStream? sslStream = null;
 
+                    SpikeAlpnDiag.Begin("cert-mint-wait");
                     certificate = await (certGenerationTask
                                       ?? throw new InvalidOperationException(
                                           $"Certificate generation was not started for '{connectHostname}'."))
                                   ?? throw new InvalidOperationException(
                                       $"CertificateManager returned null for '{connectHostname}'.");
+                    SpikeAlpnDiag.End("cert-mint-wait");
                     connectTiming?.MarkCertificateReady();
 
                     if (deferredHttp2Negotiation != null)
                     {
+                        SpikeAlpnDiag.Begin("alpn-probe-pre-serverhello-wait");
                         var negotiation = await TryCompleteHttp2NegotiationBeforeClientAlpnAsync(
                             deferredHttp2Negotiation, cancellationToken);
+                        SpikeAlpnDiag.End("alpn-probe-pre-serverhello-wait");
                         if (negotiation != null)
                         {
                             connectTiming?.MarkHttp2ProbeCompleted();
@@ -397,7 +409,18 @@ public partial class ProxyServer
 
                                 ProxyLog.BrowserHandshakeStarting(logger, connectHostname, managedOptions.EnabledSslProtocols,
                                     managedOptions.ApplicationProtocols);
-                                await managed.AuthenticateAsServerAsync(managedOptions, cancellationToken);
+                                SpikeAlpnDiag.Begin("managed-serverhello");
+                                try
+                                {
+                                    await managed.AuthenticateAsServerAsync(managedOptions, cancellationToken);
+                                    SpikeAlpnDiag.End("managed-serverhello", "ok");
+                                }
+                                catch (Exception handshakeEx)
+                                {
+                                    SpikeAlpnDiag.End("managed-serverhello",
+                                        "threw " + handshakeEx.GetType().Name + ": " + handshakeEx.Message);
+                                    throw;
+                                }
                                 managedTiming?.MarkCompleted();
                                 connectTiming?.MarkBrowserTlsCompleted();
                                 ProxyLog.BrowserHandshakeSucceeded(logger, connectHostname,
@@ -454,7 +477,18 @@ public partial class ProxyServer
 
                         ProxyLog.BrowserHandshakeStarting(logger, connectHostname, options.EnabledSslProtocols,
                             options.ApplicationProtocols);
-                        await sslStream.AuthenticateAsServerAsync(options, cancellationToken);
+                        SpikeAlpnDiag.Begin("sslstream-serverhello");
+                        try
+                        {
+                            await sslStream.AuthenticateAsServerAsync(options, cancellationToken);
+                            SpikeAlpnDiag.End("sslstream-serverhello", "ok");
+                        }
+                        catch (Exception handshakeEx)
+                        {
+                            SpikeAlpnDiag.End("sslstream-serverhello",
+                                "threw " + handshakeEx.GetType().Name + ": " + handshakeEx.Message);
+                            throw;
+                        }
                         clientTlsTiming?.MarkCompleted();
                         connectTiming?.MarkBrowserTlsCompleted();
                         ProxyLog.BrowserHandshakeSucceeded(logger, connectHostname,
@@ -500,10 +534,12 @@ public partial class ProxyServer
                     {
                     if (deferredHttp2Negotiation != null)
                     {
+                        SpikeAlpnDiag.Begin("deferred-alpn-wait");
                         var applied = await AwaitAndApplyDeferredHttp2NegotiationAsync(
                             deferredHttp2Negotiation, connectHostname, http2Supported,
                             connectArgs.AllowHttpProtocolTranslation,
                             prefetchConnectionTask, cancellationToken);
+                        SpikeAlpnDiag.End("deferred-alpn-wait");
                         requiresHttp11Bridge = applied.RequiresHttp11Bridge;
                         requiresH2OriginBridge = applied.RequiresH2OriginBridge;
                         prefetchConnectionTask = applied.Prefetch;
@@ -893,6 +929,7 @@ public partial class ProxyServer
         }
         finally
         {
+            SpikeAlpnDiag.End("HandleClient");
             var closePrefetch = closeServerConnection || clientStream.IsClosed ||
                                 cancellationTokenSource.IsCancellationRequested;
             if (!cancellationTokenSource.IsCancellationRequested) await cancellationTokenSource.CancelAsync();

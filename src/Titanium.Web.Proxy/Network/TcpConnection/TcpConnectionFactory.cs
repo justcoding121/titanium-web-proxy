@@ -1046,6 +1046,15 @@ internal partial class TcpConnectionFactory : IDisposable
         // TLS SNI/certificate validation, the HTTP Host header and connection identity.
         var connectHostName = string.IsNullOrEmpty(connectHost) ? remoteHostName : connectHost;
         var connectPortNumber = connectPort ?? remotePort;
+        if (SpikeAlpnDiag.Enabled)
+        {
+            var alpnText = applicationProtocols == null
+                ? "null"
+                : string.Join(",", applicationProtocols.Select(p => p.ToString()));
+            SpikeAlpnDiag.Event(
+                $"CreateServerConnection start {connectHostName}:{connectPortNumber} isHttps={isHttps} " +
+                $"app=[{alpnText}] prefetch={prefetch} isConnect={isConnect}");
+        }
 
         // Deny TCP origin connects that would loop into one of our TCP listeners.
         // UDP-only QUIC endpoints (Listener == null) share a port number with a distinct transport —
@@ -1374,6 +1383,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         // ConnectAsync + a cancellation timer cancels the in-flight connect on timeout,
                         // avoiding ephemeral-port leaks from orphaned BeginConnect operations.
                         using var attemptBudget = new ConnectHandshakeBudget(attemptToken, connectTimeout);
+                        SpikeAlpnDiag.Begin("origin-tcp-connect");
                         try
                         {
                             var remote = new IPEndPoint(ipAddress, port);
@@ -1386,9 +1396,11 @@ internal partial class TcpConnectionFactory : IDisposable
                             {
                                 await attemptSocket.ConnectAsync(remote, attemptBudget.Token);
                             }
+                            SpikeAlpnDiag.End("origin-tcp-connect", "ok");
                         }
                         catch (OperationCanceledException) when (!attemptToken.IsCancellationRequested)
                         {
+                            SpikeAlpnDiag.End("origin-tcp-connect", "timeout");
                             var timeout = connectTimeout ?? TimeSpan.Zero;
                             throw new ProxyTimeoutException(
                                 $"Timed out connecting to {hostname}:{port} after {effectiveTimeoutSecs}.",
@@ -1400,6 +1412,7 @@ internal partial class TcpConnectionFactory : IDisposable
                         }
                         catch (OperationCanceledException oce)
                         {
+                            SpikeAlpnDiag.End("origin-tcp-connect", "cancelled");
                             attemptSocket.Dispose();
                             return (false, null, null, oce, ipAddress);
                         }
@@ -1409,6 +1422,7 @@ internal partial class TcpConnectionFactory : IDisposable
                 }
                 catch (Exception connectAttemptEx)
                 {
+                    SpikeAlpnDiag.End("origin-tcp-connect", "threw " + connectAttemptEx.GetType().Name);
                     attemptSocket.Dispose();
                     return (false, null, null, connectAttemptEx, ipAddress);
                 }
@@ -1720,11 +1734,14 @@ internal partial class TcpConnectionFactory : IDisposable
                                     Timing = timing,
                                 },
                                 handshakeBudget);
+                            SpikeAlpnDiag.Begin("origin-managed-tls");
                             (negotiatedApplicationProtocol, bool usedManagedCertificate) =
                                 await ConnectHandshakeBudget.AwaitHandshakeAsync(managedAuthTask, handshakeBudget,
                                     () => CloseHandshakeTransport(tcpServerSocket, stream),
                                     remoteHostName, remotePort, connectTimeout,
                                     effectiveTimeoutSecs);
+                            SpikeAlpnDiag.End("origin-managed-tls",
+                                "ok alpn=" + negotiatedApplicationProtocol);
                             usedClientCertificate |= usedManagedCertificate;
                         }
                         catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1768,11 +1785,13 @@ internal partial class TcpConnectionFactory : IDisposable
 
                     ProxyLog.OriginHandshakeStarting(proxyServer.Logger, remoteHostName, remotePort,
                         applicationProtocols);
+                    SpikeAlpnDiag.Begin("origin-sslstream-tls");
                     await ConnectHandshakeBudget.AwaitHandshakeAsync(
                         sslStream.AuthenticateAsClientAsync(options, handshakeBudget.Token),
                         handshakeBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
                         remoteHostName, remotePort, connectTimeout,
                         effectiveTimeoutSecs);
+                    SpikeAlpnDiag.End("origin-sslstream-tls", "ok");
                     negotiatedApplicationProtocol = sslStream.NegotiatedApplicationProtocol;
                     ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                         negotiatedApplicationProtocol);
@@ -1807,11 +1826,13 @@ internal partial class TcpConnectionFactory : IDisposable
                                 Timing = timing,
                             },
                             handshakeBudget);
+                        SpikeAlpnDiag.Begin("origin-managed-tls");
                         (negotiatedApplicationProtocol, bool usedManagedCertificate) =
                             await ConnectHandshakeBudget.AwaitHandshakeAsync(managedAuthTask, handshakeBudget,
                                 () => CloseHandshakeTransport(tcpServerSocket, stream),
                                 remoteHostName, remotePort, connectTimeout,
                                 effectiveTimeoutSecs);
+                        SpikeAlpnDiag.End("origin-managed-tls", "ok alpn=" + negotiatedApplicationProtocol);
                         usedClientCertificate |= usedManagedCertificate;
                     }
                     catch (Exception ex) when (IsLegacyCipherFailure(ex))
@@ -1854,11 +1875,13 @@ internal partial class TcpConnectionFactory : IDisposable
                 };
 
                 ProxyLog.OriginHandshakeStarting(proxyServer.Logger, remoteHostName, remotePort, applicationProtocols);
+                SpikeAlpnDiag.Begin("origin-sslstream-tls");
                 await ConnectHandshakeBudget.AwaitHandshakeAsync(
                     sslStream.AuthenticateAsClientAsync(options, handshakeBudget.Token),
                     handshakeBudget, () => CloseHandshakeTransport(tcpServerSocket, stream),
                     remoteHostName, remotePort, connectTimeout,
                     effectiveTimeoutSecs);
+                SpikeAlpnDiag.End("origin-sslstream-tls", "ok");
                 negotiatedApplicationProtocol = sslStream.NegotiatedApplicationProtocol;
                 ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                     negotiatedApplicationProtocol);
@@ -1922,6 +1945,8 @@ internal partial class TcpConnectionFactory : IDisposable
         }
         catch (AuthenticationException ex) when (AlpnNegotiation.IsAlpnNegotiationFailure(ex))
         {
+            SpikeAlpnDiag.End("origin-managed-tls", "alpn-reject " + ex.Message);
+            SpikeAlpnDiag.End("origin-sslstream-tls", "alpn-reject " + ex.Message);
             // h2-only (or other ALPN) mismatch is not a TLS-version problem — fail fast so
             // NegotiateHttp2Async can treat the probe as "no HTTP/2" without multi-second thrash.
             if (stream != null) await stream.DisposeAsync();
@@ -1933,6 +1958,8 @@ internal partial class TcpConnectionFactory : IDisposable
 #pragma warning restore SYSLIB0039
         catch (Exception ex)
         {
+            SpikeAlpnDiag.End("origin-managed-tls", "threw " + ex.GetType().Name + ": " + ex.Message);
+            SpikeAlpnDiag.End("origin-sslstream-tls", "threw " + ex.GetType().Name + ": " + ex.Message);
             if (stream != null) await stream.DisposeAsync();
             tcpServerSocket?.Close();
             ProxyLog.OriginConnectionFailed(proxyServer.Logger, remoteHostName, remotePort, ex);
@@ -1954,6 +1981,8 @@ internal partial class TcpConnectionFactory : IDisposable
             ? null
             : TryCaptureOriginChannelBinding(originSslStream, proxyServer);
 
+        if (SpikeAlpnDiag.Enabled)
+            SpikeAlpnDiag.Event($"CreateServerConnection done {remoteHostName}:{remotePort} alpn={negotiatedApplicationProtocol}");
         return new TcpServerConnection(proxyServer, tcpServerSocket, stream, remoteHostName, remotePort, isHttps,
             negotiatedApplicationProtocol, httpVersion, externalProxy, boundEndPoint ?? upStreamEndPoint, cacheKey)
         {

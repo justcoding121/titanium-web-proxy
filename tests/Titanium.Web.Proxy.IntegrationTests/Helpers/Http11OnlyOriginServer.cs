@@ -5,7 +5,9 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Web.Proxy.Diagnostics;
 
 namespace Titanium.Web.Proxy.IntegrationTests.Helpers;
 
@@ -31,6 +33,7 @@ internal sealed class Http11OnlyOriginServer : IDisposable
     }
 
     public int Port => ((IPEndPoint)listeners[0].LocalEndpoint).Port;
+    private int connectionCount;
 
     private async Task AcceptLoopAsync(TcpListener listener)
     {
@@ -48,11 +51,14 @@ internal sealed class Http11OnlyOriginServer : IDisposable
 
             _ = Task.Run(async () =>
             {
+                var connectionId = Interlocked.Increment(ref connectionCount);
+                SpikeAlpnDiag.Event($"origin accept #{connectionId} remote={client.Client.RemoteEndPoint}");
                 try
                 {
                     if (handshakeDelay > TimeSpan.Zero)
                         await Task.Delay(handshakeDelay);
 
+                    SpikeAlpnDiag.Begin($"origin-tls#{connectionId}");
                     var sslStream = new SslStream(client.GetStream(), false);
                     await sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                     {
@@ -62,6 +68,7 @@ internal sealed class Http11OnlyOriginServer : IDisposable
                                 { SslApplicationProtocol.Http11 },
                         EnabledSslProtocols = SslProtocols.None
                     });
+                    SpikeAlpnDiag.End($"origin-tls#{connectionId}", "ok");
 
                     using var reader = new System.IO.StreamReader(sslStream, Encoding.ASCII, false, 4096, true);
                     string? line;
@@ -76,9 +83,11 @@ internal sealed class Http11OnlyOriginServer : IDisposable
                                    "Connection: close\r\n\r\n" + body;
                     var responseBytes = Encoding.ASCII.GetBytes(response);
                     await sslStream.WriteAsync(responseBytes);
+                    SpikeAlpnDiag.Event($"origin response sent #{connectionId}");
                 }
-                catch
+                catch (Exception ex)
                 {
+                    SpikeAlpnDiag.End($"origin-tls#{connectionId}", "threw " + ex.GetType().Name + ": " + ex.Message);
                     // best-effort test double; failures surface via the test's own assertions.
                 }
                 finally

@@ -1,7 +1,10 @@
+using System;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.IntegrationTests.Helpers;
 using Titanium.Web.Proxy.IntegrationTests.Setup;
 
@@ -20,20 +23,67 @@ public class AlpnRejectedByOriginTests
     [Timeout(30 * 1000)]
     public async Task AlpnRejectedByOrigin_ClientStillGetsResponse_WithoutWarningsOrErrors()
     {
-        using var origin = new Http11OnlyOriginServer(TestCertificateAuthority.ServerCertificate);
-
+        SpikeAlpnDiag.Event("TEST start");
         var logs = new LevelCapturingLoggerFactory();
-        using var testSuite = new TestSuite();
-        var proxy = testSuite.GetProxy();
-        proxy.Logging.LoggerFactory = logs;
-        proxy.EnableHttp2 = true;
-        proxy.EnableTcpServerConnectionPrefetch = false;
+        using var watchdogCts = new CancellationTokenSource();
+        var watchdog = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(25000, watchdogCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
 
-        using var client = TestHelper.GetHttpClient(proxy.ProxyEndPoints[0].Port);
-        using var response = await client.GetAsync($"https://localhost:{origin.Port}/");
+            SpikeAlpnDiag.DumpPending("WATCHDOG-25s pending wait");
+            var entries = logs.Entries;
+            var start = Math.Max(0, entries.Length - 40);
+            for (var i = start; i < entries.Length; i++)
+                SpikeAlpnDiag.Event($"log[{entries[i].Level}] {entries[i].Message}");
+        });
 
-        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
-        Assert.AreEqual(0, logs.Count(LogLevel.Error), logs.Describe(LogLevel.Error));
-        Assert.AreEqual(0, logs.Count(LogLevel.Warning), logs.Describe(LogLevel.Warning));
+        try
+        {
+            SpikeAlpnDiag.Begin("test-setup");
+            using var origin = new Http11OnlyOriginServer(TestCertificateAuthority.ServerCertificate);
+
+            using var testSuite = new TestSuite();
+            var proxy = testSuite.GetProxy();
+            proxy.Logging.LoggerFactory = logs;
+            proxy.EnableHttp2 = true;
+            proxy.EnableTcpServerConnectionPrefetch = false;
+
+            using var client = TestHelper.GetHttpClient(proxy.ProxyEndPoints[0].Port);
+            SpikeAlpnDiag.End("test-setup");
+            if (SpikeAlpnDiag.Enabled)
+                SpikeAlpnDiag.Event(
+                    $"test proxy port={proxy.ProxyEndPoints[0].Port} origin port={origin.Port}");
+
+            SpikeAlpnDiag.Begin("GetAsync");
+            using var response = await client.GetAsync($"https://localhost:{origin.Port}/");
+            SpikeAlpnDiag.End("GetAsync");
+            SpikeAlpnDiag.Event($"response status={(int)response.StatusCode}");
+
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            SpikeAlpnDiag.Event(
+                $"response headers received; errors={logs.Count(LogLevel.Error)} warnings={logs.Count(LogLevel.Warning)}");
+            Assert.AreEqual(0, logs.Count(LogLevel.Error), logs.Describe(LogLevel.Error));
+            Assert.AreEqual(0, logs.Count(LogLevel.Warning), logs.Describe(LogLevel.Warning));
+            SpikeAlpnDiag.Event("TEST passed");
+        }
+        finally
+        {
+            watchdogCts.Cancel();
+            try
+            {
+                await watchdog;
+            }
+            catch
+            {
+                // Watchdog cancellation is expected when the test completes before 25 s.
+            }
+        }
     }
 }

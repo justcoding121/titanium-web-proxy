@@ -161,8 +161,10 @@ public partial class ProxyServer
             var probeTask = pendingHttp2CapabilityProbes.GetOrAdd(capabilityCacheKey, probeTcs.Task);
             if (!ReferenceEquals(probeTask, probeTcs.Task))
             {
+                Diagnostics.SpikeAlpnDiag.Begin("alpn-probe-coalesce-wait");
                 var (supported, learnable, learnableReason) =
                     await probeTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                Diagnostics.SpikeAlpnDiag.End("alpn-probe-coalesce-wait");
                 return (supported, learnable, learnableReason, null);
             }
 
@@ -199,9 +201,12 @@ public partial class ProxyServer
         TcpServerConnection? connection = null;
         try
         {
+            Diagnostics.SpikeAlpnDiag.Begin("alpn-probe-origin-connect");
             connection = await TcpConnectionFactory.GetServerConnection(this, remoteHostName, remotePort,
                 HttpHeader.Version20, true, SslExtensions.Http2ProtocolAsList, true, sessionArgs, upStreamEndPoint,
                 externalProxy, true, true, cancellationToken, connectHost, connectPort).ConfigureAwait(false);
+            Diagnostics.SpikeAlpnDiag.End("alpn-probe-origin-connect",
+                connection == null ? "null" : "alpn=" + connection.NegotiatedApplicationProtocol);
 
             var supported = connection != null &&
                              connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2;
@@ -216,6 +221,9 @@ public partial class ProxyServer
         }
         catch (Exception ex)
         {
+            Diagnostics.SpikeAlpnDiag.End("alpn-probe-origin-connect",
+                "threw " + ex.GetType().Name + ": " + ex.Message);
+            Diagnostics.SpikeAlpnDiag.Event("alpn-probe exception: " + ex);
             // ALPN rejection is definitive for this offer (h2); cache false so parallel CONNECT
             // tunnels do not each re-probe and delay browser AuthenticateAsServer. Transient
             // network/cert failures must not be cached — they would pin the host to HTTP/1.1.

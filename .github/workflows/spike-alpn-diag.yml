@@ -1,0 +1,75 @@
+name: spike-alpn-diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      TITANIUM_ALLOW_WILDCARD_BIND_TESTS: "1"
+      TITANIUM_SKIP_ROOT_STORE_UI: "1"
+      TITANIUM_NO_ELEVATE: "1"
+      TITANIUM_REQUIRE_QUIC: "1"
+    steps:
+    - uses: actions/checkout@v7
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: |
+          10.0.x
+        cache: true
+        cache-dependency-path: '**/*.csproj'
+    - name: Restore and build integration tests
+      run: |
+        dotnet restore tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
+        dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --no-restore --warnaserror
+    - name: Repeat ALPN test 20 times with pending-phase diagnostics
+      shell: pwsh
+      run: |
+        $log = Join-Path $env:RUNNER_TEMP 'alpn-spike.log'
+        if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+        $env:TWP_ALPN_SPIKE_LOG = $log
+        $iterations = 20
+        $failures = 0
+        for ($i = 1; $i -le $iterations; $i++) {
+          $env:TWP_ALPN_SPIKE_RUN = "iter$i"
+          Write-Host "=== iteration $i/$iterations ==="
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj `
+            --configuration Release --no-build --no-restore `
+            --settings tests/integration-shard.runsettings `
+            --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.AlpnRejectedByOriginTests" `
+            --blame-hang --blame-hang-timeout 60s `
+            --logger "console;verbosity=detailed" --nologo
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host ("iteration {0} exit={1} elapsed={2:0.0}s" -f $i, $code, $sw.Elapsed.TotalSeconds)
+          if ($code -ne 0) {
+            $failures++
+            Write-Host "=== iteration $i FAILED (continuing to collect diagnostics) ==="
+          }
+        }
+        Write-Host ("TOTAL repeats={0} failures={1}" -f $iterations, $failures)
+        if (Test-Path -LiteralPath $log) {
+          Write-Host '=== SPIKE LOG BEGIN ==='
+          Get-Content -LiteralPath $log
+          Write-Host '=== SPIKE LOG END ==='
+        }
+        else {
+          Write-Host 'no spike log produced'
+        }
+        if ($failures -gt 0) { exit 1 }
+        exit 0
+    - name: Upload spike log
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: alpn-spike-log
+        path: ${{ runner.temp }}/alpn-spike.log
+        if-no-files-found: warn
+        retention-days: 7
