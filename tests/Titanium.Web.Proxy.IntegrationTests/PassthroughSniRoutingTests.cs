@@ -472,7 +472,14 @@ public class PassthroughSniRoutingTests
         using var client = await rig.ConnectAsync();
         await client.SendAsync(Encoding.ASCII.GetBytes("abc"));
 
-        Assert.AreEqual("echo:abc", await ReadAvailableAsync(client));
+        try
+        {
+            Assert.AreEqual("echo:abc", await ReadAvailableAsync(client));
+        }
+        catch (OperationCanceledException ex)
+        {
+            Assert.Fail($"DIAG passthrough timeout: originConnections={origin.Connections}, inlineReactors={rig.InlineReactors}, {ex.GetType().Name}");
+        }
     }
 
     private static ClusterConfig Cluster(string id, params DestinationConfig[] destinations) =>
@@ -575,6 +582,8 @@ public class PassthroughSniRoutingTests
         }
 
         public int Port => endPoint.Port;
+
+        public int InlineReactors => proxy.InlineReactorCount;
 
         public ClusterManager Manager { get; }
 
