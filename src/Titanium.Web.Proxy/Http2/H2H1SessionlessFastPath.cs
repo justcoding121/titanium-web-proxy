@@ -2011,7 +2011,7 @@ internal static partial class H2H1SessionlessFastPath
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
             {
-                connectionState.SessionlessH2H1?.Promotion.ObserveClientWindowStall();
+                connectionState.SessionlessH2H1?.ObserveClientBackpressure();
                 var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
                 if (waitFor <= 0)
                     waitFor = 1;
