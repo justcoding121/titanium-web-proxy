@@ -18539,7 +18539,8 @@ public sealed class TitaniumHttpHandlerTests
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
         using X509Certificate2 certificate = CreateTlsServerCertificate();
-        Task<SslProtocols> server = ServeOneHttp2Tls12Async(listener, certificate, cancel.Token);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<SslProtocols> server = ServeOneHttp2Tls12Async(listener, certificate, release.Task, cancel.Token);
         try
         {
             using TitaniumHttpHandler handler = Handler();
@@ -18556,10 +18557,12 @@ public sealed class TitaniumHttpHandlerTests
             Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
             Assert.AreEqual(2, response.Version.Major);
             Assert.AreSame(request, response.RequestMessage);
+            release.TrySetResult();
             return await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
         }
         finally
         {
+            release.TrySetResult();
             listener.Stop();
             await cancel.CancelAsync();
             try
@@ -18575,6 +18578,7 @@ public sealed class TitaniumHttpHandlerTests
     private static async Task<SslProtocols> ServeOneHttp2Tls12Async(
         TcpListener listener,
         X509Certificate2 certificate,
+        Task release,
         CancellationToken cancellationToken)
     {
         using TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
@@ -18587,6 +18591,8 @@ public sealed class TitaniumHttpHandlerTests
         (int streamId, _) = await ReadNextHttp2HeadersAsync(stream, ackSettings: true, cancellationToken);
         await stream.WriteAsync(Http2Text(streamId, "ok"), cancellationToken);
         await stream.FlushAsync(cancellationToken);
+        await release.WaitAsync(cancellationToken);
+        await stream.ShutdownAsync().WaitAsync(cancellationToken);
         return negotiated;
     }
 
