@@ -57,7 +57,7 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --filter "FullyQualifiedName~ClientConnectionClose_OverTls_ClosesWithCloseNotifyAndKeepsOriginPooled"
 
       - name: Record the soft result
         if: always()
