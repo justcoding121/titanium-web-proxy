@@ -15,6 +15,8 @@ internal sealed class Http2WireBufferPool
 {
     internal const int FrameHeaderBytes = 9;
     internal const int MaxDataPayloadBytes = 16384;
+    internal const int MaxTlsPlaintextBytes = 16384;
+    internal const int MaxRecordAlignedDataPayloadBytes = MaxTlsPlaintextBytes - FrameHeaderBytes;
     internal const int FullFrameBufferSize = FrameHeaderBytes + MaxDataPayloadBytes;
     internal const int MaxPooledBuffers = 256;
 
