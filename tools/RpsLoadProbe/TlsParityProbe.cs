@@ -30,7 +30,7 @@ internal static class TlsParityProbe
     }
 
     public static async Task ProbeAsync(string armName, Uri target, Version httpVersion, HttpVersionPolicy policy,
-        string? explicitProxyUrl, bool measuredWithBombardier, CancellationToken cancellationToken)
+        string? explicitProxyUrl, bool measuredWithBombardier, bool tls12, CancellationToken cancellationToken)
     {
         if (!target.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
         {
@@ -65,9 +65,12 @@ internal static class TlsParityProbe
             {
                 TargetHost = target.Host,
                 ApplicationProtocols = alpn,
-                EnabledSslProtocols = SslProtocols.Tls13,
+                EnabledSslProtocols = tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                CipherSuitesPolicy = tls12 && !OperatingSystem.IsWindows()
+                    ? new CipherSuitesPolicy([EmbeddedLoadGenerator.ClientTls12CipherSuite])
+                    : null
             };
             var note = measuredWithBombardier
                 ? "arm is measured with bombardier (Go TLS); this is the .NET client view"
@@ -79,7 +82,8 @@ internal static class TlsParityProbe
                 await using var tls = new TlsStream(tcp.GetStream(), new TlsStreamOptions
                 {
                     AllowManagedStackUnderFips = FipsModeOption.IsFips(fipsMode),
-                    AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode)
+                    AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode),
+                    CipherSuites = tls12 ? [(ushort)EmbeddedLoadGenerator.ClientTls12CipherSuite] : null
                 });
                 await tls.AuthenticateAsClientAsync(clientOptions, linked.Token);
                 Record(armName, tls.SslProtocol.ToString(), tls.NegotiatedCipherSuite.ToString(),

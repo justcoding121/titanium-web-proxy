@@ -274,11 +274,28 @@ internal static class SelfTest
             HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256")
             && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphersuites TLS_AES_128_GCM_SHA256"),
             failures);
-        Check("Envoy TLS params pin AES-128-GCM",
+        Check("HAProxy defaults pin TLS 1.2 AES-128-GCM on bind and server",
+            HaproxyHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphers ECDHE-RSA-AES128-GCM-SHA256")
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphers ECDHE-RSA-AES128-GCM-SHA256"),
+            failures);
+        Check("Envoy TLS params pin AES-128-GCM for TLS 1.3 and TLS 1.2",
             EnvoyHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
-            && EnvoyHost.Tls13CipherList.Contains("TLS_AES_128_GCM_SHA256"), failures);
-        Check("nginx TLS pin directive names AES-128-GCM",
-            NginxHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256", failures);
+            && EnvoyHost.Tls13CipherList.Contains("TLS_AES_128_GCM_SHA256")
+            && EnvoyHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && EnvoyHost.Tls13CipherList.Contains("ECDHE-RSA-AES128-GCM-SHA256"), failures);
+        Check("nginx TLS pin directives name AES-128-GCM for TLS 1.3 and TLS 1.2",
+            NginxHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && NginxHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && NginxHost.TlsPins.Contains("Ciphersuites TLS_AES_128_GCM_SHA256")
+            && NginxHost.TlsPins.Contains("ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256")
+            && NginxHost.TlsPins.Contains("proxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256"), failures);
+        Check("managed .NET peer pins TLS 1.2 AES-128-GCM and the TLS 1.2 client offers it",
+            YarpProxyHost.Tls12CipherSuite == TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            && YarpProxyHost.PinnedCipherSuites(tls12: true).SequenceEqual([TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256])
+            && EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.ForTls12NewConnection())
+                ?.SequenceEqual([(ushort)TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]) == true,
+            failures);
 
         Check("CSV header carries proxy, net lsass and sum CPU columns",
             CsvWriter.Header.Contains("proxy_cpu_us")

@@ -67,6 +67,19 @@ internal static class EmbeddedLoadGenerator
     internal static bool UseManagedClientTls =>
         string.Equals(Environment.GetEnvironmentVariable(ClientTlsEnvironmentVariable), "managed", StringComparison.OrdinalIgnoreCase);
 
+    internal const TlsCipherSuite ClientTls12CipherSuite = TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+
+    /// <summary>
+    /// TLS 1.2 client legs offer only <c>ECDHE-RSA-AES128-GCM-SHA256</c> so every peer negotiates
+    /// the same AES-128-GCM suite as Titanium, including Windows Schannel listeners that have no
+    /// per-listener cipher policy. TLS 1.3 arms keep the engine defaults.
+    /// </summary>
+    internal static bool UsesTls12(WorkloadOptions workload) =>
+        ResolveSslProtocols(workload) == SslProtocols.Tls12;
+
+    internal static ushort[]? ClientCipherSuitesFor(WorkloadOptions workload) =>
+        UsesTls12(workload) ? [(ushort)ClientTls12CipherSuite] : null;
+
     public static Task WarmupAsync(LoadRequestOptions options, int concurrency, TimeSpan duration,
         CancellationToken cancellationToken) =>
         RunAsync(options, concurrency, duration, collectLatency: false, cancellationToken);
@@ -401,6 +414,7 @@ internal static class EmbeddedLoadGenerator
                 AllowTlsResume = allowTlsResume,
                 AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode),
                 AllowManagedStackUnderFips = FipsModeOption.IsFips(fipsMode),
+                TlsCipherSuites = ClientCipherSuitesFor(workload),
                 QuicOptions = FipsModeOption.IsFips(fipsMode)
                     ? new ManagedQuicClientConnectionOptions
                     {
@@ -443,7 +457,10 @@ internal static class EmbeddedLoadGenerator
                 // nc-tiny disables it, otherwise both rows would silently measure the same handshake.
                 AllowTlsResume = allowTlsResume,
                 ClientCertificates = clientCertificates,
-                EnabledSslProtocols = ResolveSslProtocols(workload)
+                EnabledSslProtocols = ResolveSslProtocols(workload),
+                CipherSuitesPolicy = !OperatingSystem.IsWindows() && UsesTls12(workload)
+                    ? new CipherSuitesPolicy([ClientTls12CipherSuite])
+                    : null
             }
         };
 

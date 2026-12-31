@@ -37,7 +37,7 @@ public class TlsParityProbeManagedClientTests
             var server = ServeOnceAsync(listener, certificate);
             await TlsParityProbe.ProbeAsync("managed-h2", new Uri($"https://127.0.0.1:{port}/"),
                 new Version(2, 0), HttpVersionPolicy.RequestVersionExact, explicitProxyUrl: null,
-                measuredWithBombardier: false, CancellationToken.None);
+                measuredWithBombardier: false, tls12: false, CancellationToken.None);
             await server;
 
             var lines = File.ReadAllLines(sidecar);

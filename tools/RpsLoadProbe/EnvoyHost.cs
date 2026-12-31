@@ -37,10 +37,14 @@ internal sealed class EnvoyHost : IDisposable
         TitaniumCliHost.OriginIsTls12Only ? "TLSv1_2" : "TLSv1_3";
 
     internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+    internal const string Tls12CipherSuite = "ECDHE-RSA-AES128-GCM-SHA256";
 
-    /// <summary>Pin TLS 1.3 to AES-128-GCM like Titanium; keep a TLS 1.2 AES-128 fallback for macOS origins.</summary>
+    /// <summary>Pins TLS 1.3 and TLS 1.2 to AES-128-GCM like Titanium.</summary>
     internal static string Tls13CipherList =>
-        $"\"{Tls13CipherSuite}\", \"ECDHE-RSA-AES128-GCM-SHA256\", \"ECDHE-ECDSA-AES128-GCM-SHA256\"";
+        $"\"{Tls13CipherSuite}\", \"{Tls12CipherSuite}\"";
+
+    internal static string DownstreamTlsVersion =>
+        TitaniumCliHost.Tls12Requested ? "TLSv1_2" : "TLSv1_3";
 
     private EnvoyHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {
@@ -316,8 +320,8 @@ internal sealed class EnvoyHost : IDisposable
                     "\"@type\": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext");
                 W(10, "common_tls_context:");
                 W(12, "tls_params:");
-                W(14, "tls_minimum_protocol_version: TLSv1_3");
-                W(14, "tls_maximum_protocol_version: TLSv1_3");
+                W(14, $"tls_minimum_protocol_version: {DownstreamTlsVersion}");
+                W(14, $"tls_maximum_protocol_version: {DownstreamTlsVersion}");
                 W(14, $"cipher_suites: [{Tls13CipherList}]");
                 W(12, "tls_certificates:");
                 W(12, "- certificate_chain:");

@@ -258,17 +258,24 @@ internal sealed class HaproxyHost : IDisposable
     }
 
     internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+    internal const string Tls12CipherSuite = "ECDHE-RSA-AES128-GCM-SHA256";
+
+    internal static string BindTlsOptions =>
+        TitaniumCliHost.Tls12Requested ? "ssl-min-ver TLSv1.2 ssl-max-ver TLSv1.2" : "ssl-min-ver TLSv1.3";
 
     internal static string GlobalDefaults() => $"""
 global
     nbthread {Environment.ProcessorCount}
     maxconn 4096
-    # TLS binds speak only TLS 1.3, matching the .NET and nginx arms. The server side follows the
-    # origin: on macOS that origin is TLS 1.2 (see TitaniumCliHost.OriginSslProtocol), and a 1.3-only
-    # server minimum there fails every handshake and reports the arm as a peer defect.
-    ssl-default-bind-options ssl-min-ver TLSv1.3
+    # TLS binds speak only TLS 1.3 unless --tls12 requested TLS 1.2, matching the .NET and nginx arms.
+    # The server side follows the origin: on macOS that origin is TLS 1.2 (see
+    # TitaniumCliHost.OriginSslProtocol), and a 1.3-only server minimum there fails every handshake
+    # and reports the arm as a peer defect.
+    ssl-default-bind-options {BindTlsOptions}
+    ssl-default-bind-ciphers {Tls12CipherSuite}
     ssl-default-bind-ciphersuites {Tls13CipherSuite}
     ssl-default-server-options ssl-min-ver {UpstreamTlsMinimumVersion}
+    ssl-default-server-ciphers {Tls12CipherSuite}
     ssl-default-server-ciphersuites {Tls13CipherSuite}
     # Match Titanium's 64 KiB HTTP/2 window and 16 KiB frames. Default tune.bufsize is 16 KiB
     # and flow-controls a large body down to that buffer.

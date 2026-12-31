@@ -3432,7 +3432,8 @@ internal static class RampOrchestrator
             }
 
             await TlsParityProbe.ProbeAsync(arm.Name, stack.TargetUri, stack.RequestHttpVersion,
-                stack.VersionPolicy, stack.ExplicitProxyUrl, useBombardier, cancellationToken);
+                stack.VersionPolicy, stack.ExplicitProxyUrl, useBombardier,
+                EmbeddedLoadGenerator.UsesTls12(workload), cancellationToken);
 
             // A window that finishes with nothing completed and nothing counted is the measure
             // token cancelling in-flight work, not an SLO miss. Re-measure that step once.
