@@ -893,6 +893,113 @@ public class H2H1FastPathTests
     }
 
     [TestMethod]
+    public async Task OffloadedBodilessRequest_RunsOnAWorkerThreadAndCompletes()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var previousOverride = H2H1SessionlessFastPath.OffloadOverrideForTests;
+        H2H1SessionlessFastPath.OffloadOverrideForTests = 1;
+        try
+        {
+            var offloadedBefore = H2H1SessionlessFastPath.OffloadedRequests;
+            var fastBefore = H2H1SessionlessFastPath.FastRequests;
+            var callerThreadId = 0;
+            Exception? callerFailure = null;
+            using var called = new ManualResetEventSlim();
+            var caller = new Thread(() =>
+            {
+                callerThreadId = Environment.CurrentManagedThreadId;
+                try
+                {
+                    _ = harness.Try(GetBlock(), 1, true);
+                }
+                catch (Exception ex)
+                {
+                    callerFailure = ex;
+                }
+                finally
+                {
+                    called.Set();
+                }
+            });
+            caller.Start();
+            Assert.IsTrue(called.Wait(TimeSpan.FromSeconds(5)), "TryStart did not return");
+            caller.Join();
+            Assert.IsNull(callerFailure);
+
+            await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(offloadedBefore + 1, H2H1SessionlessFastPath.OffloadedRequests);
+            Assert.AreNotEqual(callerThreadId, H2H1SessionlessFastPath.LastOffloadedThreadIdForTests,
+                "the upstream H1 exchange must not run on the TryStart caller thread");
+            Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > fastBefore);
+            Assert.IsTrue(origin.Transcript.Contains("GET / HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
+            Assert.AreEqual(1, origin.Accepted);
+            Assert.AreEqual(0, harness.State.BodilessActive);
+        }
+        finally
+        {
+            H2H1SessionlessFastPath.OffloadOverrideForTests = previousOverride;
+        }
+    }
+
+    [TestMethod]
+    public async Task OffloadedRequestBody_RunsOnAWorkerThreadAndCompletes()
+    {
+        await using var origin = new ScriptedOrigin { ReadContentLengthBody = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var previousOverride = H2H1SessionlessFastPath.OffloadOverrideForTests;
+        H2H1SessionlessFastPath.OffloadOverrideForTests = 1;
+        try
+        {
+            var offloadedBefore = H2H1SessionlessFastPath.OffloadedRequests;
+            var fastBefore = H2H1SessionlessFastPath.FastRequests;
+            var started = harness.Try(Encode(
+                (":method", "POST"), (":scheme", "https"), (":path", "/up"), (":authority", "localhost"),
+                ("content-length", "4")), 1, false);
+            Assert.IsNotNull(started);
+            var body = await WaitForInboundBody(harness, 1);
+            Assert.IsTrue(body.TryAppend("ping"u8, true));
+            await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(offloadedBefore + 1, H2H1SessionlessFastPath.OffloadedRequests);
+            Assert.IsTrue(H2H1SessionlessFastPath.FastRequests > fastBefore);
+            Assert.IsTrue(origin.Transcript.Contains("POST /up HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
+            Assert.IsTrue(origin.Transcript.Contains("ping", StringComparison.Ordinal), origin.Transcript);
+            Assert.AreEqual(1, origin.Accepted);
+        }
+        finally
+        {
+            H2H1SessionlessFastPath.OffloadOverrideForTests = previousOverride;
+        }
+    }
+
+    [TestMethod]
+    public async Task InlineOverride_KeepsTheExchangeOnTheCallerThread()
+    {
+        await using var origin = new ScriptedOrigin();
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var previousOverride = H2H1SessionlessFastPath.OffloadOverrideForTests;
+        H2H1SessionlessFastPath.OffloadOverrideForTests = -1;
+        try
+        {
+            var offloadedBefore = H2H1SessionlessFastPath.OffloadedRequests;
+            await DrainFast(harness, 1);
+            Assert.AreEqual(offloadedBefore, H2H1SessionlessFastPath.OffloadedRequests);
+            Assert.IsTrue(origin.Transcript.Contains("GET / HTTP/1.1", StringComparison.Ordinal), origin.Transcript);
+            Assert.AreEqual(1, origin.Accepted);
+        }
+        finally
+        {
+            H2H1SessionlessFastPath.OffloadOverrideForTests = previousOverride;
+        }
+    }
+
+    [TestMethod]
     public async Task StreamingContentLengthResponse_ReturnsTheOriginToThePool()
     {
         var body = new string('B', 9000);

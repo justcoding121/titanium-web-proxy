@@ -274,10 +274,21 @@ internal static partial class H2H1SessionlessFastPath
         // The reader loop only needs the connection drain. Enter before the state machine starts and
         // Exit in its finally so a pooled ValueTask is not boxed into a Task.
         connectionState.PendingSynthetics.Enter();
-        if (endStream && work.HasTarget && work.Idempotent && work.Wire != null
-            && BodilessFastRunner.TryTake(out var runner))
+        BodilessFastRunner? takenRunner = null;
+        if (endStream && work.HasTarget && work.Idempotent && work.Wire != null)
+            _ = BodilessFastRunner.TryTake(out takenRunner);
+
+        if (ShouldOffloadUpstream)
         {
-            runner.Begin(context, connectionState, logger, syntheticStreams, state, work, cancellationToken);
+            QueueOffload(context, connectionState, logger, syntheticStreams, streamId, state, work, takenRunner,
+                cancellationToken);
+            task = Task.CompletedTask;
+            return true;
+        }
+
+        if (takenRunner != null)
+        {
+            takenRunner.Begin(context, connectionState, logger, syntheticStreams, state, work, cancellationToken);
             task = Task.CompletedTask;
             return true;
         }
