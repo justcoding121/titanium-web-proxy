@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.Http2;
@@ -205,6 +206,10 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         internal bool RetriedOriginTls;
 
         internal bool PooledTlsPristine;
+
+        internal H2H1InlineOriginWaiter? OriginWaiter;
+
+        internal bool OriginLiveHeld;
 
         internal int PendingOriginTlsDial;
 
@@ -632,14 +637,39 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
                 return false;
             }
 
-            if (originPool is not null && originPool.TryTake(originKey, out var pooled))
+            if (originPool is not null)
             {
-                s.Origin = originLegFactory(pooled);
-                s.OriginDescriptor = pooled;
+                H2H1InlineOriginWaiter? waiter = null;
+                waiter = new H2H1InlineOriginWaiter(
+                    originKey,
+                    tls: false,
+                    (descriptor, _) => OnPoolOriginReady(s, waiter!, tls: false, descriptor, null));
+                var acquire = originPool.TryAcquire(originKey, tls: false, waiter, out var pooled, out _);
+                if (acquire == H2H1InlineOriginAcquireStatus.Rented)
+                {
+                    s.Origin = originLegFactory(pooled);
+                    s.OriginDescriptor = pooled;
+                    s.OriginLiveHeld = true;
+                    return true;
+                }
+
+                if (acquire == H2H1InlineOriginAcquireStatus.Dial)
+                {
+                    s.OriginLiveHeld = true;
+                    return StartPlainOriginDial(s);
+                }
+
+                if (acquire == H2H1InlineOriginAcquireStatus.Disposed)
+                {
+                    FailStream(s, "The origin pool is disposed.");
+                    return false;
+                }
+
+                s.OriginWaiter = waiter;
                 return true;
             }
 
-            s.Dial = new H2H1InlineOriginDial(dialOps, connectTimeoutMilliseconds);
+            return StartPlainOriginDial(s);
         }
 
         if (s.Dial.Status == H2H1InlineDialStatus.NotStarted)
@@ -672,6 +702,32 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         return true;
     }
 
+    private bool StartPlainOriginDial(StreamState s)
+    {
+        if (dialOps is null || originLegFactory is null)
+        {
+            Fail("No origin leg or origin dial is configured for this inline loop.");
+            return false;
+        }
+
+        s.Dial = new H2H1InlineOriginDial(dialOps, connectTimeoutMilliseconds);
+        var status = s.Dial.Start(originAddress, nowMilliseconds());
+        if (status == H2H1InlineDialStatus.Failed)
+        {
+            FailOriginDial(s);
+            return false;
+        }
+
+        if (status == H2H1InlineDialStatus.Connected)
+        {
+            AdoptConnectedOriginDial(s);
+            return s.Origin is not null && !connectionFailed && FindStream(s.StreamId) is not null;
+        }
+
+        UpdateInterest();
+        return true;
+    }
+
     private bool EnsureTlsOriginReady(StreamState s)
     {
         if (s.Origin is not null)
@@ -680,17 +736,54 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (s.PendingOriginTlsDial != 0)
             return true;
 
-        if (originPool is not null
-            && originPool.TryTakeTls(originKey, out var pooled, out var pooledLeg)
-            && pooledLeg is not null)
+        if (originPool is not null)
         {
-            s.Origin = pooledLeg;
-            s.OriginDescriptor = pooled;
-            s.FromPooledTls = true;
-            s.PooledTlsPristine = true;
+            H2H1InlineOriginWaiter? waiter = null;
+            waiter = new H2H1InlineOriginWaiter(
+                originKey,
+                tls: true,
+                (descriptor, leg) => OnPoolOriginReady(s, waiter!, tls: true, descriptor, leg));
+            var acquire = originPool.TryAcquire(originKey, tls: true, waiter, out var pooled, out var pooledLeg);
+            if (acquire == H2H1InlineOriginAcquireStatus.Rented && pooledLeg is not null)
+            {
+                s.Origin = pooledLeg;
+                s.OriginDescriptor = pooled;
+                s.FromPooledTls = true;
+                s.PooledTlsPristine = true;
+                s.OriginLiveHeld = true;
+                return true;
+            }
+
+            if (acquire == H2H1InlineOriginAcquireStatus.Rented)
+            {
+                if (closeDescriptor is not null)
+                    closeDescriptor(pooled);
+                originPool.ReleaseLive(originKey);
+                FailStream(s, "Pooled HTTP/1 TLS origin leg was missing.");
+                return false;
+            }
+
+            if (acquire == H2H1InlineOriginAcquireStatus.Dial)
+            {
+                s.OriginLiveHeld = true;
+                return StartTlsOriginDial(s);
+            }
+
+            if (acquire == H2H1InlineOriginAcquireStatus.Disposed)
+            {
+                FailStream(s, "The origin pool is disposed.");
+                return false;
+            }
+
+            s.OriginWaiter = waiter;
             return true;
         }
 
+        return StartTlsOriginDial(s);
+    }
+
+    private bool StartTlsOriginDial(StreamState s)
+    {
         if (startOriginTlsDial is null)
         {
             Fail("No origin TLS dialer is configured for this inline loop.");
@@ -709,6 +802,84 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         }
 
         return true;
+    }
+
+    private void OnPoolOriginReady(
+        StreamState s,
+        H2H1InlineOriginWaiter waiter,
+        bool tls,
+        int descriptor,
+        IH2H1InlineOriginLeg? leg)
+    {
+        if (disposed
+            || s.OriginWaiter is null
+            || !ReferenceEquals(s.OriginWaiter, waiter)
+            || !streams.Contains(s))
+        {
+            if (descriptor >= 0)
+            {
+                if (tls && leg is not null)
+                {
+                    leg.Close();
+                }
+                else if (descriptor >= 0)
+                {
+                    if (closeDescriptor is not null)
+                        closeDescriptor(descriptor);
+                    else
+                        LinuxEpollNative.Close(descriptor);
+                }
+            }
+
+            originPool?.ReleaseLive(originKey);
+            return;
+        }
+
+        s.OriginWaiter = null;
+        if (descriptor < 0)
+        {
+            s.OriginLiveHeld = true;
+            if (tls)
+                StartTlsOriginDial(s);
+            else
+                StartPlainOriginDial(s);
+            UpdateInterest();
+            return;
+        }
+
+        s.OriginLiveHeld = true;
+        if (tls)
+        {
+            s.Origin = leg!;
+            s.OriginDescriptor = descriptor;
+            s.FromPooledTls = true;
+            s.PooledTlsPristine = true;
+        }
+        else
+        {
+            s.Origin = originLegFactory!(descriptor);
+            s.OriginDescriptor = descriptor;
+        }
+
+        UpdateInterest();
+    }
+
+    private void CancelOriginWaiter(StreamState s)
+    {
+        if (s.OriginWaiter is null)
+            return;
+
+        originPool?.CancelWaiter(s.OriginWaiter);
+        s.OriginWaiter = null;
+    }
+
+    private void ReleasePoolLive(StreamState s)
+    {
+        if (!s.OriginLiveHeld)
+            return;
+
+        s.OriginLiveHeld = false;
+        originPool?.ReleaseLive(originKey);
     }
 
     /// <summary>
@@ -743,6 +914,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (result.Handoff is null || result.Descriptor < 0)
         {
             result.DisposeLate(closeDescriptor);
+            ReleasePoolLive(s);
             FailStream(s, "HTTP/1 TLS origin dial failed.");
             return;
         }
@@ -750,6 +922,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (!H1InlineConnection.IsSupportedOriginTlsHandoff(result.Handoff, out _))
         {
             result.DisposeLate(closeDescriptor);
+            ReleasePoolLive(s);
             FailStream(s, "HTTP/1 TLS origin handoff is not a TLS 1.3 AES-GCM session.");
             return;
         }
@@ -757,6 +930,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         if (originTlsLegFactory is null)
         {
             result.DisposeLate(closeDescriptor);
+            ReleasePoolLive(s);
             FailStream(s, "No origin TLS leg factory is configured for this inline loop.");
             return;
         }
@@ -769,6 +943,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         catch (Exception)
         {
             result.DisposeLate(closeDescriptor);
+            ReleasePoolLive(s);
             FailStream(s, "HTTP/1 TLS origin leg could not be created.");
             return;
         }
@@ -792,6 +967,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         s.PooledTlsPristine = false;
         s.RetriedOriginTls = true;
         leg?.Close();
+        ReleasePoolLive(s);
         return EnsureTlsOriginReady(s);
     }
 
@@ -826,6 +1002,7 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         var failure = current.Failure;
         s.Dial = null;
         current.Dispose();
+        ReleasePoolLive(s);
         FailStream(s, "HTTP/1 origin dial failed: " + failure + ".");
     }
 
@@ -1816,12 +1993,17 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             return;
 
         s.OriginReleased = true;
+        CancelOriginWaiter(s);
         var leg = s.Origin;
         s.Origin = null;
         var descriptor = s.OriginDescriptor;
         s.OriginDescriptor = -1;
         if (leg is null)
+        {
+            s.PendingOriginTlsDial = 0;
+            ReleasePoolLive(s);
             return;
+        }
 
         if (s.FromPinnedOrigin)
         {
@@ -1839,18 +2021,19 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
             && originPool is not null
             && descriptor >= 0)
         {
-            if (originTls)
-            {
-                if (originPool.TryReturnTls(originKey, descriptor, leg))
-                    return;
-            }
-            else if (originPool.TryReturn(originKey, descriptor))
-            {
+            var returned = originTls
+                ? originPool.Return(originKey, descriptor, leg, tls: true)
+                : originPool.Return(originKey, descriptor, null, tls: false);
+            s.OriginLiveHeld = false;
+            if (returned)
                 return;
-            }
+
+            leg.Close();
+            return;
         }
 
         leg.Close();
+        ReleasePoolLive(s);
     }
 
     private void RemoveStream(StreamState s, H2H1InlineLoopState terminalState)
@@ -1947,14 +2130,18 @@ internal sealed class H2H1InlineLoop : IH2H1InlineControlSink, IDisposable
         disposed = true;
         Interest = H2H1InlineInterest.None;
         for (var i = 0; i < streams.Count; i++)
+            CancelOriginWaiter(streams[i]);
+        for (var i = 0; i < streams.Count; i++)
         {
             var s = streams[i];
+            s.PendingOriginTlsDial = 0;
             var dial = s.Dial;
             s.Dial = null;
             dial?.Dispose();
             var leg = s.Origin;
             s.Origin = null;
             leg?.Close();
+            ReleasePoolLive(s);
             s.ReleaseBuffers();
         }
 

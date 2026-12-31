@@ -76,6 +76,7 @@ internal sealed class H2H1InlineShard : IDisposable
     private readonly Action? onConnectionClosed;
     private readonly object gate = new();
     private bool disposed;
+    private bool originHandoffPending;
 
     internal H2H1InlineShard(
         IH2H1InlineShardOps ops,
@@ -115,6 +116,12 @@ internal sealed class H2H1InlineShard : IDisposable
             if (byDescriptor.TryGetValue(descriptor, out var mapped))
                 UntrackDescriptor(mapped, descriptor);
             byDescriptor.Remove(descriptor);
+        };
+        originPool.HandoffMade = () =>
+        {
+            originHandoffPending = true;
+            if (!disposed)
+                Wake();
         };
     }
 
@@ -168,7 +175,9 @@ internal sealed class H2H1InlineShard : IDisposable
     {
         lock (gate)
         {
-            return OfferTlsCore(clientDescriptor, handoff);
+            var offered = OfferTlsCore(clientDescriptor, handoff);
+            ApplyPendingHandoffs();
+            return offered;
         }
     }
 
@@ -354,6 +363,8 @@ internal sealed class H2H1InlineShard : IDisposable
             if (loop.State == H2H1InlineLoopState.Failed)
                 RemoveSlot(completion.Slot);
         }
+
+        ApplyPendingHandoffs();
     }
 
     private void DispatchCore(int descriptor, bool read, bool write)
@@ -365,6 +376,7 @@ internal sealed class H2H1InlineShard : IDisposable
         {
             ops.DrainWake(wakeDescriptor);
             ProcessOriginTlsCompletionsCore();
+            ApplyPendingHandoffs();
             return;
         }
 
@@ -408,6 +420,8 @@ internal sealed class H2H1InlineShard : IDisposable
         {
             RemoveSlot(slot);
         }
+
+        ApplyPendingHandoffs();
     }
 
     /// <summary>
@@ -466,7 +480,21 @@ internal sealed class H2H1InlineShard : IDisposable
         }
 
         sweep.Sweep(now);
+        ApplyPendingHandoffs();
         return expired;
+    }
+
+    private void ApplyPendingHandoffs()
+    {
+        if (!originHandoffPending)
+            return;
+
+        originHandoffPending = false;
+        if (disposed)
+            return;
+
+        for (var i = 0; i < slots.Count; i++)
+            ApplyInterest(slots[i]);
     }
 
     /// <summary>Applies the loop's current interest bits to the client and origin epoll registrations.</summary>

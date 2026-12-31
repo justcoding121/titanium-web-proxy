@@ -1289,6 +1289,51 @@ public class H2H1InlineLoopTests
     }
 
     [TestMethod]
+    public void OriginCeiling_QueuesSecondStreamAndDirectHandsBackFirstOrigin()
+    {
+        var downstream = new FakeDownstreamLeg();
+        var factory = new MultiOriginFactory();
+        var ops = new FakeDialOps { NextSocket = 160, IncrementNextSocket = true, ConnectResult = 0 };
+        using var pool = new H2H1InlineOriginPool(capacity: 2, maxPerShard: 2, originCeiling: 1);
+        using var loop = new H2H1InlineLoop(
+            downstream,
+            ops,
+            OriginAddress,
+            factory.Create,
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000,
+            maxConcurrentStreams: 8,
+            originPool: pool);
+
+        downstream.Queue(ClientFrames(null, (1, "/a"), (3, "/b")));
+        loop.OnDownstreamReadable();
+
+        Assert.AreEqual(1, factory.Origins.Count, "The origin ceiling must allow only one live origin.");
+        Assert.AreEqual(1, ops.Calls.Count(c => c == "createSocket"));
+        Assert.AreEqual(1, pool.WaiterCount, "The second stream must wait for a direct handoff.");
+        var first = factory.Origins[0].Leg;
+        StringAssert.Contains(first.WrittenText, "GET /a HTTP/1.1\r\n");
+        first.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(0, pool.WaiterCount);
+        Assert.AreEqual(1, pool.LiveCount);
+        Assert.AreEqual(0, pool.Count, "A direct handoff must not park the returning origin as idle.");
+        Assert.AreEqual(2, factory.Origins.Count, "The waiting stream must reuse the handed-off descriptor.");
+        Assert.AreEqual(factory.Origins[0].Descriptor, factory.Origins[1].Descriptor);
+
+        loop.OnOriginWritable();
+        var second = factory.Origins[1].Leg;
+        StringAssert.Contains(second.WrittenText, "GET /b HTTP/1.1\r\n");
+        second.QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb");
+        loop.OnOriginReadable();
+
+        Assert.AreEqual(H2H1InlineLoopState.Completed, loop.State, loop.FailureReason);
+        Assert.AreEqual(1, ops.Calls.Count(c => c == "createSocket"),
+            "The queued stream must reuse the direct handoff without a new dial.");
+    }
+
+    [TestMethod]
     public void ReturningOriginWhenPoolAtCap_ClosesExcessDescriptor()
     {
         var downstream = new FakeDownstreamLeg();
