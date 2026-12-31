@@ -286,6 +286,9 @@ internal sealed partial class TlsEngine : IDisposable
     /// <summary>When set, a protected alert is recorded and <see cref="TlsStream"/> writes it under the write lock.</summary>
     internal bool DeferSealedAlerts { get; set; }
 
+    /// <summary>When set, a client offers only these cipher suites, in this order.</summary>
+    internal ushort[]? ClientCipherSuites { get; set; }
+
     internal bool HasDeferredAlert { get; private set; }
 
     internal void ClearDeferredAlert() => HasDeferredAlert = false;

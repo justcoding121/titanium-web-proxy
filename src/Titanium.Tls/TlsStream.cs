@@ -1039,6 +1039,7 @@ public sealed class TlsStream : Stream
         _clientOptions = options;
         _engine = new TlsEngine(TlsRole.Client, serverName: options.TargetHost, entropy: _options.Entropy, cache: _options.SessionCache)
         {
+            ClientCipherSuites = _options.CipherSuites ?? CipherIds(options.CipherSuitesPolicy),
             TrustAnchors = _options.TrustAnchors,
             RevocationMode = options.CertificateRevocationCheckMode,
             LocalCertificate = FirstCertificate(options.ClientCertificates),
