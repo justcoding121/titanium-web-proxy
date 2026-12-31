@@ -109,6 +109,7 @@ internal static partial class H2H1SessionlessFastPath
             ConnectHost = connectHost,
             ConnectPort = connectPort,
             Eligible = ConnectionEligible(server, endPoint),
+            Promotion = new H2H1InlinePromotion(originIsHttp1: true),
         };
         if (context.Eligible)
             HoistStaticDestination(context);
@@ -663,6 +664,8 @@ internal static partial class H2H1SessionlessFastPath
     {
         try
         {
+            if (started != 0)
+                context.Promotion.ObserveStreamCompletion(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
             state.SessionlessBody?.Return();
             state.SessionlessBody = null;
             if (wire != null)
@@ -2232,6 +2235,7 @@ internal sealed class H2H1BridgeContext
     public string? ConnectHost { get; init; }
     public int? ConnectPort { get; init; }
     public bool Eligible { get; init; }
+    internal H2H1InlinePromotion Promotion { get; init; } = H2H1InlinePromotion.Disabled;
     public int RoundRobin;
     public ConcurrentDictionary<string, long> InFlight { get; } = new();
     internal readonly H2H1DecodedRequest Decoded = new();
