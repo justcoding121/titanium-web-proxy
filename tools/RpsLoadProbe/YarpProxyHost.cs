@@ -416,6 +416,14 @@ internal sealed class YarpProxyHost : IDisposable
                         https.SslProtocols = TitaniumCliHost.Tls12Requested
                             ? SslProtocols.Tls12
                             : SslProtocols.Tls13;
+                        // Pin the TLS 1.3 suite to AES-128-GCM like Titanium where the platform
+                        // backend allows an explicit per-listener cipher policy.
+                        if (!OperatingSystem.IsWindows() && !TitaniumCliHost.Tls12Requested)
+                        {
+                            https.OnAuthenticate = (_, ssl) =>
+                                ssl.CipherSuitesPolicy = new CipherSuitesPolicy(
+                                    [TlsCipherSuite.TLS_AES_128_GCM_SHA256]);
+                        }
                     });
                 }
             }

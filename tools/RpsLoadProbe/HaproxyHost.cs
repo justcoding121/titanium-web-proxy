@@ -257,7 +257,9 @@ internal sealed class HaproxyHost : IDisposable
         throw new TimeoutException($"haproxy did not open port {port} in time.");
     }
 
-    private static string GlobalDefaults() => $"""
+    internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+
+    internal static string GlobalDefaults() => $"""
 global
     nbthread {Environment.ProcessorCount}
     maxconn 4096
@@ -265,7 +267,9 @@ global
     # origin: on macOS that origin is TLS 1.2 (see TitaniumCliHost.OriginSslProtocol), and a 1.3-only
     # server minimum there fails every handshake and reports the arm as a peer defect.
     ssl-default-bind-options ssl-min-ver TLSv1.3
+    ssl-default-bind-ciphersuites {Tls13CipherSuite}
     ssl-default-server-options ssl-min-ver {UpstreamTlsMinimumVersion}
+    ssl-default-server-ciphersuites {Tls13CipherSuite}
     # Match Titanium's 64 KiB HTTP/2 window and 16 KiB frames. Default tune.bufsize is 16 KiB
     # and flow-controls a large body down to that buffer.
     tune.bufsize 65536

@@ -626,6 +626,18 @@ internal static class RampOrchestrator
     /// TCP TLS 1.3 arms. The same predicate gates <c>--print-groups --for-os macos</c> in
     /// <c>Cli.cs</c>, so the listed rows and the ramp always agree.
     /// </summary>
+    /// <summary>Peer comparison modes whose load generator runs against a non-Titanium TLS peer.</summary>
+    internal static bool IsPeerComparisonMode(ProbeMode mode)
+    {
+        var name = mode.ToString();
+        return name.StartsWith("Compare", StringComparison.Ordinal)
+            || name.StartsWith("NginxReverse", StringComparison.Ordinal)
+            || name.StartsWith("HaproxyReverse", StringComparison.Ordinal)
+            || name.StartsWith("EnvoyReverse", StringComparison.Ordinal)
+            || name.StartsWith("YarpReverse", StringComparison.Ordinal)
+            || PeerWire.TryGet(mode, out _);
+    }
+
     internal static bool IsMacOsTcpTlsBlocked(RampOptions options) =>
         !options.UseManagedStack
         && !EmbeddedLoadGenerator.UseManagedClientTls
@@ -778,6 +790,20 @@ internal static class RampOrchestrator
 
         await using var csv = new StreamWriter(csvPath);
         await CsvWriter.WriteHeaderAsync(csv);
+
+        if (OperatingSystem.IsWindows() && IsPeerComparisonMode(options.Mode))
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, "managed");
+            ProbeLog.Info("Windows peer comparison: forcing --client-tls managed so the load generator adds ~0 lsass CPU.");
+        }
+
+        using var lsass = LsassCpuSampler.TryCreate();
+        var lsassBaselineBusyCores = lsass?.MeasureIdleBaselineBusyCores(TimeSpan.FromSeconds(1)) ?? 0;
+        if (lsass != null)
+        {
+            ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
+                $"lsass sampler: active (idle baseline={lsassBaselineBusyCores:F4} busy cores)"));
+        }
 
         var nginxHttp3 = nginxExe != null && NginxHost.SupportsHttp3Module(NginxHost.ReadConfigureArguments(nginxExe));
         var nginxH2c = NginxHost.SupportsPriorKnowledgeH2c(nginxExe);
@@ -1002,7 +1028,7 @@ internal static class RampOrchestrator
                     try
                     {
                         peak = await RunArmAsync(arm, options, csv, nginxVersion, haproxyVersion, envoyVersion,
-                            armCts.Token)
+                            lsass, lsassBaselineBusyCores, armCts.Token)
                             .WaitAsync(armTimeout + TimeSpan.FromSeconds(30), cancellationToken);
                     }
                     catch (Exception ex) when (ex is TimeoutException
@@ -3250,6 +3276,7 @@ internal static class RampOrchestrator
 
     private static async Task<ArmPeakResult> RunArmAsync(ArmSpec arm, RampOptions options, StreamWriter csv,
         string? nginxVersionHint, string? haproxyVersionHint, string? envoyVersionHint,
+        LsassCpuSampler? lsass, double lsassBaselineBusyCores,
         CancellationToken cancellationToken)
     {
         var workload = arm.Workload ?? options.Workload;
@@ -3409,7 +3436,7 @@ internal static class RampOrchestrator
 
             // A window that finishes with nothing completed and nothing counted is the measure
             // token cancelling in-flight work, not an SLO miss. Re-measure that step once.
-            async Task<(LoadResult Result, ProcessResourceSample? Resources)> MeasureOnceAsync(int stepConcurrency)
+            async Task<(LoadResult Result, ProcessResourceSample? Resources, LsassCpuSample? Lsass)> MeasureOnceAsync(int stepConcurrency)
             {
                 ProbeLog.Info($"  measure c={stepConcurrency} for {options.StepDuration.TotalSeconds:F0}s...");
 
@@ -3425,6 +3452,8 @@ internal static class RampOrchestrator
                     ? ProcessResourceSampler.Capture(beforePid)
                     : null;
                 var measureClock = handshakeWindow ? Stopwatch.StartNew() : null;
+                var lsassBefore = lsass?.Capture();
+                var windowClock = Stopwatch.StartNew();
 
                 Task<LoadResult> measureTask;
                 if (useQuic)
@@ -3457,6 +3486,7 @@ internal static class RampOrchestrator
                 // Bound the measure even if the generator ignores CancellationToken (MsQuic/bombardier stalls).
                 var measureBudget = options.StepDuration + TimeSpan.FromSeconds(45);
                 var measured = await measureTask.WaitAsync(measureBudget, cancellationToken);
+                windowClock.Stop();
                 ProcessResourceSample? sampled = null;
                 if (sampleTask != null)
                 {
@@ -3470,7 +3500,11 @@ internal static class RampOrchestrator
                         : null;
                 }
 
-                return (measured, sampled);
+                var lsassSample = lsassBefore is { } lsassStart && lsass!.Capture() is { } lsassEnd
+                    ? LsassCpuSampler.FromWindow(lsassStart, lsassEnd, lsassBaselineBusyCores)
+                    : null;
+
+                return (measured, sampled, lsassSample);
             }
 
             foreach (var concurrency in options.ConcurrencySteps)
@@ -3490,6 +3524,7 @@ internal static class RampOrchestrator
                 ProbeLog.Info($"  warmup c={concurrency} for {options.Warmup.TotalSeconds:F0}s...");
                 LoadResult result;
                 ProcessResourceSample? resources = null;
+                LsassCpuSample? lsassSample = null;
                 try
                 {
                     if (useQuic)
@@ -3515,7 +3550,7 @@ internal static class RampOrchestrator
                         await EmbeddedLoadGenerator.WarmupAsync(loadOptions, concurrency, options.Warmup, cancellationToken);
                     }
 
-                    (result, resources) = await MeasureOnceAsync(concurrency);
+                        (result, resources, lsassSample) = await MeasureOnceAsync(concurrency);
                     // Generators report 100% errors when the window completed nothing. That row
                     // would stop the ramp one step early and leave c=64 with no SLO pass, and the
                     // gate reads only c=64 - so an arm with no c=64 row fails the whole release
@@ -3525,7 +3560,7 @@ internal static class RampOrchestrator
                     {
                         ProbeLog.Info(
                             $"  inconclusive window c={concurrency} (0 completed, {result.Errors} errors); re-measure {attempt}/{InconclusiveRetryLimit}");
-                        (result, resources) = await MeasureOnceAsync(concurrency);
+                    (result, resources, lsassSample) = await MeasureOnceAsync(concurrency);
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -3557,7 +3592,7 @@ internal static class RampOrchestrator
                     ProbeLog.Info($"  c={concurrency} wedged (0 completed) after retries; continuing the ramp");
                 }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
-                    stack.YarpVersion, resources, haproxyVersion, envoyVersion);
+                    stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample);
                 await csv.FlushAsync(cancellationToken);
 
                 var resourceHint = "";
@@ -3568,6 +3603,18 @@ internal static class RampOrchestrator
                             $" memory_rss={r.PeakRssBytes} cpu_avg={pct:F1}%")
                         : string.Create(CultureInfo.InvariantCulture,
                             $" memory_rss={r.PeakRssBytes}");
+                }
+                if (lsassSample is { } ls)
+                {
+                    var proxyUs = resources?.AvgCpuPercent is { } pct && result.Rps > 0
+                        ? pct / 100.0 * Environment.ProcessorCount / result.Rps * 1_000_000.0
+                        : (double?)null;
+                    var netLsassUs = result.Rps > 0
+                        ? ls.NetBusyCores / result.Rps * 1_000_000.0
+                        : (double?)null;
+                    var sumUs = proxyUs is { } p && netLsassUs is { } n ? p + n : (double?)null;
+                    resourceHint += string.Create(CultureInfo.InvariantCulture,
+                        $" proxy_cpu_us={proxyUs:F2} net_lsass_cpu_us={netLsassUs:F2} sum_cpu_us={sumUs:F2}");
                 }
                 ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
                     $"    rps={result.Rps:F0} err%={result.ErrorRatePercent:F3} p50={result.P50Ms:F1}ms p99={result.P99Ms:F1}ms max={result.MaxMs:F1}ms ver={result.NegotiatedVersionHint} slo={(meetsSlo ? "PASS" : "FAIL")}{resourceHint}"));

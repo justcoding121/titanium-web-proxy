@@ -15,6 +15,8 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </summary>
 internal sealed class NginxHost : IDisposable
 {
+    internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+
     private readonly Process process;
     private readonly string prefixDir;
 
@@ -328,6 +330,8 @@ internal sealed class NginxHost : IDisposable
             worker_connections 4096;
         }
         http {
+            ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+            proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
             access_log off;
             sendfile on;
             keepalive_timeout 65;
@@ -365,6 +369,8 @@ internal sealed class NginxHost : IDisposable
             worker_connections 4096;
         }
         http {
+            ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+            proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
             access_log off;
             sendfile on;
             keepalive_timeout 65;
@@ -403,6 +409,8 @@ internal sealed class NginxHost : IDisposable
             worker_connections 4096;
         }
         http {
+            ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+            proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
             access_log off;
             sendfile on;
             keepalive_timeout 65;
@@ -447,6 +455,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -516,6 +526,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -570,6 +582,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -620,6 +634,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -711,6 +727,8 @@ internal sealed class NginxHost : IDisposable
                 worker_connections 4096;
             }
             http {
+                ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                 access_log off;
                 sendfile on;
                 keepalive_timeout 65;
@@ -755,6 +773,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -806,6 +826,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;
@@ -850,6 +872,8 @@ internal sealed class NginxHost : IDisposable
                     worker_connections 4096;
                 }
                 http {
+                    ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
+                    proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256;
                     access_log off;
                     sendfile on;
                     keepalive_timeout 65;

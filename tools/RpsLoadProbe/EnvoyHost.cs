@@ -36,6 +36,12 @@ internal sealed class EnvoyHost : IDisposable
     internal static string UpstreamTlsMinimumVersion =>
         TitaniumCliHost.OriginIsTls12Only ? "TLSv1_2" : "TLSv1_3";
 
+    internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+
+    /// <summary>Pin TLS 1.3 to AES-128-GCM like Titanium; keep a TLS 1.2 AES-128 fallback for macOS origins.</summary>
+    internal static string Tls13CipherList =>
+        $"\"{Tls13CipherSuite}\", \"ECDHE-RSA-AES128-GCM-SHA256\", \"ECDHE-ECDSA-AES128-GCM-SHA256\"";
+
     private EnvoyHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {
         this.process = process;
@@ -312,6 +318,7 @@ internal sealed class EnvoyHost : IDisposable
                 W(12, "tls_params:");
                 W(14, "tls_minimum_protocol_version: TLSv1_3");
                 W(14, "tls_maximum_protocol_version: TLSv1_3");
+                W(14, $"cipher_suites: [{Tls13CipherList}]");
                 W(12, "tls_certificates:");
                 W(12, "- certificate_chain:");
                 W(16, $"filename: \"{certPath}\"");
@@ -353,6 +360,7 @@ internal sealed class EnvoyHost : IDisposable
             W(14, "tls_params:");
             W(16, "tls_minimum_protocol_version: TLSv1_3");
             W(16, "tls_maximum_protocol_version: TLSv1_3");
+            W(16, $"cipher_suites: [{Tls13CipherList}]");
             W(14, "alpn_protocols: [\"h3\"]");
             W(14, "tls_certificates:");
             W(14, "- certificate_chain:");
@@ -493,6 +501,7 @@ internal sealed class EnvoyHost : IDisposable
             // TitaniumCliHost.OriginSslProtocol) and a 1.3-only upstream minimum fails the handshake.
             W(12, $"tls_minimum_protocol_version: {UpstreamTlsMinimumVersion}");
             W(12, "tls_maximum_protocol_version: TLSv1_3");
+            W(12, $"cipher_suites: [{Tls13CipherList}]");
             if (alpn is { Length: > 0 })
                 W(10, $"alpn_protocols: [{string.Join(", ", alpn.Select(a => $"\"{a}\""))}]");
             W(10, "validation_context:");
@@ -517,6 +526,7 @@ internal sealed class EnvoyHost : IDisposable
             W(12, "tls_params:");
             W(14, "tls_minimum_protocol_version: TLSv1_3");
             W(14, "tls_maximum_protocol_version: TLSv1_3");
+            W(14, $"cipher_suites: [{Tls13CipherList}]");
             W(12, "alpn_protocols: [\"h3\"]");
             W(12, "validation_context:");
             W(14, "trust_chain_verification: ACCEPT_UNTRUSTED");

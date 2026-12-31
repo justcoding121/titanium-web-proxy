@@ -39,6 +39,7 @@ internal static class SelfTest
             CheckWindowCpuDelta(failures);
             CheckLossyTeardownKeepsTheResponse(failures);
             CheckFipsModeParsingAndPolicy(failures);
+            CheckPeerTlsPinAndLsassFields(failures);
         }
         catch (Exception ex)
         {
@@ -261,6 +262,43 @@ internal static class SelfTest
             !(FipsModeOption.ForcesManagedStack(FipsMode.Fips) && FipsModeOption.ForcesPlatformStack(FipsMode.Fips))
             && !(FipsModeOption.ForcesManagedStack(FipsMode.StrictFips) && FipsModeOption.ForcesPlatformStack(FipsMode.StrictFips)),
             failures);
+    }
+
+    /// <summary>
+    /// Peers must pin TLS 1.3 to <c>TLS_AES_128_GCM_SHA256</c> like Titanium, and the CSV must carry
+    /// the Windows net lsass CPU fields (proxy CPU, net lsass CPU, and their sum) on every run.
+    /// </summary>
+    private static void CheckPeerTlsPinAndLsassFields(List<string> failures)
+    {
+        Check("HAProxy defaults pin TLS 1.3 AES-128-GCM on bind and server",
+            HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256")
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphersuites TLS_AES_128_GCM_SHA256"),
+            failures);
+        Check("Envoy TLS params pin AES-128-GCM",
+            EnvoyHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && EnvoyHost.Tls13CipherList.Contains("TLS_AES_128_GCM_SHA256"), failures);
+        Check("nginx TLS pin directive names AES-128-GCM",
+            NginxHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256", failures);
+
+        Check("CSV header carries proxy, net lsass and sum CPU columns",
+            CsvWriter.Header.Contains("proxy_cpu_us")
+            && CsvWriter.Header.Contains("net_lsass_cpu_us")
+            && CsvWriter.Header.Contains("proxy_plus_net_lsass_cpu_us"), failures);
+
+        var before = new LsassRawSample(CpuTime100ns: 10_000_000, Timestamp100ns: 1_000_000_000);
+        var after = new LsassRawSample(CpuTime100ns: 2_010_000_000, Timestamp100ns: 3_000_000_000);
+        var net = LsassCpuSampler.FromWindow(before, after, baselineBusyCores: 0.1);
+        Check("net lsass CPU subtracts the idle baseline",
+            net is { } sample && Math.Abs(sample.NetBusyCores - 0.9) < 0.0001, failures);
+        Check("net lsass CPU clamps at zero when below baseline",
+            LsassCpuSampler.FromWindow(before, after, baselineBusyCores: 2.0) is { } clamped
+            && clamped.NetBusyCores == 0, failures);
+        Check("lsass sampler is Windows-only",
+            (LsassCpuSampler.TryCreate() is null) != OperatingSystem.IsWindows(), failures);
+        Check("peer comparison mode detection covers native peer wires",
+            RampOrchestrator.IsPeerComparisonMode(ProbeMode.CompareProduct)
+            && RampOrchestrator.IsPeerComparisonMode(ProbeMode.HaproxyReverseHttp1Tls)
+            && !RampOrchestrator.IsPeerComparisonMode(ProbeMode.ReverseHttp1), failures);
     }
 
     /// <summary>
