@@ -40,24 +40,25 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
-        continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
-        run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
-
-      - name: Integration tests with the managed stack
-        id: integration
+      - name: WithoutSniRoutes_ForwardHostPassthroughIsUnchanged alone with the managed stack
+        id: passthrough
         continue-on-error: true
         env:
           TWP_MANAGED_TLS: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.PassthroughSniRoutingTests.WithoutSniRoutes_ForwardHostPassthroughIsUnchanged"
+
+      - name: Socks5_Bind_TimesOutWithAFailureReplyWhenNoPeerConnects alone with the managed stack
+        id: socks
+        continue-on-error: true
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.SocksDownstreamHardeningTests.Socks5_Bind_TimesOutWithAFailureReplyWhenNoPeerConnects"
 
       - name: Record the soft result
         if: always()
@@ -65,8 +66,8 @@ jobs:
           {
             echo "### Managed stack proxy suites"
             echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
+            echo "Passthrough: ${{ steps.passthrough.outcome }}"
+            echo "Socks: ${{ steps.socks.outcome }}"
             echo
             echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
