@@ -53,6 +53,50 @@ internal sealed class H2H1InlineShard : IDisposable
         internal H2H1InlineOriginTlsDialResult Result { get; }
     }
 
+    private sealed class TrackedOriginDialOps : IH2H1InlineOriginDialOps
+    {
+        private readonly H2H1InlineShard shard;
+        private readonly Slot slot;
+        private readonly IH2H1InlineOriginDialOps inner;
+
+        internal TrackedOriginDialOps(H2H1InlineShard shard, Slot slot, IH2H1InlineOriginDialOps inner)
+        {
+            this.shard = shard;
+            this.slot = slot;
+            this.inner = inner;
+        }
+
+        public int CreateSocket()
+        {
+            var descriptor = inner.CreateSocket();
+            if (descriptor >= 0)
+                shard.TrackDialCreated(slot, descriptor);
+            return descriptor;
+        }
+
+        public bool SetNonBlocking(int descriptor) => inner.SetNonBlocking(descriptor);
+
+        public int Connect(int descriptor, ReadOnlySpan<byte> address, out int error) =>
+            inner.Connect(descriptor, address, out error);
+
+        public bool ArmWrite(int descriptor)
+        {
+            var armed = inner.ArmWrite(descriptor);
+            if (armed)
+                shard.TrackDialArmed(slot, descriptor);
+            return armed;
+        }
+
+        public bool TryGetSocketError(int descriptor, out int error) =>
+            inner.TryGetSocketError(descriptor, out error);
+
+        public void Close(int descriptor)
+        {
+            shard.UntrackDescriptor(slot, descriptor);
+            inner.Close(descriptor);
+        }
+    }
+
     private readonly IH2H1InlineShardOps ops;
     private readonly byte[] originAddress;
     private readonly Func<int, H1InlineTlsHandoff, IH2H1InlineDownstreamLeg>? downstreamLegFactory;
@@ -207,17 +251,14 @@ internal sealed class H2H1InlineShard : IDisposable
                 ? downstreamLegFactory(clientDescriptor, handoff)
                 : new H2H1InlineClientTlsLeg(clientDescriptor, handoff, ops);
 
-            var dialOps = dialOpsOverride ?? new H2H1InlineLinuxOriginDialOps(fd =>
-            {
-                slot.Dials.Add(fd);
-                byDescriptor[fd] = slot;
-                if (ops.Register(fd, LinuxEpollNative.EpollOut))
-                    slot.Registered.Add(fd);
-                return true;
-            });
+            var dialOpsInner = dialOpsOverride
+                ?? new H2H1InlineLinuxOriginDialOps(fd => ops.Register(fd, LinuxEpollNative.EpollOut));
+            var dialOps = new TrackedOriginDialOps(this, slot, dialOpsInner);
 
             IH2H1InlineOriginLeg CreateOrigin(int descriptor)
             {
+                if (byDescriptor.TryGetValue(descriptor, out var mapped) && !ReferenceEquals(mapped, slot))
+                    DetachStaleDescriptorOwner(descriptor);
                 slot.Dials.Remove(descriptor);
                 slot.Origins.Add(descriptor);
                 byDescriptor[descriptor] = slot;
@@ -231,6 +272,8 @@ internal sealed class H2H1InlineShard : IDisposable
                 {
                     if (OperatingSystem.IsLinux())
                         H1InlineNative.PrepareDescriptor(descriptor);
+                    DetachStaleDescriptorOwner(descriptor);
+                    slot.Dials.Remove(descriptor);
                     slot.Origins.Add(descriptor);
                     byDescriptor[descriptor] = slot;
                     return new H2H1InlineOriginTlsLeg(descriptor, handoff, ops);
@@ -521,7 +564,12 @@ internal sealed class H2H1InlineShard : IDisposable
             var interest = originInterestScratch[i];
             var descriptor = interest.Descriptor;
             slot.Dials.Remove(descriptor);
-            slot.Origins.Add(descriptor);
+            if (!slot.Origins.Contains(descriptor))
+            {
+                DetachStaleDescriptorOwner(descriptor);
+                slot.Origins.Add(descriptor);
+            }
+
             byDescriptor[descriptor] = slot;
 
             uint events = 0;
@@ -546,6 +594,13 @@ internal sealed class H2H1InlineShard : IDisposable
             var descriptor = dialScratch[i];
             if (slot.Origins.Contains(descriptor))
                 continue;
+            if (!slot.Dials.Contains(descriptor)
+                && byDescriptor.TryGetValue(descriptor, out var mapped)
+                && !ReferenceEquals(mapped, slot))
+            {
+                DetachStaleDescriptorOwner(descriptor);
+            }
+
             slot.Dials.Add(descriptor);
             byDescriptor[descriptor] = slot;
         }
@@ -594,10 +649,47 @@ internal sealed class H2H1InlineShard : IDisposable
     {
         slot.Origins.Remove(descriptor);
         slot.Dials.Remove(descriptor);
+        if (byDescriptor.TryGetValue(descriptor, out var mapped))
+        {
+            if (!ReferenceEquals(mapped, slot))
+            {
+                slot.Registered.Remove(descriptor);
+                return;
+            }
+
+            byDescriptor.Remove(descriptor);
+        }
+
         if (slot.Registered.Remove(descriptor))
             ops.Remove(descriptor);
-        if (byDescriptor.TryGetValue(descriptor, out var mapped) && ReferenceEquals(mapped, slot))
-            byDescriptor.Remove(descriptor);
+    }
+
+    private void TrackDialCreated(Slot slot, int descriptor)
+    {
+        DetachStaleDescriptorOwner(descriptor);
+        slot.Dials.Add(descriptor);
+        byDescriptor[descriptor] = slot;
+    }
+
+    private void TrackDialArmed(Slot slot, int descriptor)
+    {
+        if (!byDescriptor.TryGetValue(descriptor, out var mapped) || !ReferenceEquals(mapped, slot))
+            TrackDialCreated(slot, descriptor);
+        else
+            slot.Dials.Add(descriptor);
+
+        slot.Registered.Add(descriptor);
+    }
+
+    private void DetachStaleDescriptorOwner(int descriptor)
+    {
+        if (!byDescriptor.TryGetValue(descriptor, out var previous))
+            return;
+
+        previous.Origins.Remove(descriptor);
+        previous.Dials.Remove(descriptor);
+        previous.Registered.Remove(descriptor);
+        byDescriptor.Remove(descriptor);
     }
 
     private static uint ToEvents(H2H1InlineInterest bits, H2H1InlineInterest readBit, H2H1InlineInterest writeBit)

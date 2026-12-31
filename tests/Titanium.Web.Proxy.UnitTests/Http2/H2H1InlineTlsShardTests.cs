@@ -268,6 +268,107 @@ public class H2H1InlineTlsShardTests
         }
     }
 
+    private sealed class ReusingFdDialOps : IH2H1InlineOriginDialOps
+    {
+        private readonly FakeShardOps shardOps;
+        private readonly HashSet<int> open = new();
+        private readonly int immediateCount;
+        private int created;
+
+        internal ReusingFdDialOps(FakeShardOps shardOps, int immediateCount)
+        {
+            this.shardOps = shardOps;
+            this.immediateCount = immediateCount;
+        }
+
+        internal int LastDescriptor { get; private set; } = -1;
+
+        internal bool InFlight { get; private set; }
+
+        public int CreateSocket()
+        {
+            var fd = 100;
+            while (open.Contains(fd))
+                fd++;
+            open.Add(fd);
+            LastDescriptor = fd;
+            InFlight = ++created > immediateCount;
+            return fd;
+        }
+
+        public bool SetNonBlocking(int descriptor) => true;
+
+        public int Connect(int descriptor, ReadOnlySpan<byte> address, out int error)
+        {
+            error = InFlight ? H1InlineNative.EinProgress : 0;
+            return InFlight ? -1 : 0;
+        }
+
+        public bool ArmWrite(int descriptor) => shardOps.Register(descriptor, LinuxEpollNative.EpollOut);
+
+        public bool TryGetSocketError(int descriptor, out int error)
+        {
+            error = 0;
+            return true;
+        }
+
+        public void Close(int descriptor) => open.Remove(descriptor);
+    }
+
+    private sealed class FdOriginLeg : IH2H1InlineOriginLeg
+    {
+        private readonly FakeOriginLeg inner = new();
+        private readonly ReusingFdDialOps dialOps;
+        private readonly int descriptor;
+
+        internal FdOriginLeg(ReusingFdDialOps dialOps, int descriptor)
+        {
+            this.dialOps = dialOps;
+            this.descriptor = descriptor;
+        }
+
+        internal string WrittenText => inner.WrittenText;
+
+        internal void QueueResponse(string text) => inner.QueueResponse(text);
+
+        public H2H1InlineIoStatus Write(ReadOnlySpan<byte> source, out int written) => inner.Write(source, out written);
+
+        public H2H1InlineIoStatus Read(Span<byte> destination, out int read) => inner.Read(destination, out read);
+
+        public void Close()
+        {
+            inner.Close();
+            dialOps.Close(descriptor);
+        }
+    }
+
+    [TestMethod]
+    public void ReusedOriginFd_OldSlotUntrackRemovesNewDialEpollRegistration()
+    {
+        using var pairA = new TlsPair();
+        using var pairB = new TlsPair();
+        var ops = new FakeShardOps();
+        var legends = new Dictionary<int, FdOriginLeg>();
+        var dialOps = new ReusingFdDialOps(ops, immediateCount: 128);
+        using var shard = new H2H1InlineShard(ops, OriginAddress,
+            originLegFactory: descriptor => legends[descriptor] = new FdOriginLeg(dialOps, descriptor),
+            dialOps: dialOps, connectTimeoutMilliseconds: 5_000, nowMilliseconds: () => 1_000);
+
+        var many = ClientRequests(Enumerable.Range(0, 128).Select(i => (2 * i + 1, "/s" + i)).ToArray());
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pairA, many)), "128 streams must be admitted.");
+        Assert.IsTrue(shard.OfferTls(10, Handoff(pairB, ClientGet("/wait"))), "Waiter connection must be admitted.");
+        Assert.AreEqual(128, legends.Count, "All 128 origins must be live.");
+        Assert.IsTrue(legends.ContainsKey(100), "First origin must own fd 100.");
+
+        legends[100].QueueResponse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        shard.Dispatch(100, read: true, write: false);
+
+        var reused = dialOps.LastDescriptor;
+        Console.WriteLine($"fd={reused} inFlight={dialOps.InFlight} reuse={reused == 100} opsRegistered={ops.Registered.Contains(reused)} events={(ops.Events.TryGetValue(reused, out var ev) ? ev : 0)} removed=[{string.Join(",", ops.Removed)}] closed=[{string.Join(",", ops.Closed)}]");
+        Assert.IsTrue(dialOps.InFlight && reused == 100, "The waiter's dial must reuse the just-closed origin fd 100.");
+        Assert.IsTrue(ops.Registered.Contains(reused), "Reused fd lost its epoll registration after the old slot untracked raw fd 100.");
+    }
+
     private sealed class RecordingHeaderListener : IHeaderListener
     {
         internal List<(string Name, string Value)> Headers { get; } = new();
