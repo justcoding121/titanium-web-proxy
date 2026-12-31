@@ -2963,7 +2963,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     How the response body is delimited.
     ///     <para>
-    ///         204 and 304 are bodiless by definition (RFC 9110 Â§6.4.1): no Content-Length and no chunked framing
+    ///         204 and 304 are bodiless by definition (RFC 9110 §6.4.1): no Content-Length and no chunked framing
     ///         follows, so treating a missing length as "until close" would park the client until the origin happened
     ///         to hang up. The same applies to a response to a HEAD request, which never carries a body regardless of
     ///         what its Content-Length advertises.
@@ -3037,7 +3037,7 @@ internal sealed class H1InlineConnection
     /// <summary>
     ///     Sends the final response head and any body bytes that arrived with it, forcing
     ///     <c>Connection: close</c> when the client asked to close so the hop-by-hop framing matches the close that
-    ///     follows the response (RFC 9112 Â§9.6).
+    ///     follows the response (RFC 9112 §9.6).
     /// </summary>
     private void SendResponseHeadAndBody(int offset, in H1FlatResponseHead head, int bodyLength)
     {
