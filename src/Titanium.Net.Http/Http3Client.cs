@@ -984,33 +984,70 @@ internal static class Http3Client
 
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            ReadCoreAsync(buffer, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_dataRemaining > 0)
+            {
+                return ReadDataAsync(buffer, cancellationToken);
+            }
 
-        private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+            if (_finished != 0)
+            {
+                return new ValueTask<int>(0);
+            }
+
+            return ReadFramesAsync(buffer, cancellationToken);
+        }
+
+        private ValueTask<int> ReadDataAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (buffer.IsEmpty)
+            {
+                return new ValueTask<int>(0);
+            }
+
+            int count = (int)Math.Min(buffer.Length, _dataRemaining);
+            ValueTask<int> pending = _stream.ReadCore(buffer, count, cancellationToken);
+            if (pending.IsCompletedSuccessfully)
+            {
+                int read = pending.Result;
+                if (read == 0)
+                {
+                    return ValueTask.FromException<int>(new HttpRequestException(EarlyFrameEndMessage));
+                }
+
+                _dataRemaining -= read;
+                return new ValueTask<int>(read);
+            }
+
+            return FinishDataReadAsync(pending, cancellationToken);
+        }
+
+        private async ValueTask<int> FinishDataReadAsync(ValueTask<int> pending, CancellationToken cancellationToken)
+        {
+            try
+            {
+                int read = await pending.ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new HttpRequestException(EarlyFrameEndMessage);
+                }
+
+                _dataRemaining -= read;
+                return read;
+            }
+            catch (OperationCanceledException exception) when (exception is not TaskCanceledException)
+            {
+                throw new TaskCanceledException("The HTTP/3 body read was cancelled.", exception, cancellationToken);
+            }
+        }
+
+        private async ValueTask<int> ReadFramesAsync(Memory<byte> buffer, CancellationToken cancellationToken)
         {
             try
             {
                 while (true)
                 {
-                    if (_dataRemaining > 0)
-                    {
-                        if (buffer.IsEmpty)
-                        {
-                            return 0;
-                        }
-
-                        int count = (int)Math.Min(buffer.Length, _dataRemaining);
-                        int read = await _stream.ReadAsync(buffer[..count], cancellationToken).ConfigureAwait(false);
-                        if (read == 0)
-                        {
-                throw new HttpRequestException(EarlyFrameEndMessage);
-                        }
-
-                        _dataRemaining -= read;
-                        return read;
-                    }
-
                     if (_finished != 0)
                     {
                         return 0;
@@ -1044,7 +1081,12 @@ internal static class Http3Client
                     if (header.Value.Type == Http3FrameType.Data)
                     {
                         _dataRemaining = (long)EnsureFrameLength(header.Value.Length);
-                        continue;
+                        if (_dataRemaining == 0)
+                        {
+                            continue;
+                        }
+
+                        return await ReadDataAsync(buffer, cancellationToken).ConfigureAwait(false);
                     }
 
                     await SkipPayloadAsync(_stream, header.Value.Length, cancellationToken).ConfigureAwait(false);

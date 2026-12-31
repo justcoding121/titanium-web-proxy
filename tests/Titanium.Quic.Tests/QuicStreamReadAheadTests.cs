@@ -458,6 +458,48 @@ public sealed class QuicStreamReadAheadTests
         return buffer;
     }
 
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task ACountedReadStopsAtTheCountAndLeavesTheTailUntouched()
+    {
+        byte[] payload = Pattern(1536);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var pair = await Pair.OpenAsync(cancel.Token);
+
+        ManagedQuicStream outbound = await pair.Client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancel.Token);
+        ManagedQuicStream inbound = await OpenEchoStart(pair.Server, outbound, cancel.Token);
+        await outbound.WriteAsync(payload, completeWrites: true, cancel.Token);
+
+        byte[] buffer = new byte[payload.Length + 64];
+        Array.Fill(buffer, (byte)0xA5);
+        int first = await inbound.ReadCore(buffer, 700, cancel.Token);
+        Assert.IsTrue(first > 0 && first <= 700, "counted read returned " + first);
+        CollectionAssert.AreEqual(payload.AsSpan(0, first).ToArray(), buffer.AsSpan(0, first).ToArray());
+        for (int i = first; i < buffer.Length; i++)
+        {
+            Assert.AreEqual((byte)0xA5, buffer[i], "tail byte " + i);
+        }
+
+        int filled = first;
+        while (filled < payload.Length)
+        {
+            Memory<byte> destination = buffer.AsMemory(filled, payload.Length - filled);
+            int count = await inbound.ReadCore(destination, destination.Length, cancel.Token);
+            Assert.AreNotEqual(0, count, "ended at " + filled);
+            filled += count;
+        }
+
+        CollectionAssert.AreEqual(payload, buffer.AsSpan(0, payload.Length).ToArray());
+        for (int i = payload.Length; i < buffer.Length; i++)
+        {
+            Assert.AreEqual((byte)0xA5, buffer[i], "tail byte " + i);
+        }
+
+        Assert.AreEqual(0, await inbound.ReadCore(buffer, 1, cancel.Token));
+        await inbound.DisposeAsync();
+        await outbound.DisposeAsync();
+    }
+
     private static async Task<byte[]> ReadOneByteAtATime(ManagedQuicConnection server, int length, CancellationToken cancellationToken)
     {
         ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancellationToken);

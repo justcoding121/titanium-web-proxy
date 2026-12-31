@@ -463,8 +463,21 @@ public sealed class ManagedQuicStream : Stream
         ReadCore(buffer, cancellationToken);
 
     /// <summary>Direct read that stays off the <see cref="Stream"/> dispatch stub.</summary>
-    internal ValueTask<int> ReadCore(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    internal ValueTask<int> ReadCore(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        ReadCore(buffer, buffer.Length, cancellationToken);
+
+    /// <summary>
+    /// Direct read of at most <paramref name="count"/> bytes into the start of <paramref name="buffer"/> without
+    /// slicing the destination descriptor. The HTTP/3 body pump uses this so a chunked DATA read does not copy a
+    /// sliced <see cref="Memory{T}"/> value on every chunk.
+    /// </summary>
+    internal ValueTask<int> ReadCore(Memory<byte> buffer, int count, CancellationToken cancellationToken = default)
     {
+        if ((uint)count > (uint)buffer.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+
 #if QUIC_TRACE
         QuicTrace.Record(QuicTrace.TraceKind.ReadEnter, _session.LocalEndPoint.Port, 0);
 #endif
@@ -476,7 +489,7 @@ public sealed class ManagedQuicStream : Stream
         // Not an async method: a read that has to wait would box an async state machine each time (about 1 KB per 64 KiB transfer).
         // The read is a reusable operation that parks itself on the stream and finishes its own loop when the stream is notified.
         ReadOp operation = Interlocked.Exchange(ref _spare, null) ?? new ReadOp(this);
-        return operation.Start(buffer, cancellationToken);
+        return operation.Start(buffer, count, cancellationToken);
     }
 
     /// <summary>Writes bytes on this stream.</summary>
@@ -955,7 +968,7 @@ public sealed class ManagedQuicStream : Stream
     private bool CanPrePullLocked() =>
         _readAhead is null && _parkedMore is null && _pulling == 0
         && Volatile.Read(ref _readAborted) == 0 && !_disposed && Volatile.Read(ref _connClosed) == 0
-        && (_parked is not null ? _parked.Destination.Length < ReadAheadBytes : _sawSmallRead);
+        && (_parked is not null ? _parked.DestinationLength < ReadAheadBytes : _sawSmallRead);
 
     // True only under _readGate. A bulk handoff copies into the parked destination and never rents a slab.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -963,7 +976,7 @@ public sealed class ManagedQuicStream : Stream
         _parked is not null && _parkedMore is null && _readAhead is null && _pulling == 0
         && Volatile.Read(ref _readAborted) == 0 && !_disposed && Volatile.Read(ref _connClosed) == 0
         && !_parked.Token.IsCancellationRequested
-        && _parked.Destination.Length >= ReadAheadBytes;
+        && _parked.DestinationLength >= ReadAheadBytes;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void UpdateCanPrePullLocked()
@@ -1232,7 +1245,7 @@ public sealed class ManagedQuicStream : Stream
             }
 
             int available = _session.AvailableDeliveredHeld((ulong)Id, _offset);
-            return available >= _parked!.Destination.Length;
+            return available >= _parked!.DestinationLength;
         }
     }
 
@@ -1291,7 +1304,7 @@ public sealed class ManagedQuicStream : Stream
         }
 
         parked = _parked!;
-        Span<byte> destination = parked.Destination.Span;
+        Span<byte> destination = parked.DestinationSpan;
         long offset = _offset;
         ulong streamId = (ulong)Id;
         count = _session.CopyDeliveredHeld(streamId, offset, destination);
@@ -2409,6 +2422,8 @@ public sealed class ManagedQuicStream : Stream
 
         private Memory<byte> _buffer;
 
+        private int _bufferLength;
+
         private bool _inlineContinuation;
 
         private CancellationTokenRegistration _registration;
@@ -2422,7 +2437,9 @@ public sealed class ManagedQuicStream : Stream
 
         internal CancellationToken Token { get; private set; }
 
-        internal Memory<byte> Destination => _buffer;
+        internal int DestinationLength => _bufferLength;
+
+        internal Span<byte> DestinationSpan => _buffer.Span[.._bufferLength];
 
         private Exception? _deliveryError;
 
@@ -2446,9 +2463,10 @@ public sealed class ManagedQuicStream : Stream
 
         internal void FailFromDelivery(Exception error) => Finish(0, error);
 
-        internal ValueTask<int> Start(Memory<byte> buffer, CancellationToken token)
+        internal ValueTask<int> Start(Memory<byte> buffer, int length, CancellationToken token)
         {
             _buffer = buffer;
+            _bufferLength = length;
             Token = token;
             // An opted-in stream (the H3 relay body pump) runs its continuation inline regardless of the
             // destination size: the chunked pump's read destination can be smaller than a read-ahead slab.
@@ -2599,7 +2617,7 @@ public sealed class ManagedQuicStream : Stream
                 return StepGate.Done;
             }
 
-            if (_buffer.IsEmpty)
+            if (_bufferLength == 0)
             {
                 // Nothing was asked for, so nothing can be delivered and nothing may park: a stream that never sends
                 // again would hold this read forever for zero bytes.
@@ -2611,7 +2629,7 @@ public sealed class ManagedQuicStream : Stream
             // taking the connection gate. When the slab is empty and the core ring was already drained at this
             // generation, the read parks directly without taking the connection gate.
             if (owner.TryServeFromReadAhead(
-                _buffer.Span, owner._session.FastClosed, out int buffered, out _, out generation, out bool willPark))
+                _buffer.Span[.._bufferLength], owner._session.FastClosed, out int buffered, out _, out generation, out bool willPark))
             {
                 if (buffered > 0)
                 {
@@ -2659,7 +2677,7 @@ public sealed class ManagedQuicStream : Stream
             result = 0;
             error = null;
             ManagedQuicStream owner = _owner;
-            Span<byte> destination = _buffer.Span;
+            Span<byte> destination = _buffer.Span[.._bufferLength];
             if (destination.Length >= ReadAheadBytes)
             {
                 return PullWide(owner, destination, generation, out result, out error);

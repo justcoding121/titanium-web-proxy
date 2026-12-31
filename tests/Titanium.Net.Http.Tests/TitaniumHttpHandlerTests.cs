@@ -4033,6 +4033,74 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http3MultiDataFrameBodyLeavesTheCallerTailUntouched()
+    {
+        byte[] download = Pattern(4096 + 13);
+        using X509Certificate2 certificate = CreateHttp3Certificate();
+        await using ManagedQuicListener listener = await ManagedQuicListener.ListenAsync(new ManagedQuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            AllowManagedStackUnderFips = true,
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new ManagedQuicServerConnectionOptions
+            {
+                AllowManagedStackUnderFips = true,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ApplicationProtocols = new List<SslApplicationProtocol> { new("h3") },
+                },
+            }),
+        });
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        Task<ManagedQuicConnection> accepted = listener.AcceptConnectionAsync(cancel.Token).AsTask();
+        using TitaniumHttpHandler handler = Handler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+        using HttpRequestMessage request = Request("https://127.0.0.1:" + listener.LocalEndPoint.Port.ToString(CultureInfo.InvariantCulture) + "/multi");
+        Task<HttpResponseMessage> pending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
+        ManagedQuicConnection server = await accepted;
+        ManagedQuicStream inbound = await server.AcceptInboundStreamAsync(cancel.Token);
+        while (await ReadFrameAsync(inbound, cancel.Token) is not null)
+        {
+        }
+
+        byte[] block = QpackEncoder.Encode([(":status", "200")]);
+        await WriteFrameAsync(inbound, Http3FrameType.Headers, block, cancel.Token);
+        for (int offset = 0; offset < download.Length; offset += 1024)
+        {
+            int length = Math.Min(1024, download.Length - offset);
+            await WriteFrameAsync(inbound, Http3FrameType.Data, download.AsSpan(offset, length).ToArray(), cancel.Token);
+        }
+
+        await inbound.CompleteWritesAsync(cancel.Token);
+        using HttpResponseMessage response = await pending.WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        await using Stream body = await response.Content.ReadAsStreamAsync(cancel.Token);
+        byte[] buffer = new byte[download.Length + 128];
+        Array.Fill(buffer, (byte)0x5A);
+        int filled = 0;
+        while (true)
+        {
+            int count = await body.ReadAsync(buffer.AsMemory(filled, download.Length - filled), cancel.Token);
+            if (count == 0)
+            {
+                break;
+            }
+
+            filled += count;
+        }
+
+        Assert.AreEqual(download.Length, filled);
+        CollectionAssert.AreEqual(download, buffer.AsSpan(0, download.Length).ToArray());
+        for (int i = download.Length; i < buffer.Length; i++)
+        {
+            Assert.AreEqual((byte)0x5A, buffer[i], "tail byte " + i);
+        }
+
+        await server.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http3LargeRequestHeaderUsesTheSeparateHeaderWritePath()
     {
         using X509Certificate2 certificate = CreateHttp3Certificate();
