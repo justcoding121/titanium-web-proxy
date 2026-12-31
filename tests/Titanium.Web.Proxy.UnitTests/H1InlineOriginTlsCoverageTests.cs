@@ -1799,10 +1799,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -1863,10 +1864,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -2620,10 +2622,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -2693,10 +2696,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -2767,10 +2771,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
