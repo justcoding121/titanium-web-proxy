@@ -179,6 +179,9 @@ public sealed class Http2OutboundCoalescingTests
             Assert.AreEqual(0, stream.FlushCount);
 
             Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(2, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+            Assert.IsTrue(context.RunNext());
             byte[][] writes = stream.Writes;
             Assert.AreEqual(2, writes.Length);
             CollectionAssert.AreEqual(
@@ -188,6 +191,125 @@ public sealed class Http2OutboundCoalescingTests
         }
         finally
         {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundConcurrentHeadersCoalesceAcrossDeferralWindow()
+    {
+        ManualSynchronizationContext context = new();
+        SynchronizationContext? previous = SynchronizationContext.Current;
+        RecordingDuplexStream stream = new();
+        SynchronizationContext.SetSynchronizationContext(context);
+        Http2Connection? connection = null;
+        int reservations = 0;
+        try
+        {
+            connection = new Http2Connection(stream, static () => { });
+            using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(connection.TryAcquireStream());
+            reservations++;
+            Assert.IsTrue(connection.TryAcquireStream());
+            reservations++;
+            byte[] firstPayload = [1, 2, 3];
+            byte[] secondPayload = [4, 5, 6, 7];
+            byte[] thirdPayload = [8, 9];
+
+            Task first = connection.WriteFrameAsync(
+                HeadersFrame, EndHeadersFlag, 1, firstPayload, cancel.Token);
+            await first.ConfigureAwait(false);
+            Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(1, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            Task second = connection.WriteFrameAsync(
+                HeadersFrame, EndHeadersFlag, 3, secondPayload, cancel.Token);
+            await second.ConfigureAwait(false);
+            Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(2, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            Task third = connection.WriteFrameAsync(
+                HeadersFrame, EndHeadersFlag, 5, thirdPayload, cancel.Token);
+            await third.ConfigureAwait(false);
+            Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(3, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            int pump = 0;
+            while (stream.FlushCount == 0 && pump++ < 64)
+            {
+                Assert.IsTrue(context.RunNext());
+            }
+
+            byte[][] writes = stream.Writes;
+            Assert.AreEqual(3, writes.Length);
+            CollectionAssert.AreEqual(Frame(HeadersFrame, EndHeadersFlag, 1, firstPayload), writes[0]);
+            CollectionAssert.AreEqual(Frame(HeadersFrame, EndHeadersFlag, 3, secondPayload), writes[1]);
+            CollectionAssert.AreEqual(Frame(HeadersFrame, EndHeadersFlag, 5, thirdPayload), writes[2]);
+            Assert.AreEqual(1, stream.FlushCount);
+        }
+        finally
+        {
+            if (connection is not null)
+            {
+                for (int i = 0; i < reservations; i++)
+                {
+                    connection.ReleaseReservation();
+                }
+
+                connection.Dispose();
+            }
+
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundLoneHeadersWriteFlushesAfterSingleDeferralYield()
+    {
+        ManualSynchronizationContext context = new();
+        SynchronizationContext? previous = SynchronizationContext.Current;
+        RecordingDuplexStream stream = new();
+        SynchronizationContext.SetSynchronizationContext(context);
+        Http2Connection? connection = null;
+        bool reserved = false;
+        try
+        {
+            connection = new Http2Connection(stream, static () => { });
+            using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+            reserved = connection.TryAcquireStream();
+            Assert.IsTrue(reserved);
+            byte[] payload = [1, 2, 3, 4, 5];
+
+            Task write = connection.WriteFrameAsync(
+                HeadersFrame, EndHeadersFlag, 1, payload, cancel.Token);
+            await write.ConfigureAwait(false);
+            Assert.IsTrue(context.RunNext());
+            Assert.AreEqual(1, stream.Writes.Length);
+            Assert.AreEqual(0, stream.FlushCount);
+
+            Assert.IsTrue(context.RunNext());
+            byte[][] writes = stream.Writes;
+            Assert.AreEqual(1, writes.Length);
+            CollectionAssert.AreEqual(Frame(HeadersFrame, EndHeadersFlag, 1, payload), writes[0]);
+            Assert.AreEqual(1, stream.FlushCount);
+        }
+        finally
+        {
+            if (connection is not null)
+            {
+                if (reserved)
+                {
+                    connection.ReleaseReservation();
+                }
+
+                connection.Dispose();
+            }
+
             SynchronizationContext.SetSynchronizationContext(previous);
         }
     }
