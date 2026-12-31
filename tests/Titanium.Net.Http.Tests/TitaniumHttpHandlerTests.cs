@@ -17057,6 +17057,104 @@ public sealed class TitaniumHttpHandlerTests
         return subject;
     }
 
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2GoAwayRetriesTraceWithContentOnAnotherConnection()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2GoAwayRejectAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            using HttpClient client = new(handler, disposeHandler: false);
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/trace";
+            using HttpRequestMessage request = new(HttpMethod.Trace, address)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                Content = new ByteArrayContent(new byte[] { 1, 2, 3 }),
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            Assert.AreEqual(2, response.Version.Major);
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2SendsDeflateAcceptEncodingHeaderForAutomaticDecompression()
+    {
+        await AssertHttp2AcceptEncodingAsync(DecompressionMethods.Deflate, "deflate");
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2SendsBrotliAcceptEncodingHeaderForAutomaticDecompression()
+    {
+        await AssertHttp2AcceptEncodingAsync(DecompressionMethods.Brotli, "br");
+    }
+
+    private static async Task AssertHttp2AcceptEncodingAsync(DecompressionMethods decompression, string expected)
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<byte[]> server = ServeHttp2CallerHeaderAsync(listener, certificate, release.Task, cancel.Token);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.AutomaticDecompression = decompression;
+            using HttpClient client = new(handler, disposeHandler: false);
+            using HttpRequestMessage request = new(HttpMethod.Get, "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/accept-encoding")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            };
+            using HttpResponseMessage response = await client.SendAsync(request, cancel.Token);
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+            release.TrySetResult();
+            byte[] headers = await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.AreEqual(expected, ReadHttp2HeaderValue(headers, "accept-encoding"));
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
     private static async Task<string> ServeHttp2TargetHostAsync(
         TcpListener listener,
         X509Certificate2 certificate,
@@ -17127,6 +17225,36 @@ public sealed class TitaniumHttpHandlerTests
         }
     }
 
+    private static async Task ServeHttp2GoAwayRejectAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            (SslStream origin, _, _) = await AcceptHttp2Async(listener, certificate, clients, streams, cancellationToken);
+            byte[] goAway = Http2GoAway(0);
+            await origin.WriteAsync(goAway, cancellationToken);
+            await origin.FlushAsync(cancellationToken);
+            await ServeOneHttp2OkAsync(listener, certificate, clients, streams, cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
     private static async Task ServeHttp2TwoConnectionsAsync(
         TcpListener listener,
         X509Certificate2 certificate,
