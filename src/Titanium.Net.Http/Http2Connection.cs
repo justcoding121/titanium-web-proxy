@@ -210,25 +210,22 @@ internal sealed class Http2Connection : IDisposable
         }
     }
 
-    internal bool TryAcquireStream(out int streamId)
+    internal bool TryAcquireStream()
     {
         lock (_sync)
         {
             if (IsClosed || IsRetired || _activeStreams >= MaxConcurrentStreams || _nextStreamId > int.MaxValue - 4)
             {
-                streamId = 0;
                 return false;
             }
 
-            streamId = _nextStreamId;
-            _nextStreamId += 2;
             _activeStreams++;
             Volatile.Write(ref _activeStreams, _activeStreams);
             return true;
         }
     }
 
-    internal void ReleaseReservation(int streamId)
+    internal void ReleaseReservation()
     {
         lock (_sync)
         {
@@ -253,36 +250,56 @@ internal sealed class Http2Connection : IDisposable
         _onStateChanged();
     }
 
-    internal Http2Stream CreateStream(int streamId, HttpRequestMessage request, DecompressionMethods decompression)
+    internal Http2Stream CreateStream(HttpRequestMessage request, DecompressionMethods decompression)
     {
         lock (_sync)
         {
-            Http2Stream stream = new(streamId, request, decompression)
+            return new Http2Stream(request, decompression)
             {
                 SendWindow = _peerInitialWindow,
             };
+        }
+    }
+
+    private int RegisterStream(Http2Stream stream)
+    {
+        lock (_sync)
+        {
+            if (_nextStreamId > int.MaxValue - 4)
+            {
+                throw new HttpRequestException(HttpRequestError.HttpProtocolError, "The HTTP/2 stream identifier space is exhausted.");
+            }
+
+            int streamId = _nextStreamId;
+            _nextStreamId += 2;
+            stream.Id = streamId;
+            stream.Registered = true;
             _streams[streamId] = stream;
-            return stream;
+            return streamId;
         }
     }
 
     internal void ReleaseStream(Http2Stream stream)
     {
-        bool signal = false;
         lock (_sync)
         {
-            if (_streams.Remove(stream.Id))
+            if (stream.Released)
             {
-                _activeStreams--;
-                Volatile.Write(ref _activeStreams, _activeStreams);
-                signal = true;
+                return;
             }
+
+            if (stream.Registered)
+            {
+                _streams.Remove(stream.Id);
+                stream.Registered = false;
+            }
+
+            stream.Released = true;
+            _activeStreams--;
+            Volatile.Write(ref _activeStreams, _activeStreams);
         }
 
-        if (signal)
-        {
-            _onStateChanged();
-        }
+        _onStateChanged();
     }
 
     internal Task GrantReceiveCreditAsync(Http2Stream stream, int consumed, CancellationToken cancellationToken)
@@ -326,7 +343,7 @@ internal sealed class Http2Connection : IDisposable
 
     internal async Task SendRequestAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken)
     {
-        byte[] block = Http2Hpack.Encode(fields, out int length);
+        byte[]? block = null;
         try
         {
             byte flags = EndHeadersFlag;
@@ -336,11 +353,25 @@ internal sealed class Http2Connection : IDisposable
                 flags |= EndStreamFlag;
             }
 
-            await WriteFrameAsync(HeadersFrame, flags, stream.Id, block.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                block = Http2Hpack.Encode(fields, out int length);
+                int streamId = RegisterStream(stream);
+                await WriteFrameLockedAsync(HeadersFrame, flags, streamId, block.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(block);
+            if (block is not null)
+            {
+                ArrayPool<byte>.Shared.Return(block);
+            }
         }
 
         if (stream.Request.Content is null)
@@ -453,6 +484,11 @@ internal sealed class Http2Connection : IDisposable
 
     internal void AbortStream(Http2Stream stream)
     {
+        if (stream.Id == 0)
+        {
+            return;
+        }
+
         bool ended;
         lock (stream.DataLock)
         {
@@ -538,23 +574,33 @@ internal sealed class Http2Connection : IDisposable
         await _writeLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            int total = FrameHeaderBytes + payload.Length;
-            byte[] frame = ArrayPool<byte>.Shared.Rent(total);
-            try
-            {
-                WriteHeader(frame, type, flags, streamId, payload.Length);
-                payload.Span.CopyTo(frame.AsSpan(FrameHeaderBytes));
-                await _tls.WriteAsync(frame.AsMemory(0, total), token).ConfigureAwait(false);
-                await _tls.FlushAsync(token).ConfigureAwait(false);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(frame);
-            }
+            await WriteFrameLockedAsync(type, flags, streamId, payload, token).ConfigureAwait(false);
         }
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    private async Task WriteFrameLockedAsync(
+        byte type,
+        byte flags,
+        int streamId,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken token)
+    {
+        int total = FrameHeaderBytes + payload.Length;
+        byte[] frame = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            WriteHeader(frame, type, flags, streamId, payload.Length);
+            payload.Span.CopyTo(frame.AsSpan(FrameHeaderBytes));
+            await _tls.WriteAsync(frame.AsMemory(0, total), token).ConfigureAwait(false);
+            await _tls.FlushAsync(token).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
         }
     }
 
@@ -1172,14 +1218,17 @@ internal sealed class Http2Stream
     internal readonly object DataLock = new();
     internal readonly Queue<(byte[] Buffer, int Length)> Queue = new();
 
-    internal Http2Stream(int id, HttpRequestMessage request, DecompressionMethods decompression)
+    internal Http2Stream(HttpRequestMessage request, DecompressionMethods decompression)
     {
-        Id = id;
         Request = request;
         Decompression = decompression;
     }
 
-    internal int Id { get; }
+    internal int Id { get; set; }
+
+    internal bool Registered { get; set; }
+
+    internal bool Released { get; set; }
 
     internal HttpRequestMessage Request { get; }
 

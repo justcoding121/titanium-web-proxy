@@ -13,7 +13,7 @@ internal sealed class Http2Pool : IDisposable
     private readonly ConcurrentDictionary<string, Bucket> _byAuthority = new(StringComparer.Ordinal);
     private int _disposed;
 
-    internal async Task<(Http2Connection Connection, int StreamId)> RentAsync(
+    internal async Task<Http2Connection> RentAsync(
         TitaniumHttpHandler handler,
         Uri uri,
         int port,
@@ -27,7 +27,6 @@ internal sealed class Http2Pool : IDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, typeof(TitaniumHttpHandler));
             List<Http2Connection> toDispose = new();
             Http2Connection? rented = null;
-            int streamId = 0;
             bool wait = false;
             await bucket.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -57,10 +56,9 @@ internal sealed class Http2Pool : IDisposable
                         continue;
                     }
 
-                    if (candidate.TryAcquireStream(out int id))
+                    if (candidate.TryAcquireStream())
                     {
                         rented = candidate;
-                        streamId = id;
                         break;
                     }
                 }
@@ -85,10 +83,9 @@ internal sealed class Http2Pool : IDisposable
                             bucket.SignalCapacity,
                             cancellationToken).ConfigureAwait(false);
                         bucket.Connections.Add(created);
-                        if (created.TryAcquireStream(out int id))
+                        if (created.TryAcquireStream())
                         {
                             rented = created;
-                            streamId = id;
                         }
                         else
                         {
@@ -114,7 +111,7 @@ internal sealed class Http2Pool : IDisposable
 
             if (rented is not null)
             {
-                return (rented, streamId);
+                return rented;
             }
 
             if (wait)

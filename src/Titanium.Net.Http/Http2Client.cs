@@ -29,17 +29,17 @@ internal static class Http2Client
         int port = uri.IsDefaultPort ? 443 : uri.Port;
         for (int attempt = 0; ; attempt++)
         {
-            (Http2Connection connection, int streamId) = await handler.Http2Pool
+            Http2Connection connection = await handler.Http2Pool
                 .RentAsync(handler, uri, port, cancellationToken)
                 .ConfigureAwait(false);
             Http2Stream stream;
             try
             {
-                stream = connection.CreateStream(streamId, request, handler.AutomaticDecompression);
+                stream = connection.CreateStream(request, handler.AutomaticDecompression);
             }
             catch
             {
-                connection.ReleaseReservation(streamId);
+                connection.ReleaseReservation();
                 throw;
             }
 

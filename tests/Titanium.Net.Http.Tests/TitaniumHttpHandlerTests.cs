@@ -14595,6 +14595,157 @@ public sealed class TitaniumHttpHandlerTests
 
     [TestMethod]
     [Timeout(60000)]
+    public async Task Http2ConcurrentRequestsSendMonotonicHeadersStreamIds()
+    {
+        const int RequestCount = 64;
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource<(bool Violation, List<int> StreamIds)> headerOrder = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2StrictHeaderOrderAsync(listener, certificate, RequestCount, headerOrder, release.Task, cancel.Token);
+        List<HttpRequestMessage> requests = new(RequestCount);
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            handler.MaxConnectionsPerServer = 1;
+            using HttpClient client = new(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(20) };
+            string address = "https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/concurrent";
+            Task<HttpResponseMessage>[] pending = new Task<HttpResponseMessage>[RequestCount];
+            for (int i = 0; i < RequestCount; i++)
+            {
+                HttpRequestMessage request = new(HttpMethod.Get, address + "?i=" + i.ToString(CultureInfo.InvariantCulture))
+                {
+                    Version = HttpVersion.Version20,
+                    VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+                };
+                requests.Add(request);
+                pending[i] = client.SendAsync(request, cancel.Token);
+            }
+
+            HttpResponseMessage[] responses = await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(10), cancel.Token);
+            foreach (HttpResponseMessage response in responses)
+            {
+                using (response)
+                {
+                    Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+                    Assert.AreEqual(2, response.Version.Major);
+                    Assert.AreEqual("ok", await response.Content.ReadAsStringAsync(cancel.Token));
+                }
+            }
+
+            release.TrySetResult();
+            (bool violation, List<int> streamIds) = await headerOrder.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsFalse(violation, "The origin observed out-of-order or repeated HEADERS stream IDs: " + string.Join(",", streamIds));
+            Assert.AreEqual(RequestCount, streamIds.Count);
+            for (int i = 0; i < streamIds.Count; i++)
+            {
+                Assert.AreEqual(1 + (i * 2), streamIds[i], "HEADERS stream IDs were not strictly monotonic on the wire.");
+            }
+
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            foreach (HttpRequestMessage request in requests)
+            {
+                request.Dispose();
+            }
+
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
+    public async Task Http2ReservationReleasedBeforeHeadersDoesNotBurnStreamId()
+    {
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
+        TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint!).Port;
+        using X509Certificate2 certificate = CreateTlsServerCertificate();
+        TaskCompletionSource arrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task server = ServeHttp2WaitForHeadersAsync(listener, certificate, arrived, release.Task, cancel.Token);
+        Uri uri = new("https://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/hello");
+        try
+        {
+            using TitaniumHttpHandler handler = Handler();
+            Http2Connection connection = await Http2Connection.ConnectAsync(handler, uri, port, static () => { }, cancel.Token);
+            try
+            {
+                Assert.IsTrue(connection.TryAcquireStream());
+                Assert.AreEqual(1, connection.ActiveStreams);
+                using (HttpRequestMessage abandoned = new(HttpMethod.Get, uri))
+                {
+                    Http2Stream released = connection.CreateStream(abandoned, DecompressionMethods.None);
+                    Assert.AreEqual(0, released.Id);
+                    connection.ReleaseStream(released);
+                    Assert.AreEqual(0, connection.ActiveStreams);
+                    connection.ReleaseStream(released);
+                    Assert.AreEqual(0, connection.ActiveStreams);
+                    Assert.IsTrue(connection.TryAcquireStream());
+                    Assert.AreEqual(1, connection.ActiveStreams);
+                    Http2Stream aborted = connection.CreateStream(abandoned, DecompressionMethods.None);
+                    Assert.AreEqual(0, aborted.Id);
+                    connection.AbortStream(aborted);
+                    connection.ReleaseStream(aborted);
+                    Assert.AreEqual(0, connection.ActiveStreams);
+                }
+
+                Assert.IsTrue(connection.TryAcquireStream());
+                using HttpRequestMessage request = new(HttpMethod.Get, uri);
+                Http2Stream live = connection.CreateStream(request, DecompressionMethods.None);
+                List<(string Name, string Value)> fields =
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", uri.Authority),
+                    (":path", "/hello"),
+                ];
+                await connection.SendRequestAsync(live, fields, cancel.Token);
+                Assert.AreEqual(1, live.Id);
+                await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+                connection.ReleaseStream(live);
+                Assert.AreEqual(0, connection.ActiveStreams);
+            }
+            finally
+            {
+                connection.Dispose();
+            }
+
+            release.TrySetResult();
+            await server.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        }
+        finally
+        {
+            release.TrySetResult();
+            listener.Stop();
+            await cancel.CancelAsync();
+            try
+            {
+                await server.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or System.Security.Authentication.AuthenticationException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60000)]
     public async Task Http2DecompressesGzip()
     {
         using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(20));
@@ -16923,6 +17074,75 @@ public sealed class TitaniumHttpHandlerTests
         finally
         {
             firstHeaders.TrySetResult();
+            foreach (SslStream stream in streams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            foreach (TcpClient client in clients)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    private static async Task ServeHttp2StrictHeaderOrderAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        int expectedRequests,
+        TaskCompletionSource<(bool Violation, List<int> StreamIds)> headerOrder,
+        Task release,
+        CancellationToken cancellationToken)
+    {
+        List<TcpClient> clients = [];
+        List<SslStream> streams = [];
+        try
+        {
+            TcpClient client = await listener.AcceptTcpClientAsync(cancellationToken);
+            client.NoDelay = true;
+            clients.Add(client);
+            SslStream origin = new(client.GetStream());
+            streams.Add(origin);
+            await AuthenticateServerAsync(origin, certificate, cancellationToken);
+            byte[] preface = new byte[24];
+            await ReadExactAsync(origin, preface, cancellationToken);
+            List<int> streamIds = [];
+            bool violation = false;
+            bool settingsSent = false;
+            int lastStreamId = 0;
+            while (streamIds.Count < expectedRequests)
+            {
+                (byte type, byte flags, int streamId, _) = await ReadHttp2FrameWithStreamAsync(origin, cancellationToken);
+                if (type == 4 && (flags & 0x1) == 0 && !settingsSent)
+                {
+                    await origin.WriteAsync(Http2ServerSettings, cancellationToken);
+                    await origin.FlushAsync(cancellationToken);
+                    settingsSent = true;
+                }
+                else if (type == 1)
+                {
+                    if (streamId <= lastStreamId)
+                    {
+                        violation = true;
+                    }
+
+                    lastStreamId = Math.Max(lastStreamId, streamId);
+                    streamIds.Add(streamId);
+                }
+            }
+
+            headerOrder.TrySetResult((violation, streamIds));
+            foreach (int id in streamIds)
+            {
+                await origin.WriteAsync(Http2Text(id, "ok"), cancellationToken);
+            }
+
+            await origin.FlushAsync(cancellationToken);
+            await release.WaitAsync(cancellationToken);
+        }
+        finally
+        {
+            headerOrder.TrySetResult((false, []));
             foreach (SslStream stream in streams)
             {
                 await stream.DisposeAsync();
