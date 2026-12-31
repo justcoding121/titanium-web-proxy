@@ -1637,6 +1637,14 @@ internal sealed class H1InlineConnection
             return;
         }
 
+        // While the origin TLS handshake is in flight, the origin interest belongs to the handshake state machine;
+        // deriving it from the relay state here would drop the writable wait during the non-blocking connect.
+        if (_originTlsClient is not null)
+        {
+            UpdateOriginHandshakeInterest();
+            return;
+        }
+
         // The origin is read whenever nothing is still queued for the client. Reading a response while unsent client
         // bytes remain would need a second staging buffer and, without one, the relay would have to drop the pair on
         // the next send â€” which loses body bytes under sustained backpressure. Gating the read here is what makes a

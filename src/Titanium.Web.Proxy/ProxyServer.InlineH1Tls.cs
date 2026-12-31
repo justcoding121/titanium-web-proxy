@@ -283,9 +283,11 @@ public partial class ProxyServer
     }
 
     /// <summary>
-    ///     Dials and handshakes an origin over TLS off the shard thread, detaches the managed traffic keys, and hands
-    ///     the origin descriptor back to the shard. A failure is signalled with a null handoff so the shard can return
-    ///     the untouched client to the session path.
+    ///     Off-shard origin TLS dial kept for the handoff contract: connects and handshakes the origin through the
+    ///     session transport, detaches the managed traffic keys, and offers the origin descriptor to the shard. A
+    ///     failure is signalled with a null handoff so the shard can return the untouched client to the session path.
+    ///     Production inline lanes instead start the connect and handshake on the shard through
+    ///     <see cref="H1InlineOriginTlsClient" />.
     /// </summary>
     internal async Task DialOriginTlsForInlineAsync(
         H1InlineConnection connection,

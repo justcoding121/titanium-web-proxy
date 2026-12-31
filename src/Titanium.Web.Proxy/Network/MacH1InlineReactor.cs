@@ -656,9 +656,11 @@ internal sealed class MacH1InlineReactor
             // shard sleeps in the kernel instead of waking on a timer to re-read server state that has not changed.
             // Overload protection is the one state change that flips without a wake â€” a sampler decides it on another
             // thread â€” so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
-            // A tunnel drain deadline is the other: it must fire even when neither peer sends another byte.
+            // A tunnel drain deadline and an origin TLS handshake deadline are the others: both must fire even when
+            // neither peer sends another byte.
             var poll = _reactor.Server.OverloadProtectionEnabled
-                       || H1InlineCounters.TunnelDrains > 0;
+                       || H1InlineCounters.TunnelDrains > 0
+                       || H1InlineCounters.OriginHandshakes > 0;
             var ready = poll
                 ? MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
                     _events.Length, OverloadPollMilliseconds)

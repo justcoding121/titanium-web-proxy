@@ -110,7 +110,7 @@ internal static class H1InlineOriginConnect
 internal sealed class H1InlineHandshakeTransport : Stream, ITlsHandshakeReadSource
 {
     private const int InitialOutputBytes = 4096;
-    private const int InputBytes = 65536;
+    private const int MaxBufferBytes = 65536;
 
     private byte[] _output = ArrayPool<byte>.Shared.Rent(InitialOutputBytes);
     private int _outputOffset;
@@ -156,8 +156,14 @@ internal sealed class H1InlineHandshakeTransport : Stream, ITlsHandshakeReadSour
             return;
         }
 
-        _input ??= ArrayPool<byte>.Shared.Rent(InputBytes);
-        if (_inputLength + data.Length > _input.Length)
+        if (data.Length > MaxBufferBytes)
+        {
+            throw new InvalidOperationException(
+                "The origin handshake input exceeded the maximum buffer size.");
+        }
+
+        _input ??= ArrayPool<byte>.Shared.Rent(MaxBufferBytes);
+        if (_inputLength + data.Length > _input.Length || _inputLength + data.Length > MaxBufferBytes)
         {
             if (_inputOffset > 0)
             {
@@ -171,9 +177,15 @@ internal sealed class H1InlineHandshakeTransport : Stream, ITlsHandshakeReadSour
                 _inputOffset = 0;
             }
 
+            if (_inputLength + data.Length > MaxBufferBytes)
+            {
+                throw new InvalidOperationException(
+                    "The origin handshake input exceeded the maximum buffer size.");
+            }
+
             if (_inputLength + data.Length > _input.Length)
             {
-                var grown = ArrayPool<byte>.Shared.Rent(Math.Max(InputBytes, _inputLength + data.Length));
+                var grown = ArrayPool<byte>.Shared.Rent(MaxBufferBytes);
                 Buffer.BlockCopy(_input, 0, grown, 0, _inputLength);
                 ArrayPool<byte>.Shared.Return(_input);
                 _input = grown;
@@ -225,7 +237,7 @@ internal sealed class H1InlineHandshakeTransport : Stream, ITlsHandshakeReadSour
             return;
         }
 
-        if (_outputLength + buffer.Length > _output.Length)
+        if (_outputLength + buffer.Length > _output.Length || _outputLength + buffer.Length > MaxBufferBytes)
         {
             if (_outputOffset > 0)
             {
@@ -239,9 +251,16 @@ internal sealed class H1InlineHandshakeTransport : Stream, ITlsHandshakeReadSour
                 _outputOffset = 0;
             }
 
+            if (_outputLength + buffer.Length > MaxBufferBytes)
+            {
+                throw new InvalidOperationException(
+                    "The origin handshake output exceeded the maximum buffer size.");
+            }
+
             if (_outputLength + buffer.Length > _output.Length)
             {
-                var grown = ArrayPool<byte>.Shared.Rent(Math.Max(_output.Length * 2, _outputLength + buffer.Length));
+                var grown = ArrayPool<byte>.Shared.Rent(
+                    Math.Min(MaxBufferBytes, Math.Max(_output.Length * 2, _outputLength + buffer.Length)));
                 Buffer.BlockCopy(_output, 0, grown, 0, _outputLength);
                 ArrayPool<byte>.Shared.Return(_output);
                 _output = grown;

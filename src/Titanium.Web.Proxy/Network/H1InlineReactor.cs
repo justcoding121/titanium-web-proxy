@@ -586,6 +586,7 @@ internal sealed class H1InlineReactor
                         if (count == 0)
                         {
                             SweepTunnelDrains();
+                            SweepOriginHandshakeDeadlines();
                         }
 
                         continue;
