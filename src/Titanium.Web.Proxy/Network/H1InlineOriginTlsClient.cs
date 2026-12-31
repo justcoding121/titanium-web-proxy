@@ -365,6 +365,8 @@ internal sealed class H1InlineOriginTlsClient : IDisposable
         _disposed = true;
         _stream.Dispose();
         _transport.Dispose();
+        // HttpClientStream does not override DisposeAsyncCore, so the base Stream dispose runs synchronously
+        // on the shard thread; this completes without blocking.
         _placeholder?.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _session?.Dispose();
         _sessionClient?.Dispose();

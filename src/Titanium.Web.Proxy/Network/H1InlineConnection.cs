@@ -145,8 +145,8 @@ internal sealed class H1InlineConnection
     private int _tlsDisposed;
     private bool _tlsKeysTransferred;
 
-    // Origin TLS mode: the detached origin protectors and ciphertext buffers, installed by AttachOriginTls after the
-    // async dial+handshake completes. Null on the cleartext-origin path.
+    // Origin TLS mode: the detached origin protectors and ciphertext buffers, installed on the shard thread once the
+    // on-shard dial+handshake completes. Null on the cleartext-origin path.
     private TlsRecordProtector? _originTlsRead;
     private TlsRecordProtector? _originTlsWrite;
     private byte[]? _originCipher;
@@ -158,14 +158,11 @@ internal sealed class H1InlineConnection
     private int _originTlsPendingCipherOffset;
     private int _originTlsDisposed;
 
-    /// <summary>True while an origin-TLS dial+handshake is in flight off the shard thread.</summary>
+    /// <summary>True while an on-shard origin-TLS dial+handshake is in flight.</summary>
     private bool _originHandshakePending;
 
     /// <summary>The reason the last handoff returned the client to the session path, for diagnostics and tests.</summary>
     internal H1InlineHandoffReason LastHandoffReason { get; private set; }
-
-    /// <summary>Cancels the in-flight origin-TLS dial when the connection closes.</summary>
-    private CancellationTokenSource? _originDialCts;
 
     /// <summary>The on-shard origin TLS connect and handshake, null when no origin-TLS handshake is in flight.</summary>
     private H1InlineOriginTlsClient? _originTlsClient;
@@ -435,7 +432,6 @@ internal sealed class H1InlineConnection
         ReleaseOriginTlsClient();
         _originHandshakePending = false;
         _clientReadParked = false;
-        CancelOriginDial();
         DisposeOriginTls();
 
         if (_client >= 0)
@@ -1820,8 +1816,8 @@ internal sealed class H1InlineConnection
 
             if (outcome == OriginDialOutcome.Pending)
             {
-                // The origin TLS handshake is in flight off the shard thread. The request stays in _clientRead and
-                // AttachOriginTls resumes this path once the origin descriptor is installed.
+                // The non-blocking origin TLS handshake is in flight on the shard thread. The request stays in
+                // _clientRead and completion resumes this path once the detached origin state is installed.
                 return;
             }
         }
@@ -1900,7 +1896,7 @@ internal sealed class H1InlineConnection
         }
 
         // Any other request on an origin-TLS lane is a simple HTTP/1 exchange over the encrypted origin fd: the origin
-        // handshake happened off the shard thread, the detached record keys encrypt the request and decrypt the
+        // handshake ran non-blocking on the shard thread, the detached record keys encrypt the request and decrypt the
         // response on the shard, and a non-supported handshake result hands the untouched client to the session path.
 
         if (_server.InlineHeaderCountExceeded(head.HeaderCount))
@@ -3573,7 +3569,7 @@ internal sealed class H1InlineConnection
 
     /// <summary>
     ///     Dials a fresh origin descriptor, replacing the one this pair owns. A cleartext origin dials synchronously;
-    ///     an origin-TLS lane starts the dial+handshake off the shard thread and reports <see cref="OriginDialOutcome.Pending" />.
+    ///     an origin-TLS lane starts the non-blocking on-shard dial+handshake and reports <see cref="OriginDialOutcome.Pending" />.
     /// </summary>
     private OriginDialOutcome TryDialOriginNow(string? originTlsHost = null)
     {
@@ -4049,7 +4045,7 @@ internal sealed class H1InlineConnection
         _originTlsPendingCipherOffset = 0;
     }
     /// <summary>
-    ///     Installs the detached origin TLS state and origin descriptor produced by the async dial, then resumes the
+    ///     Installs the detached origin TLS state and origin descriptor from a completed handshake, then resumes the
     ///     parked request-consume path. Runs on the shard thread.
     /// </summary>
     internal void AttachOriginTls(int originFd, H1InlineOriginTlsHandoff handoff)
@@ -4161,24 +4157,6 @@ internal sealed class H1InlineConnection
         }
 
         HandOff(reason);
-    }
-
-    private void CancelOriginDial()
-    {
-        var cts = Interlocked.Exchange(ref _originDialCts, null);
-        if (cts is null)
-        {
-            return;
-        }
-
-        try
-        {
-            cts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // The dial task already completed and disposed its own source.
-        }
     }
 
     private void DisposeOriginTls()
@@ -4871,7 +4849,6 @@ internal sealed class H1InlineConnection
         ReleaseOriginTlsClient();
         _originHandshakePending = false;
         _clientReadParked = false;
-        CancelOriginDial();
         DisposeOriginTls();
         var client = _client;
         var origin = _origin;

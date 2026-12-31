@@ -1741,30 +1741,6 @@ public class H1InlineOriginTlsCoverageTests
     }
 
     [TestMethod]
-    public void CancelOriginDial_CancelsAndToleratesDisposedSource()
-    {
-        RequireInlineHost();
-        var (proxy, target) = CreateTarget(originTls: true);
-        using (proxy)
-        {
-            var kernel = new OriginTlsKernel();
-            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
-
-            using (var cts = new CancellationTokenSource())
-            {
-                SetField(connection, "_originDialCts", cts);
-                InvokePrivate(connection, "CancelOriginDial");
-                Assert.IsTrue(cts.IsCancellationRequested, "the in-flight origin dial is cancelled");
-            }
-
-            var disposed = new CancellationTokenSource();
-            disposed.Dispose();
-            SetField(connection, "_originDialCts", disposed);
-            InvokePrivate(connection, "CancelOriginDial");
-        }
-    }
-
-    [TestMethod]
     public void ReadClientTls_WhenOriginHandshakePending_ReturnsWithoutDial()
     {
         RequireInlineHost();
