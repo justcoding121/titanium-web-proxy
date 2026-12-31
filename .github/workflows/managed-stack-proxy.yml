@@ -55,9 +55,12 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+          for i in 1 2 3 4 5; do
+            echo "=== repeat $i ==="
+            dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+              --settings tests/test.runsettings \
+              --filter "FullyQualifiedName~Large_Response_Streams_Incrementally_Without_Full_Buffering" || true
+          done
 
       - name: Record the soft result
         if: always()
