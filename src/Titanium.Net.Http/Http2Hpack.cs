@@ -163,7 +163,12 @@ internal static class Http2Hpack
                 continue;
             }
 
-            EnsureCapacity(ref buffer, size + 4 + name.Length + value.Length);
+            int nameBytes = Encoding.UTF8.GetByteCount(name);
+            int valueBytes = Encoding.UTF8.GetByteCount(value);
+            int needed = size + 1 +
+                         StringPrefixLength(nameBytes) + nameBytes +
+                         StringPrefixLength(valueBytes) + valueBytes;
+            EnsureCapacity(ref buffer, needed);
             buffer[size++] = 0x00;
             size = WriteString(buffer, size, name);
             size = WriteString(buffer, size, value);
@@ -216,6 +221,24 @@ internal static class Http2Hpack
         Buffer.BlockCopy(buffer, 0, grown, 0, buffer.Length);
         ArrayPool<byte>.Shared.Return(buffer);
         buffer = grown;
+    }
+
+    private static int StringPrefixLength(int byteCount)
+    {
+        if (byteCount < 127)
+        {
+            return 1;
+        }
+
+        int rest = byteCount - 127;
+        int prefix = 2;
+        while (rest >= 128)
+        {
+            prefix++;
+            rest >>= 7;
+        }
+
+        return prefix;
     }
 
     private static int WriteString(byte[] buffer, int offset, string value)
@@ -409,10 +432,10 @@ internal sealed class Http2HpackDecoder
         i += length;
         if (!huffman)
         {
-            return Encoding.Latin1.GetString(bytes);
+            return Encoding.UTF8.GetString(bytes);
         }
 
         ReadOnlyMemory<byte> decoded = HuffmanDecoder.Instance.Decode(bytes);
-        return Encoding.Latin1.GetString(decoded.Span);
+        return Encoding.UTF8.GetString(decoded.Span);
     }
 }
