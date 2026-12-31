@@ -101,7 +101,7 @@ internal sealed class TlsOutput
         {
             // A socket keeps a reference to the last buffer a write used. Returning the buffer to the
             // shared pool means that reference costs an idle connection nothing.
-            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_bytes);
             _bytes = [];
         }
 
@@ -172,7 +172,7 @@ internal sealed class TlsOutput
 
         if (_bytes.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(_bytes, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_bytes);
         }
 
         _bytes = next;
@@ -811,7 +811,6 @@ internal sealed partial class TlsEngine : IDisposable
         byte[] next = ArrayPool<byte>.Shared.Rent(size);
         if (_body.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_body);
             ArrayPool<byte>.Shared.Return(_body);
         }
 
@@ -913,7 +912,6 @@ internal sealed partial class TlsEngine : IDisposable
     {
         if (_body.Length > 0)
         {
-            CryptographicOperations.ZeroMemory(_body);
             ArrayPool<byte>.Shared.Return(_body);
             _body = [];
         }
