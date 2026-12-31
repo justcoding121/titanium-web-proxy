@@ -101,7 +101,7 @@ internal static partial class H1FlatWireRelay
 
         if (endPoint is TransparentBaseProxyEndPoint transparent)
         {
-            if (connectRequest != null)
+            if (transparent.Passthrough || connectRequest != null)
                 return false;
 
             // A reverse listener with no ForwardHost still relays when the route table can pick
@@ -305,6 +305,9 @@ internal static partial class H1FlatWireRelay
         out TransparentLane lane)
     {
         lane = default;
+        if (transparent.Passthrough)
+            return false;
+
         if (transparent.ForwardHost is not { Length: > 0 } host)
             return TryBeginClusterSupplied(server, transparent, ref lane);
 
