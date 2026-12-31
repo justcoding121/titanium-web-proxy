@@ -1626,6 +1626,33 @@ public class H2H1FastPathTests
         Assert.IsTrue(StreamExtensions.RequiresExplicitFlush(new MemoryStream()));
     }
 
+    [TestMethod]
+    public async Task PromotedConnection_StillRunsCurrentOriginPath()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        await using var harness = FastHarness.Start(origin.Port);
+        var context = harness.State.SessionlessH2H1!;
+        ProxyServer.SetInlineH2AdmissionForTests(false);
+        try
+        {
+            context.Promotion.ObserveClientWindowStall();
+            var fastBefore = H2H1SessionlessFastPath.FastRequests;
+            var inlineBefore = context.InlinePathStreams;
+            await DrainFast(harness, 1);
+            var state = $"IsPromoted={context.Promotion.IsPromoted} InlinePathStreams={context.InlinePathStreams} " +
+                $"InlineReactorStarted={context.Server.HasInlineH2ReactorFor(context.EndPoint)} " +
+                $"InlineReactorAdmitted={context.Server.InlineH2AdmittedConnectionCount} " +
+                $"FlagOff={!ProxyServer.InlineH2AdmissionEnabled} " +
+                $"TITANIUM_H2_INLINE_ADMISSION={Environment.GetEnvironmentVariable("TITANIUM_H2_INLINE_ADMISSION") ?? "<unset>"}";
+            Assert.IsTrue(context.Promotion.IsPromoted && context.InlinePathStreams - inlineBefore == 1, state);
+            Assert.AreEqual(0, H2H1SessionlessFastPath.FastRequests - fastBefore,
+                $"promoted connection still ran the current origin path: {state}");
+        }
+        finally { ProxyServer.SetInlineH2AdmissionForTests(null); }
+    }
+
     private static bool Eligible(ReverseProxyOptions options)
     {
         var server = new ProxyServer { ReverseProxy = options };

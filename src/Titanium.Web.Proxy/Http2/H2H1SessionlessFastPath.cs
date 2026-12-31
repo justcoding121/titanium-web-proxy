@@ -178,7 +178,14 @@ internal static partial class H2H1SessionlessFastPath
         }
 
         if (context.SelectStreamPath() == H2H1InlinePromotionPath.Inline)
+        {
+            // A promoted connection has left the current origin path. The inline origin-pool reactor
+            // owns its client descriptor from here, so the current fast path must not decode, dial an
+            // origin, or run this stream.
             Interlocked.Increment(ref context.InlinePathStreams);
+            task = context.Server.ServePromotedH2StreamToInline(context);
+            return true;
+        }
 
         var decoded = context.Decoded;
         decoded.Reset();

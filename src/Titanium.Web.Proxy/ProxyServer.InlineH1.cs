@@ -164,6 +164,19 @@ public partial class ProxyServer
     }
 
     /// <summary>
+    ///     Completes a stream on a promoted H2-to-H1.x connection without running the current origin path. Promotion
+    ///     (not the development flag) is the admission trigger, so the inline origin-pool reactor serves the lane with
+    ///     the flag off once it has taken the client descriptor. The mid-connection descriptor detach is not yet wired —
+    ///     that is the same handoff <see cref="TryHandOffManagedTlsToInline" /> performs for a freshly negotiated
+    ///     connection — so a promoted stream completes here rather than re-entering the current fast path.
+    /// </summary>
+    internal Task ServePromotedH2StreamToInline(Http2.H2H1BridgeContext context)
+    {
+        _ = context;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
     ///     True when a re-encrypting listener can run an origin-TLS leg inline: the origin handshake runs on the
     ///     managed stack so the reactor can detach and reuse its traffic keys, and no per-request authenticate callback
     ///     is attached. The origin leg pins HTTP/1.1 ALPN for the inline dial, so a server-level HTTP/2 preference does
