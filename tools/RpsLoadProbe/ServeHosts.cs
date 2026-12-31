@@ -8,6 +8,7 @@ internal sealed class ServeOriginFlags
     public bool EnableHttps { get; init; }
     public bool EnableH2c { get; init; }
     public bool EnableQuic { get; init; }
+    public bool ManagedQuic { get; init; }
     public bool HttpsOnly { get; init; }
     public string HttpsProtocols { get; init; } = "http1and2";
     public int ExtraHttpsOrigins { get; init; }
@@ -31,6 +32,15 @@ internal static class ServeOriginHost
 
         if (flags.EnableQuic)
         {
+            if (flags.ManagedQuic)
+            {
+                await using var managedQuic = new ManagedQuicHttp3OriginHost(responseBytes);
+                await ProbeLog.WriteProtocolLineAsync($"origin_quic_port={managedQuic.Port}", cancellationToken);
+                await ProbeLog.WriteProtocolLineAsync($"response_bytes={responseBytes}", cancellationToken);
+                await ProbeLog.WriteProtocolLineAsync("READY", cancellationToken);
+                return await WaitUntilCanceledAsync(cancellationToken);
+            }
+
             if (!System.Net.Quic.QuicListener.IsSupported)
                 throw new PlatformNotSupportedException("QuicListener is not supported on this platform.");
 
@@ -92,7 +102,8 @@ internal static class ServeProxyHost
         WorkloadOptions? workload = null)
     {
         workload ??= WorkloadOptions.TinyGet;
-        if (mode is ProbeMode.OriginDirect)
+        if (mode is ProbeMode.OriginDirect or ProbeMode.OriginDirectH1Tls or ProbeMode.OriginDirectH2Tls
+            or ProbeMode.OriginDirectH3 or ProbeMode.CompareHandler)
         {
             ProbeLog.Error("--serve-proxy does not support origin-direct (no proxy child)");
             return 2;
@@ -1505,6 +1516,10 @@ internal static class ServeProxyHost
         ProbeMode.CompareManagedVsPlatform => "compare-managed-vs-platform",
         ProbeMode.CompareCli => "compare-cli",
         ProbeMode.OriginDirect => "origin-direct",
+        ProbeMode.OriginDirectH1Tls => "origin-direct-h1tls",
+        ProbeMode.OriginDirectH2Tls => "origin-direct-h2tls",
+        ProbeMode.OriginDirectH3 => "origin-direct-h3",
+        ProbeMode.CompareHandler => "compare-handler",
         ProbeMode.ExplicitPoolSweep => "explicit-pool-sweep",
         _ => mode.ToString()
     };

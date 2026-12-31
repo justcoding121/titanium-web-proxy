@@ -29,6 +29,7 @@ internal static class Cli
         var enableHttps = false;
         var enableH2c = false;
         var enableQuic = false;
+        var managedQuic = false;
         var httpsOnly = false;
         var httpsProtocols = "http1and2";
         var extraHttpsOrigins = 0;
@@ -111,6 +112,9 @@ internal static class Cli
                     break;
                 case "--quic":
                     enableQuic = true;
+                    break;
+                case "--managed-quic":
+                    managedQuic = true;
                     break;
                 case "--extra-https-origins":
                     extraHttpsOrigins = int.Parse(RequireValue(args, ref i, "--extra-https-origins"),
@@ -432,6 +436,7 @@ internal static class Cli
                         EnableHttps = enableHttps,
                         EnableH2c = enableH2c,
                         EnableQuic = enableQuic,
+                        ManagedQuic = managedQuic,
                         HttpsOnly = httpsOnly,
                         HttpsProtocols = httpsProtocols,
                         ExtraHttpsOrigins = extraHttpsOrigins
@@ -489,6 +494,7 @@ internal static class Cli
         or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
         or ProbeMode.CompareSaturation
         or ProbeMode.CompareEditions
+        or ProbeMode.CompareHandler
         or ProbeMode.CompareManagedVsPlatform
         or ProbeMode.CompareCli
         or ProbeMode.ExplicitPoolSweep;
@@ -1140,6 +1146,18 @@ internal static class Cli
             case "origin-direct":
                 mode = ProbeMode.OriginDirect;
                 return true;
+            case "origin-direct-h1tls":
+                mode = ProbeMode.OriginDirectH1Tls;
+                return true;
+            case "origin-direct-h2tls":
+                mode = ProbeMode.OriginDirectH2Tls;
+                return true;
+            case "origin-direct-h3":
+                mode = ProbeMode.OriginDirectH3;
+                return true;
+            case "compare-handler":
+                mode = ProbeMode.CompareHandler;
+                return true;
             case "yarp-reverse-http2-to-https":
                 mode = ProbeMode.YarpReverseHttp2ToHttps;
                 return true;
@@ -1167,7 +1185,7 @@ internal static class Cli
 
             Usage:
               RpsLoadProbe --serve --mode <mode> [--nginx-path PATH] [--haproxy-path PATH] [--envoy-path PATH] [--max-cached-connections N] [--response-bytes N]
-              RpsLoadProbe --serve-origin [--https [--https-only] [--https-protocols http1|http1and2] [--extra-https-origins N] | --h2c | --quic]
+              RpsLoadProbe --serve-origin [--https [--https-only] [--https-protocols http1|http1and2] [--extra-https-origins N] | --h2c | --quic [--managed-quic]]
               RpsLoadProbe --serve-proxy --mode <arm> [--origin-http-port N] [--origin-https-port N] [--origin-quic-port N]
               RpsLoadProbe --ramp  --mode <mode> [options]
               --ramp always uses three processes (load gen + origin child + proxy child). --serve is debug-only.
@@ -1293,6 +1311,11 @@ internal static class Cli
                                       then H2 TLS→H1 and H3→H1 peers; CSV proxy_rss/cpu columns
                                       (proxy child + descendants; origin PID on origin-direct)
               origin-direct           Load generator → origin child only (no proxy)
+              compare-handler         No-proxy client-handler pair: H1 TLS, H2 TLS, H3 origin-direct arms
+                                      (use --client-tls managed|dotnet to pick the client stack)
+              origin-direct-h1tls     No-proxy H1 TLS origin-direct arm
+              origin-direct-h2tls     No-proxy H2 TLS origin-direct arm
+              origin-direct-h3        No-proxy H3 origin-direct arm (managed loopback QUIC origin)
               yarp-reverse-http2-to-https Control arm: TLS+h2 -> HTTPS/h2
               explicit-pool-sweep     Fan-out with MaxCachedConnections 4 / 32 / 128
 

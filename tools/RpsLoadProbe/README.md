@@ -94,6 +94,8 @@ pwsh tools/RpsLoadProbe/run-rps.ps1 -Mode compare-saturation
 
 **CSV resource columns** (every measure step): `proxy_rss_peak_bytes`, `proxy_cpu_avg_pct`, `sample_cpu_count` (wiki label: **Memory (RSS)**). Names stay `proxy_*` even on origin-direct arms (those sample the **origin** child PID). Otherwise sample the **proxy** child PID plus its **full descendant tree** (so nginx workers under the serve-proxy → master chain are included). Empty when the PID cannot be sampled. Poll ~200ms during the measure window.
 
+**Client-handler direct arms** (`compare-handler`, `origin-direct-h1tls`, `origin-direct-h2tls`, `origin-direct-h3`): no proxy child. Each arm runs the load generator against an HTTPS or managed-QUIC loopback origin and records the **client process** in `client_rss_peak_bytes`, `client_cpu_avg_pct`, and `client_cpu_us`; the origin-child `proxy_*` columns stay blank. Run with `--client-tls managed` for `TitaniumHttpHandler` and `--client-tls dotnet` for `SocketsHttpHandler`.
+
 **CSV telemetry columns.** Two more are appended at the end, after `client_connections`: `os` (`linux` / `windows` / `macos`, so a pasted row can never be attributed to the wrong host) and `proxy_cpu_us` (proxy CPU microseconds per successful request, `proxy_cpu_avg_pct × sample_cpu_count / 100 / rps` — the same figure `rps-cpu-per-request.py` derives). They are last because every consumer selects columns by name, so older CSVs and older scripts keep working unchanged; `proxy_cpu_us` is blank rather than `0` when the PID could not be sampled or nothing succeeded.
 
 **What the two numbers mean — read before publishing a CPU or memory column:**

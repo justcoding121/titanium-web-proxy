@@ -164,6 +164,13 @@ internal static class ComparisonGroup
             || wire.Equals("client-abort-storm", StringComparison.OrdinalIgnoreCase)
             || wire.Equals("expect-100-continue", StringComparison.OrdinalIgnoreCase))
             return true;
+        if (wire.Equals("origin-direct", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (wire.StartsWith("origin-direct-h1tls", StringComparison.OrdinalIgnoreCase)
+            || wire.StartsWith("origin-direct-h2tls", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (wire.StartsWith("origin-direct-h3", StringComparison.OrdinalIgnoreCase))
+            return false;
         // Explicit cleartext proxy row: both legs are plain HTTP/1.
         if (wire.Equals("http-mitm", StringComparison.OrdinalIgnoreCase))
             return false;
@@ -342,6 +349,9 @@ internal static class ComparisonGroup
 
         Wire("https-connect", ProbeMode.HttpsMitm);
         Wire("http-mitm", ProbeMode.HttpMitm);
+        Wire("origin-direct-h1tls", ProbeMode.OriginDirectH1Tls);
+        Wire("origin-direct-h2tls", ProbeMode.OriginDirectH2Tls);
+        Wire("origin-direct-h3", ProbeMode.OriginDirectH3);
 
         // Shipped-CLI reverse arms land on the same wire id as their library twin, so a wiki row
         // can hold "library, CLI, and peer" and the two product surfaces are compared same-VM.
