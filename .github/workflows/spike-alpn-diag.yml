@@ -12,7 +12,7 @@ permissions:
 jobs:
   diag:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       TITANIUM_ALLOW_WILDCARD_BIND_TESTS: "1"
       TITANIUM_SKIP_ROOT_STORE_UI: "1"
@@ -31,48 +31,131 @@ jobs:
       run: |
         dotnet restore tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
         dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --no-restore --warnaserror
-    - name: Repeat ALPN test 20 times with pending-phase diagnostics
+    - name: Repeat ALPN test under shard-3 parallel integration load
       shell: pwsh
       run: |
         $log = Join-Path $env:RUNNER_TEMP 'alpn-spike.log'
-        if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
+        $loadDiagLog = Join-Path $env:RUNNER_TEMP 'alpn-shard3-load.log'
+        $loadOutLog = Join-Path $env:RUNNER_TEMP 'shard3-load.out.log'
+        $loadErrLog = Join-Path $env:RUNNER_TEMP 'shard3-load.err.log'
+        foreach ($p in @($log, $loadDiagLog, $loadOutLog, $loadErrLog)) {
+          if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
+        }
+
+        # Start the real shard-3 integration run (same script/filter/settings/collector as CI)
+        # in parallel on this runner. It gives the ALPN repeats shard-3-like integration load
+        # and is itself one real shard-3 execution with the diagnostic log enabled.
+        $launcher = Join-Path $env:RUNNER_TEMP 'run-shard3-load.ps1'
+        @'
+        $env:TWP_ALPN_SPIKE_LOG = $args[0]
+        $env:TWP_ALPN_SPIKE_RUN = 'shard3load'
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File tools/ci/Invoke-IntegrationShard.ps1 -ShardIndex 3 -ShardCount 4
+        exit $LASTEXITCODE
+        '@ | Set-Content -LiteralPath $launcher -Encoding utf8
+
+        $loadArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$launcher`" `"$loadDiagLog`""
+        $load = Start-Process -FilePath pwsh -ArgumentList $loadArgs `
+          -WorkingDirectory (Get-Location).Path `
+          -RedirectStandardOutput $loadOutLog -RedirectStandardError $loadErrLog -PassThru -NoNewWindow
+        Write-Host "shard-3 parallel load started pid=$($load.Id)"
+        Start-Sleep -Seconds 5
+
         $env:TWP_ALPN_SPIKE_LOG = $log
         $iterations = 20
         $failures = 0
+        $under5 = 0
+        $maxTestSeconds = 0.0
         for ($i = 1; $i -le $iterations; $i++) {
           $env:TWP_ALPN_SPIKE_RUN = "iter$i"
-          Write-Host "=== iteration $i/$iterations ==="
+          $iterDir = Join-Path $env:RUNNER_TEMP "alpn-iter\$i"
+          New-Item -ItemType Directory -Force -Path $iterDir | Out-Null
+          $loadAlive = -not $load.HasExited
+          Write-Host "=== iteration $i/$iterations (shard-3 load alive=$loadAlive) ==="
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
           & dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj `
             --configuration Release --no-build --no-restore `
             --settings tests/integration-shard.runsettings `
             --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.AlpnRejectedByOriginTests" `
             --blame-hang --blame-hang-timeout 60s `
-            --logger "console;verbosity=detailed" --nologo
+            --logger "console;verbosity=detailed" `
+            --logger "trx;LogFileName=iter.trx" `
+            --results-directory $iterDir `
+            --nologo
           $code = $LASTEXITCODE
           $sw.Stop()
-          Write-Host ("iteration {0} exit={1} elapsed={2:0.0}s" -f $i, $code, $sw.Elapsed.TotalSeconds)
+
+          $testSeconds = $null
+          $trx = Join-Path $iterDir 'iter.trx'
+          if (Test-Path -LiteralPath $trx) {
+            try {
+              [xml]$doc = Get-Content -LiteralPath $trx -Raw
+              $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+              $ns.AddNamespace('t', 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010')
+              $node = $doc.SelectSingleNode('//t:Results/t:UnitTestResult', $ns)
+              if ($null -ne $node -and $node.GetAttribute('duration')) {
+                $testSeconds = [Math]::Round([TimeSpan]::Parse($node.GetAttribute('duration')).TotalSeconds, 2)
+              }
+            }
+            catch {
+              Write-Host "warning: could not parse $trx : $_"
+            }
+          }
+          if ($null -ne $testSeconds -and $testSeconds -gt $maxTestSeconds) { $maxTestSeconds = $testSeconds }
+          if ($code -eq 0 -and $null -ne $testSeconds -and $testSeconds -lt 5.0) { $under5++ }
+          $durText = if ($null -ne $testSeconds) { "$testSeconds" } else { 'unknown' }
+          Write-Host ("iteration {0} exit={1} elapsed={2:0.0}s test_duration={3}s" -f $i, $code, $sw.Elapsed.TotalSeconds, $durText)
           if ($code -ne 0) {
             $failures++
             Write-Host "=== iteration $i FAILED (continuing to collect diagnostics) ==="
           }
         }
-        Write-Host ("TOTAL repeats={0} failures={1}" -f $iterations, $failures)
-        if (Test-Path -LiteralPath $log) {
-          Write-Host '=== SPIKE LOG BEGIN ==='
-          Get-Content -LiteralPath $log
-          Write-Host '=== SPIKE LOG END ==='
+        Write-Host ("TOTAL repeats={0} failures={1} under5s={2} max_test_duration={3}s" -f $iterations, $failures, $under5, $maxTestSeconds)
+
+        Write-Host '=== waiting for shard-3 parallel load to finish ==='
+        if (-not $load.WaitForExit(600000)) {
+          Write-Host "shard-3 load still running after 10 min; stopping pid=$($load.Id)"
+          try { $load.Kill($true) } catch { }
         }
-        else {
-          Write-Host 'no spike log produced'
+        $loadExit = if ($load.HasExited) { $load.ExitCode } else { 'unknown' }
+        Write-Host "shard-3 load exit=$loadExit"
+        if (Test-Path -LiteralPath $loadOutLog) {
+          Write-Host '=== SHARD3 LOAD OUTPUT TAIL ==='
+          Get-Content -LiteralPath $loadOutLog -Tail 60
+          Write-Host '=== SHARD3 LOAD OUTPUT END ==='
         }
-        if ($failures -gt 0) { exit 1 }
+        if (Test-Path -LiteralPath $loadErrLog) {
+          $errText = Get-Content -LiteralPath $loadErrLog -Raw
+          if (-not [string]::IsNullOrWhiteSpace($errText)) {
+            Write-Host '=== SHARD3 LOAD ERROR OUTPUT ==='
+            Write-Host $errText
+            Write-Host '=== SHARD3 LOAD ERROR END ==='
+          }
+        }
+
+        Write-Host '=== SPIKE LOG BEGIN ==='
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log } else { Write-Host 'no spike log produced' }
+        Write-Host '=== SPIKE LOG END ==='
+        Write-Host '=== SHARD3 LOAD DIAG LOG BEGIN ==='
+        if (Test-Path -LiteralPath $loadDiagLog) { Get-Content -LiteralPath $loadDiagLog } else { Write-Host 'no shard-3 load diagnostic log produced' }
+        Write-Host '=== SHARD3 LOAD DIAG LOG END ==='
+
+        $loadSnapshot = $false
+        if (Test-Path -LiteralPath $loadDiagLog) {
+          $loadText = Get-Content -LiteralPath $loadDiagLog -Raw
+          if ($loadText -match 'WATCHDOG-25s') { $loadSnapshot = $true }
+        }
+        if ($loadSnapshot) { Write-Host '=== REPRODUCED: shard-3 load hit the 25 s pending-phase watchdog ===' }
+        if ($failures -gt 0 -or $loadSnapshot) { exit 1 }
         exit 0
-    - name: Upload spike log
+    - name: Upload spike logs
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: alpn-spike-log
-        path: ${{ runner.temp }}/alpn-spike.log
+        name: alpn-spike-logs
+        path: |
+          ${{ runner.temp }}/alpn-spike.log
+          ${{ runner.temp }}/alpn-shard3-load.log
+          ${{ runner.temp }}/shard3-load.out.log
+          ${{ runner.temp }}/shard3-load.err.log
         if-no-files-found: warn
         retention-days: 7
