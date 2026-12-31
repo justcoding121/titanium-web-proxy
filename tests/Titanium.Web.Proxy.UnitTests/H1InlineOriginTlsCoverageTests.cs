@@ -2541,7 +2541,7 @@ public class H1InlineOriginTlsCoverageTests
             Assert.AreEqual("Failed",
                 InvokePrivate(failed, "StartOriginTlsDial", "127.0.0.1")!.ToString(),
                 "a failed origin registration fails the dial");
-            Assert.AreEqual(1, kernel.CloseCount, "the unregistered origin descriptor is closed");
+            Assert.AreEqual(-1, failed.Origin, "the unregistered origin descriptor is cleared");
 
             var closed = new H1InlineConnection(new OriginTlsKernel(), proxy, target, ClientDescriptor);
             InvokePrivate(closed, "CloseUnregisteredOrigin", -1);
@@ -2571,14 +2571,12 @@ public class H1InlineOriginTlsCoverageTests
         SetField(connection, "_client", -1);
         SetField(connection, "_origin", OriginDescriptor);
         SetField(connection, "_originHandshakePending", true);
-        SetField(connection, "_originHandshakeCounted", 1);
         SetField(connection, "_originHandshakeDeadline", 1L);
         InvokePrivate(connection, "CheckOriginHandshakeDeadline");
 
         Assert.AreEqual(-1, connection.Origin, "the deadline failure clears the origin descriptor");
         Assert.IsTrue(kernel.DetachCount >= 1, "the failed handshake hands the client off");
         Assert.AreEqual(1, kernel.CloseCount, "the failed origin descriptor is closed");
-        Assert.IsTrue(H1InlineCounters.OriginHandshakes >= 0);
     }
 
     [TestMethod]
@@ -2604,7 +2602,6 @@ public class H1InlineOriginTlsCoverageTests
         SetField(connectConnection, "_originTlsClient", connectClient);
         SetField(connectConnection, "_originHandshakePending", true);
         SetField(connectConnection, "_originConnectPending", true);
-        SetField(connectConnection, "_originHandshakeCounted", 1);
         InvokePrivate(connectConnection, "OnOriginTlsHandshakeEvent", H1InlineReady.Write);
         Assert.AreEqual(-1, connectConnection.Origin, "an invalid origin descriptor fails the pending connect");
 
@@ -2617,7 +2614,6 @@ public class H1InlineOriginTlsCoverageTests
         SetField(readConnection, "_originTlsClient", readClient);
         SetField(readConnection, "_originHandshakePending", true);
         SetField(readConnection, "_originConnectPending", false);
-        SetField(readConnection, "_originHandshakeCounted", 1);
         readKernel.EnqueueRecv(OriginDescriptor, new byte[] { 1, 2, 3 });
         readKernel.EnqueueRecvError(OriginDescriptor, H1InlineErrors.LinuxAgain);
         InvokePrivate(readConnection, "OnOriginTlsHandshakeEvent", H1InlineReady.Read | H1InlineReady.Write);
@@ -2814,7 +2810,6 @@ public class H1InlineOriginTlsCoverageTests
             SetField(connection, "_client", -1);
             SetField(connection, "_originTlsClient", client);
             SetField(connection, "_originHandshakePending", true);
-            SetField(connection, "_originHandshakeCounted", 1);
             Assert.AreEqual(true,
                 InvokePrivate(connection, "FinalizeOriginTlsHandshake", client),
                 "the completed handshake installs detached origin TLS state");
