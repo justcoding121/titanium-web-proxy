@@ -2564,7 +2564,8 @@ public partial class ProxyServer : IDisposable
     internal bool IsLinuxInlineHandoffListener(ProxyEndPoint endPoint) =>
         OperatingSystem.IsLinux()
         && endPoint is TransparentBaseProxyEndPoint
-        && H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _);
+        && H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _,
+            allowH2OriginTlsAuthenticate: IsH2OriginTlsListenerCandidate(endPoint));
 
     /// <summary>
     ///     Arms the first-client-bytes wait on the process epoll engine. A failed registration falls

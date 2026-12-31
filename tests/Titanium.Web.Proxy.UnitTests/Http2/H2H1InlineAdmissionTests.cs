@@ -479,6 +479,61 @@ public class H2H1InlineAdmissionTests
     }
 
     [TestMethod]
+    public void FlagOn_H2OriginTlsListenerWithAuthenticateHandler_IsLinuxInlineHandoffListener()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 origin-TLS handoff is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(true);
+        try
+        {
+            using var server = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = true,
+            };
+            var endpoint = EligibleEndpoint();
+            endpoint.ForwardCleartext = false;
+            endpoint.ForwardPort = 443;
+            endpoint.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+
+            Assert.IsTrue(server.IsLinuxInlineHandoffListener(endpoint),
+                "an admitted H2 origin-TLS listener must wait on the inline epoll engine");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public void FlagOff_H2OriginTlsListenerWithAuthenticateHandler_IsNotLinuxInlineHandoffListener()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 origin-TLS handoff is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(null);
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint();
+        endpoint.ForwardCleartext = false;
+        endpoint.ForwardPort = 443;
+        endpoint.BeforeSslAuthenticate += static (_, _) => Task.CompletedTask;
+
+        Assert.IsFalse(server.IsLinuxInlineHandoffListener(endpoint),
+            "with the admission flag off, an authenticate callback keeps the reject");
+    }
+
+    [TestMethod]
     [Timeout(30_000)]
     public async Task EligibleLinuxAcceptedClient_FirstBytesWaitUsesEpollNotRuntimeReceive()
     {
