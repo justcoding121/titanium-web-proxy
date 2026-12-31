@@ -1865,31 +1865,13 @@ public class H1InlineReactorTests
     private static int IdleOriginCount(ProxyServer proxy)
     {
         var total = 0;
-        if (OperatingSystem.IsMacOS())
+        var field = OperatingSystem.IsMacOS() ? "macInlineReactors" : "inlineReactors";
+        foreach (var reactor in InlineReactors(proxy, field))
         {
-            foreach (var reactor in InlineReactors(proxy, "macInlineReactors"))
-            {
-                var target = reactor.GetType()
-                    .GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .GetValue(reactor)!;
-                total += ReadIdleOriginCount(target);
-            }
-
-            return total;
-        }
-
-        foreach (var reactor in InlineReactors(proxy, "inlineReactors"))
-        {
-            var shards = (Array)reactor.GetType()
-                .GetField("_shards", BindingFlags.Instance | BindingFlags.NonPublic)!
+            var target = reactor.GetType()
+                .GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(reactor)!;
-            foreach (var shard in shards)
-            {
-                var target = shard!.GetType()
-                    .GetProperty("Target", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
-                    .GetValue(shard)!;
-                total += ReadIdleOriginCount(target);
-            }
+            total += ReadIdleOriginCount(target);
         }
 
         return total;
