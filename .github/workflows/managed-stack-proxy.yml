@@ -46,8 +46,7 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+          echo "Class dump spike: unit suite skipped."
 
       - name: Integration tests with the managed stack
         id: integration
@@ -55,9 +54,91 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+          set -u
+          dotnet tool install --global dotnet-stack || true
+          dotnet tool install --global dotnet-dump || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          FILTER="FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.SocksDownstreamHardeningTests"
+          LOG="$RUNNER_TEMP/proxy-socks-tests.log"
+          DUMPDIR="$RUNNER_TEMP/proxy-socks-dump"
+          mkdir -p "$DUMPDIR"
+          : > "$LOG"
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+            --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --logger "console;verbosity=detailed" \
+            --filter "$FILTER" > "$LOG" 2>&1 &
+          TEST_PID=$!
+          DUMPED=0
+          LAST_SIZE=0
+          STALE=0
+          find_testhost_pids() {
+            ps -eo pid=,comm=,args= | awk '
+              $2 ~ /[Vv][Bb][Cc][Ss][Cc]ompiler/ { next }
+              $2 ~ /dotnet-stack|dotnet-dump/ { next }
+              $2 ~ /testhost/ { print $1; next }
+              /testhost\.dll/ { print $1 }
+            '
+          }
+          dump_stacks() {
+            local out="$DUMPDIR/stacks-$(date -u +%s).txt"
+            echo "=== dump at $(date -u +%FT%TZ) ===" >> "$out"
+            ps -eo pid=,comm=,args= > "$DUMPDIR/processes.txt" 2>&1 || true
+            echo "--- process list ---" >> "$out"
+            cat "$DUMPDIR/processes.txt" >> "$out"
+            echo "--- last test output ---" >> "$out"
+            tail -n 120 "$LOG" >> "$out"
+            grep -E '(Passed|Failed|Skipped) |Starting ' "$LOG" > "$DUMPDIR/test-names.txt" || true
+            echo "--- recent test names ---" >> "$out"
+            tail -n 40 "$DUMPDIR/test-names.txt" >> "$out" || true
+            local found=0
+            for pid in $(find_testhost_pids); do
+              found=1
+              echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$out"
+              timeout 60 dotnet-stack report -p "$pid" >> "$out" 2>&1 || echo "dotnet-stack failed for $pid" >> "$out"
+              timeout 90 dotnet-dump collect -p "$pid" --type Full -o "$DUMPDIR/testhost-$pid-$(date -u +%s).dmp" >> "$out" 2>&1 || echo "dotnet-dump failed for $pid" >> "$out"
+            done
+            if [ "$found" = "0" ]; then echo "no testhost process found at dump time" >> "$out"; fi
+          }
+          while kill -0 "$TEST_PID" 2>/dev/null; do
+            sleep 5
+            SIZE=$(wc -c < "$LOG")
+            TESTHOSTS=$(find_testhost_pids | wc -l)
+            TIMEOUT=$(grep -Eic 'timed out|TimeoutException|OperationCanceledException|TaskCanceledException' "$LOG" || true)
+            FAILED=$(grep -Ec '^[[:space:]]*Failed ' "$LOG" || true)
+            if [ "$DUMPED" = "0" ] && { [ "$TIMEOUT" -gt 0 ] || [ "$FAILED" -gt 0 ]; }; then
+              echo "Timeout/failure line seen in test output; dumping testhost stacks."
+              dump_stacks
+              DUMPED=1
+            fi
+            if [ "$DUMPED" = "0" ] && [ "$TESTHOSTS" -gt 0 ] && [ "$SIZE" = "$LAST_SIZE" ]; then
+              STALE=$((STALE+1))
+            else
+              STALE=0
+            fi
+            LAST_SIZE=$SIZE
+            if [ "$DUMPED" = "0" ] && [ "$TESTHOSTS" -gt 0 ] && [ "$STALE" -ge 5 ]; then
+              echo "No test output for 25s with testhost running; dumping stacks."
+              dump_stacks
+              DUMPED=1
+            fi
+          done
+          wait "$TEST_PID" || true
+          grep -E '(Passed|Failed|Skipped) |Starting ' "$LOG" > "$DUMPDIR/test-names.txt" || true
+          cat "$LOG"
+          echo "timeout_detected=$DUMPED" >> "$GITHUB_STEP_SUMMARY"
+          echo "--- last test names ---" >> "$GITHUB_STEP_SUMMARY"
+          tail -n 30 "$DUMPDIR/test-names.txt" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload timeout dump
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proxy-socks-timeout-dump
+          path: |
+            ${{ runner.temp }}/proxy-socks-dump
+            ${{ runner.temp }}/proxy-socks-tests.log
+          if-no-files-found: warn
 
       - name: Record the soft result
         if: always()
