@@ -280,6 +280,8 @@ internal sealed class H2H1InlineShard : IDisposable
             }
 
             ApplyInterest(slot);
+            if (slots.Count == 1)
+                Wake();
             return true;
         }
         catch (Exception)
@@ -409,14 +411,18 @@ internal sealed class H2H1InlineShard : IDisposable
     }
 
     /// <summary>
-    ///     Timeout for the shard's next <c>epoll_wait</c>: the nearest armed origin-dial deadline, capped at the
-    ///     1000 ms sweep ceiling, or -1 when no dial is pending.
+    ///     Timeout for the shard's next <c>epoll_wait</c>: -1 when the shard has no active connections and no pending
+    ///     deadlines, otherwise the nearest armed deadline capped at <paramref name="pollCeilingMilliseconds" />.
     /// </summary>
-    internal int NextTimeoutMilliseconds(long now)
+    internal int WaitTimeoutMilliseconds(long now, int pollCeilingMilliseconds)
     {
         lock (gate)
         {
-            return sweep.NextTimeoutMilliseconds(now, tunnelDrainsPending: false);
+            if (slots.Count == 0 && sweep.Count == 0)
+                return -1;
+
+            var timeout = sweep.NextTimeoutMilliseconds(now, tunnelDrainsPending: false);
+            return timeout < 0 || timeout > pollCeilingMilliseconds ? pollCeilingMilliseconds : timeout;
         }
     }
 

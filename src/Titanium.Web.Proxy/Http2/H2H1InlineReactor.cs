@@ -205,12 +205,7 @@ internal sealed class H2H1InlineReactor
                 while (Volatile.Read(ref reactor.stop) == 0)
                 {
                     var now = Environment.TickCount64;
-                    var timeout = shard.NextTimeoutMilliseconds(now);
-                    if (timeout < 0 || timeout > PollCeilingMilliseconds)
-                    {
-                        timeout = PollCeilingMilliseconds;
-                    }
-
+                    var timeout = shard.WaitTimeoutMilliseconds(now, PollCeilingMilliseconds);
                     var count = ops.Wait(events, LinuxEpollNative.WaitSlots, timeout);
                     for (var i = 0; i < count; i++)
                     {

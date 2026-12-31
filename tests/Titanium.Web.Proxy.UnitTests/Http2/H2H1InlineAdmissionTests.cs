@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -187,7 +188,12 @@ public class H2H1InlineAdmissionTests
             server.Start();
             Assert.IsTrue(server.HasInlineH2ReactorFor(endpoint), "the H2 shard registry starts for an eligible listener");
             Assert.AreEqual(1, server.InlineH2ReactorCount);
+            Thread.Sleep(150);
+            var stop = Stopwatch.StartNew();
             server.Stop();
+            stop.Stop();
+            Assert.IsTrue(stop.ElapsedMilliseconds < 5_000,
+                "An idle H2 shard must wake and stop promptly instead of waiting out a poll interval.");
             Assert.IsFalse(server.HasInlineH2ReactorFor(endpoint), "Stop unregisters the H2 shard registry");
             Assert.AreEqual(0, server.InlineH2ReactorCount);
         }

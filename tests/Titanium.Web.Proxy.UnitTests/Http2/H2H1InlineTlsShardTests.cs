@@ -79,6 +79,8 @@ public class H2H1InlineTlsShardTests
 
         internal List<int> Closed { get; } = new();
 
+        internal int WakeCalls { get; private set; }
+
         internal bool RecvReturnsEof { get; set; }
 
         internal byte[] SentBytes => Sent.ToArray();
@@ -143,6 +145,14 @@ public class H2H1InlineTlsShardTests
         public int RecvFlags => 0;
 
         public int SendFlags => 0;
+
+        public int CreateWake() => 77;
+
+        public void Wake(int wakeDescriptor) => WakeCalls++;
+
+        public void DrainWake(int wakeDescriptor)
+        {
+        }
     }
 
     private sealed class FakeOriginLeg : IH2H1InlineOriginLeg
@@ -498,6 +508,33 @@ public class H2H1InlineTlsShardTests
         Assert.AreEqual("ok", Encoding.ASCII.GetString(data[0].Payload));
         var headers = DecodeHeaders(frames.First(f => f.Type == Http2FrameType.Headers && f.StreamId == 1).Payload);
         Assert.IsTrue(headers.Contains((":status", "200")));
+    }
+
+    [TestMethod]
+    public void IdleShard_WaitsIndefinitely_AndOfferTlsWakes()
+    {
+        using var pair = new TlsPair();
+        var ops = new FakeShardOps();
+        var origin = new FakeOriginLeg();
+        using var shard = new H2H1InlineShard(
+            ops,
+            OriginAddress,
+            originLegFactory: _ => origin,
+            dialOps: new FakeImmediateDialOps(50),
+            connectTimeoutMilliseconds: 5_000,
+            nowMilliseconds: () => 1_000);
+
+        Assert.AreEqual(-1, shard.WaitTimeoutMilliseconds(1_000, 50),
+            "An idle shard with no pending timer must block indefinitely.");
+
+        Assert.IsTrue(shard.OfferTls(9, Handoff(pair)));
+        Assert.AreEqual(1, ops.WakeCalls, "Offering the first connection must wake the idle shard.");
+        Assert.AreEqual(50, shard.WaitTimeoutMilliseconds(1_000, 50),
+            "A shard with an active connection must keep the 50 ms poll ceiling.");
+
+        shard.Dispose();
+        Assert.AreEqual(-1, shard.WaitTimeoutMilliseconds(1_000, 50),
+            "Removing the last connection with no pending timer must return the shard to an indefinite wait.");
     }
 
     [TestMethod]
