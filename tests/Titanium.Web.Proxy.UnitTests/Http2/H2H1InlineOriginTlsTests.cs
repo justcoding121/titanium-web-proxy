@@ -1314,12 +1314,12 @@ public class H2H1InlineOriginTlsTests
         Assert.IsTrue(shard.OfferTls(9, DownstreamHandoff(clientPair, plaintext: ClientGet("/dial"))));
         Assert.AreEqual(1, dialer.StartCalls);
         Assert.AreEqual(1, dialer.LastRequestId);
-        Assert.AreEqual(wakeBefore + 1, ops.WakeCalls);
+        Assert.AreEqual(wakeBefore + 2, ops.WakeCalls, "The first admitted slot must wake the shard.");
         Assert.IsTrue(ops.Registered.Contains(9));
 
         dialer.Callback!(new H2H1InlineOriginTlsDialResult(70, Handoff(originPair)));
 
-        Assert.AreEqual(wakeBefore + 2, ops.WakeCalls, "An off-shard completion must wake the shard.");
+        Assert.AreEqual(wakeBefore + 3, ops.WakeCalls, "An off-shard completion must wake the shard.");
         shard.Dispatch(700, read: true, write: false);
         Assert.AreEqual(1, ops.DrainCalls);
         StringAssert.Contains(origin.WrittenText, "GET /dial HTTP/1.1\r\n");
@@ -1370,8 +1370,9 @@ public class H2H1InlineOriginTlsTests
             originTlsDialer: dialer,
             originTlsLegFactory: (_, _) => new FakeLoopOriginLeg());
         Assert.IsTrue(shard.OfferTls(9, DownstreamHandoff(clientPair, plaintext: ClientGet())));
+        Assert.AreEqual(1, ops.WakeCalls, "The first admitted slot must wake the shard.");
         dialer.Callback!(new H2H1InlineOriginTlsDialResult(87, Handoff(originPair)));
-        Assert.AreEqual(1, ops.WakeCalls);
+        Assert.AreEqual(2, ops.WakeCalls, "The off-shard completion must wake the shard.");
 
         shard.Dispose();
 
