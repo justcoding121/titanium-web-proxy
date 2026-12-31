@@ -115,12 +115,23 @@ internal static class Http3Client
         ManagedQuicStream encoder = exchange.Encoder;
         DecompressionMethods decompression = exchange.Decompression;
         ManagedQuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
-        await WriteRequestAsync(stream, request, uri, qpack, encoder, decompression, cancellationToken).ConfigureAwait(false);
-        HttpResponseMessage response = await ReadResponseAsync(stream, release, qpack, decompression, cancellationToken).ConfigureAwait(false);
-        response.RequestMessage = request;
-        response.Version = HttpVersion.Version30;
-        return response;
+        try
+        {
+            await WriteRequestAsync(stream, request, uri, qpack, encoder, decompression, cancellationToken).ConfigureAwait(false);
+            HttpResponseMessage response = await ReadResponseAsync(stream, release, qpack, decompression, cancellationToken).ConfigureAwait(false);
+            response.RequestMessage = request;
+            response.Version = HttpVersion.Version30;
+            return response;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
+
+    internal static int ActiveBidirectionalStreamsForTest(ManagedQuicConnection connection) =>
+        connection.SessionForTest.ActiveBidirectionalStreams;
 
     internal static string Authority(Uri uri)
     {
@@ -1065,6 +1076,7 @@ internal static class Http3Client
                 return Task.CompletedTask;
             }
 
+            _stream.Dispose();
             return _release();
         }
     }
