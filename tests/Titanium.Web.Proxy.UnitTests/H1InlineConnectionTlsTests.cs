@@ -163,6 +163,51 @@ public class H1InlineConnectionTlsTests
     }
 
     [TestMethod]
+    public void Tls12Client_CoalescedRequestAndCloseNotify_DropsWithoutHandoff()
+    {
+        RequireInlineHost();
+        if (!IsInlineHost)
+        {
+            return;
+        }
+
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            byte[] key = new byte[16];
+            byte[] iv = new byte[4];
+            key[0] = 31;
+            iv[0] = 32;
+            using var read = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var write = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+            using var sender = TlsRecordProtector.CreateTls12(TlsAeadSuite.Aes128Gcm, key, iv);
+
+            const string partialRequest =
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial";
+            byte[] requestRecord = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(partialRequest));
+            byte[] closeNotifyRecord = ProtectRecords(sender, 21, new byte[] { 1, 0 });
+            byte[] coalesced = new byte[requestRecord.Length + closeNotifyRecord.Length];
+            requestRecord.CopyTo(coalesced, 0);
+            closeNotifyRecord.CopyTo(coalesced, requestRecord.Length);
+
+            var kernel = new ScriptedInlineKernel();
+            var handoff = new H1InlineTlsHandoff(
+                new TlsTrafficKeys(read, write, isTls12: true, TlsAeadSuite.Aes128Gcm),
+                coalesced, Array.Empty<byte>(), SslProtocols.Tls12,
+                TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff);
+
+            Assert.IsTrue(connection.Register());
+            Assert.AreEqual(H1InlineHandoffReason.None, connection.LastHandoffReason,
+                "a coalesced request record and close_notify must not hand the pair off");
+            Assert.AreEqual(0, kernel.ReleaseCount,
+                "the client descriptor must not be released to the session path");
+            Assert.AreEqual(1, kernel.CloseCount, "the client descriptor is closed when the pair is dropped");
+            Assert.AreEqual(0, kernel.SentToOrigin.Count, "nothing is relayed inline after the alert");
+        }
+    }
+
+    [TestMethod]
     public void TlsClient_PlaintextOverflow_HandsOffToSessionPath()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);
@@ -868,6 +913,207 @@ public class H1InlineConnectionTlsTests
                 Assert.AreEqual(0, kernel.CloseCount,
                     "a connection already handed off must not close the released descriptor");
             }
+        }
+    }
+
+    private static (H1InlineConnection Connection, ScriptedInlineKernel Kernel) StartCleartextRequest(
+        ProxyServer proxy, H1InlineRelayTarget target, string request)
+    {
+        var kernel = new ScriptedInlineKernel();
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff: null);
+        Assert.IsTrue(connection.Register());
+        kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(request));
+        connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+        Assert.AreEqual(1, kernel.SentToOrigin.Count, "the client request is relayed to the origin");
+        return (connection, kernel);
+    }
+
+    private static string JoinBytes(List<byte[]> parts)
+    {
+        var builder = new StringBuilder();
+        foreach (byte[] part in parts)
+        {
+            builder.Append(Encoding.ASCII.GetString(part));
+        }
+
+        return builder.ToString();
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_NoConnectionHeader_AppendsCloseAndKeepsBody()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_SingleLongConnectionHeader_IsRewrittenInPlaceWithPadding()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(
+                "HTTP/1.1 200 OK\r\nConnection: close     \r\nContent-Length: 2\r\n\r\nhi",
+                JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_SingleShortConnectionHeader_IsReplacedByStaging()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nConnection: x\r\nContent-Length: 2\r\n\r\nhi"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
+                JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_MultipleConnectionHeaders_RemovesEveryVariationAndReorders()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\n" +
+                "Connection: keep-alive\r\n" +
+                "X: y\r\n" +
+                "connectionX: z\r\n" +
+                "Content-Length: 0\r\n" +
+                "CONNECTION: keep-alive\r\n" +
+                "\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(
+                "HTTP/1.1 200 OK\r\nX: y\r\nconnectionX: z\r\nContent-Length: 0\r\n" +
+                "Connection: close\r\n\r\n",
+                JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ChunkedResponseHeadWithBodyBytes_ForwardsHeadThenConsumesChunks()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+            const string response =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(response));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(response, JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_LargeHeadWithoutConnectionLine_RentsStagingBufferAndReturnsIt()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+
+            const int headLength = 65530;
+            var status = "HTTP/1.1 200 OK\r\n";
+            var tail = "Content-Length: 0\r\n\r\n";
+            var payload = new string('p', headLength - status.Length - "X-Pad: ".Length - 2 - tail.Length);
+            var response = status + "X-Pad: " + payload + "\r\n" + tail;
+            Assert.AreEqual(headLength, response.Length);
+
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(response));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            string expected = response[..^2] + "Connection: close\r\n\r\n";
+            Assert.AreEqual(expected, JoinBytes(kernel.SentToClient));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponse_LargeHeadWithBody_SendsRewrittenHeadThenBodySeparately()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+
+            const int headLength = 65500;
+            const int bodyLength = 36;
+            var status = "HTTP/1.1 200 OK\r\n";
+            var tail = $"Content-Length: {bodyLength}\r\n\r\n";
+            var payload = new string('p', headLength - status.Length - "X-Pad: ".Length - 2 - tail.Length);
+            var head = status + "X-Pad: " + payload + "\r\n" + tail;
+            Assert.AreEqual(headLength, head.Length);
+            var body = new string('b', bodyLength);
+            Assert.AreEqual(H1InlineConnection.ReadBufferBytes, head.Length + body.Length);
+
+            kernel.EnqueueRecv(OriginDescriptor, Encoding.ASCII.GetBytes(head + body));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(2, kernel.SentToClient.Count,
+                "the rewritten head and the body leave in separate sends when the stage cannot hold both");
+            Assert.AreEqual(head[..^2] + "Connection: close\r\n\r\n",
+                Encoding.ASCII.GetString(kernel.SentToClient[0]));
+            Assert.AreEqual(body, Encoding.ASCII.GetString(kernel.SentToClient[1]));
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionClose_MidFramingOriginIsNotReturnedToIdlePool()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.AreEqual(0, target.IdleOriginCount, "the origin stays attached while the exchange is active");
+
+            typeof(H1InlineConnection)
+                .GetField("_bodyMode", System.Reflection.BindingFlags.Instance |
+                                       System.Reflection.BindingFlags.NonPublic)!
+                .SetValue(connection, H1InlineBodyMode.ContentLength);
+
+            connection.Close();
+
+            Assert.AreEqual(0, target.IdleOriginCount,
+                "a response body still pending prevents returning the origin to the idle pool");
+            Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed instead of pooling the origin");
         }
     }
 

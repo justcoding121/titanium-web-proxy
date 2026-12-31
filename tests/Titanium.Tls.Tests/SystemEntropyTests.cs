@@ -23,6 +23,23 @@ public sealed class SystemEntropyTests
     }
 
     [TestMethod]
+    public void FillEmptyBufferReturnsWithoutCorruptingCachedEntropy()
+    {
+        var entropy = new SystemEntropy();
+        var first = new byte[32];
+        var second = new byte[32];
+
+        entropy.Fill(Array.Empty<byte>());
+        entropy.Fill(first);
+        entropy.Fill(second);
+
+        Assert.IsFalse(first.All(b => b == 0));
+        Assert.IsFalse(second.All(b => b == 0));
+        Assert.IsFalse(first.AsSpan().SequenceEqual(second),
+            "an empty fill must return without consuming or resetting the cached batch");
+    }
+
+    [TestMethod]
     public void FillLargeBufferBypassesCacheAndIsNonZero()
     {
         var entropy = new SystemEntropy();

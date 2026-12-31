@@ -571,6 +571,23 @@ public class Http3BridgeTests
     }
 
     [TestMethod]
+    public void ReservedClosedOriginPort_RetriesWhenCandidateIsUnavailableForUdp()
+    {
+        using var udpBlocker = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        udpBlocker.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var blockedPort = ((IPEndPoint)udpBlocker.LocalEndPoint!).Port;
+
+        var calls = 0;
+        using var closed = new ReservedClosedOriginPort(() =>
+            Interlocked.Increment(ref calls) == 1
+                ? blockedPort
+                : Random.Shared.Next(20000, 49152));
+
+        Assert.AreNotEqual(blockedPort, closed.Port, "a UDP-bound candidate must be skipped");
+        Assert.IsTrue(closed.Port >= 20000 && closed.Port <= 49151, $"unexpected port {closed.Port}");
+    }
+
+    [TestMethod]
     [Timeout(30_000)]
     public async Task Http11Client_ForcedHttp3Origin_IgnoresStalledTcpPrefetch()
     {
@@ -867,23 +884,26 @@ public class Http3BridgeTests
 
     private sealed class ReservedClosedOriginPort : IDisposable
     {
+        private const int MinPort = 20000;
+        private const int MaxPortExclusive = 49152;
         private readonly TcpListener[] tcpListeners;
         private readonly Socket[] udpSockets;
         private readonly CancellationTokenSource cts = new();
 
-        internal ReservedClosedOriginPort()
+        internal ReservedClosedOriginPort(Func<int>? pickPort = null)
         {
+            var nextPort = pickPort ?? (() => Random.Shared.Next(MinPort, MaxPortExclusive));
             for (var attempt = 1; ; attempt++)
             {
+                var port = nextPort();
                 TcpListener? v6 = null;
                 TcpListener? v4 = null;
                 Socket? udp6 = null;
                 Socket? udp4 = null;
                 try
                 {
-                    v6 = new TcpListener(IPAddress.IPv6Loopback, 0);
+                    v6 = new TcpListener(IPAddress.IPv6Loopback, port);
                     v6.Start();
-                    var port = ((IPEndPoint)v6.LocalEndpoint).Port;
                     v4 = new TcpListener(IPAddress.Loopback, port);
                     v4.Start();
                     udp6 = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
@@ -900,7 +920,7 @@ public class Http3BridgeTests
                         _ = Task.Run(() => DrainDatagramsAsync(socket));
                     return;
                 }
-                catch (Exception ex) when (attempt < 20 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
+                catch (Exception ex) when (attempt < 100 && QuicHttp3OriginServer.IsRetryableBindFailure(ex))
                 {
                     udp4?.Dispose();
                     udp6?.Dispose();

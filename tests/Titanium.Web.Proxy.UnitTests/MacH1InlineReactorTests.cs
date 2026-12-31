@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -883,6 +884,45 @@ public class MacH1InlineReactorTests
     ///     converged on one shard and the rest slept; a shared listener handing clients out in turn is what makes the
     ///     distribution a property of this code rather than of the kernel's hash.
     /// </summary>
+    [TestMethod]
+    public void CloseResources_ClosesIdleOriginsThroughTheDarwinCloser()
+    {
+        if (!OperatingSystem.IsLinux() && !IsMac)
+        {
+            Assert.Inconclusive("Closing a duplicate descriptor through libc requires a Unix host.");
+            return;
+        }
+
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        var endpoint = new MacH1InlineEndpoint(server, endPoint, IPAddress.Loopback, 8080,
+            new H1FlatWireRelay.InlineRelayLane("127.0.0.1:8080"u8.ToArray(), null, null));
+
+        Assert.IsTrue(MacH1InlineReactor.TryCreateForTest(server, endpoint, 1, out var reactor));
+        var target = (H1InlineRelayTarget)typeof(MacH1InlineReactor)
+            .GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(reactor!)!;
+
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        int duplicate = MacKqueueInterop.Dup((int)socket.Handle);
+        Assert.IsTrue(duplicate >= 0, $"dup returned {duplicate}");
+        target.ReturnOrigin(duplicate);
+        Assert.AreEqual(1, target.IdleOriginCount);
+
+        typeof(MacH1InlineReactor)
+            .GetMethod("CloseResources", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(reactor!, null);
+
+        Assert.AreEqual(0, target.IdleOriginCount,
+            "CloseResources drains idle origins through the reactor's Darwin closer");
+    }
+
     [TestMethod]
     public void NextShardIndex_DistributesEvenlyAcrossEveryShard()
     {
