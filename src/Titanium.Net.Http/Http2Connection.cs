@@ -22,7 +22,6 @@ internal sealed class Http2Connection : IDisposable
     private const int FrameHeaderBytes = 9;
     private const int OutboundBufferBytes = 65536;
     private const int OutboundChunkBytes = 16384;
-    private const int MaxCoalesceYields = 16;
     private const int OutboundBufferMask = OutboundBufferBytes - 1;
     private const int MaxConcurrentStreams = 100;
     private const int PendingConnectionWindowThreshold = 32768;
@@ -733,7 +732,7 @@ internal sealed class Http2Connection : IDisposable
     {
         CancellationToken token = _lifetimeToken;
         int batch = 0;
-        int idleYields = 0;
+        bool yielded = false;
         try
         {
             await Task.Yield();
@@ -742,7 +741,6 @@ internal sealed class Http2Connection : IDisposable
                 Task? waitTask = null;
                 int chunkLength = 0;
                 bool flushOnly = false;
-                bool deferYield = false;
                 lock (_outboundSync)
                 {
                     if (_outboundFaulted)
@@ -753,22 +751,18 @@ internal sealed class Http2Connection : IDisposable
                     int count = (int)(_outboundTail - _outboundHead);
                     if (count == 0)
                     {
-                        if (batch == 0)
-                        {
-                            waitTask = _outboundSignal.Task;
-                        }
-                        else if (idleYields >= CoalesceYieldBudget())
+                        if (yielded)
                         {
                             flushOnly = true;
+                            yielded = false;
                         }
                         else
                         {
-                            deferYield = true;
+                            waitTask = _outboundSignal.Task;
                         }
                     }
                     else
                     {
-                        idleYields = 0;
                         int room = OutboundChunkBytes - batch;
                         chunkLength = Math.Min(count, room);
                         int start = (int)(_outboundHead & OutboundBufferMask);
@@ -780,21 +774,12 @@ internal sealed class Http2Connection : IDisposable
                 {
                     await _tls.FlushAsync(token).ConfigureAwait(false);
                     batch = 0;
-                    idleYields = 0;
-                    continue;
-                }
-
-                if (deferYield)
-                {
-                    idleYields++;
-                    await Task.Yield();
                     continue;
                 }
 
                 if (waitTask is not null)
                 {
                     batch = 0;
-                    idleYields = 0;
                     await waitTask.WaitAsync(token).ConfigureAwait(false);
                     continue;
                 }
@@ -802,11 +787,14 @@ internal sealed class Http2Connection : IDisposable
                 await _tls.WriteAsync(_outboundChunk.AsMemory(0, chunkLength), token).ConfigureAwait(false);
                 batch += chunkLength;
                 bool flush;
+                bool yieldNow;
                 TaskCompletionSource signal;
                 lock (_outboundSync)
                 {
                     _outboundHead += chunkLength;
-                    flush = batch >= OutboundChunkBytes;
+                    int remaining = (int)(_outboundTail - _outboundHead);
+                    flush = batch >= OutboundChunkBytes || (remaining == 0 && yielded);
+                    yieldNow = remaining == 0 && !flush;
                     signal = SwapOutboundSignalLocked();
                 }
 
@@ -815,7 +803,12 @@ internal sealed class Http2Connection : IDisposable
                 {
                     await _tls.FlushAsync(token).ConfigureAwait(false);
                     batch = 0;
-                    idleYields = 0;
+                    yielded = false;
+                }
+                else if (yieldNow)
+                {
+                    yielded = true;
+                    await Task.Yield();
                 }
             }
         }
@@ -838,9 +831,6 @@ internal sealed class Http2Connection : IDisposable
             FailConnection(ex);
         }
     }
-
-    private int CoalesceYieldBudget() =>
-        Volatile.Read(ref _activeStreams) > 1 ? MaxCoalesceYields : 1;
 
     private void FailOutbound(Exception error)
     {
