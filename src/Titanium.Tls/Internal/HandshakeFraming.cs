@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Security.Cryptography;
 
 namespace Titanium.Tls;
 
@@ -118,6 +119,7 @@ internal sealed class HandshakeReassembler
             return;
         }
 
+        CryptographicOperations.ZeroMemory(_buffer);
         ArrayPool<byte>.Shared.Return(_buffer);
         _buffer = [];
         _length = 0;
@@ -225,6 +227,7 @@ internal sealed class HandshakeReassembler
 
         if (_buffer.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_buffer);
             ArrayPool<byte>.Shared.Return(_buffer);
         }
 
