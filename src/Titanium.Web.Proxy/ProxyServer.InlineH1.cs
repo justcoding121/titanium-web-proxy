@@ -122,9 +122,10 @@ public partial class ProxyServer
     /// </summary>
     internal bool InlineAdmitsH2(TransparentBaseProxyEndPoint endPoint, SslApplicationProtocol negotiated,
         UpstreamHttpProtocol upstreamProtocol = UpstreamHttpProtocol.Auto,
-        bool allowHttpProtocolTranslation = false)
+        bool allowHttpProtocolTranslation = false,
+        bool promoted = false)
     {
-        if (!InlineH2AdmissionEnabled
+        if ((!promoted && !InlineH2AdmissionEnabled)
             || !OperatingSystem.IsLinux()
             || negotiated != SslApplicationProtocol.Http2
             || !UseManagedTlsStack

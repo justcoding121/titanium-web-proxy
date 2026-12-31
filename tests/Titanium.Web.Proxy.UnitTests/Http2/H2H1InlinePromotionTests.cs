@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Models;
@@ -168,4 +169,65 @@ public class H2H1InlinePromotionTests
         Assert.IsFalse(H2H1InlinePromotion.Disabled.Eligible);
         Assert.IsFalse(H2H1InlinePromotion.Disabled.IsPromoted);
     }
+
+    [TestMethod]
+    public void Context_SelectsInlinePathOnlyAfterPromotion()
+    {
+        var context = new H2H1BridgeContext
+        {
+            Server = null!,
+            EndPoint = null!,
+            ClientStream = null!,
+            RemoteHostName = "127.0.0.1",
+            RemotePort = 80,
+            Promotion = CreateH1(),
+        };
+
+        Assert.AreEqual(H2H1InlinePromotionPath.Current, context.SelectStreamPath(),
+            "an unpromoted connection stays on the current path");
+
+        context.Promotion.ObserveClientWindowStall();
+
+        Assert.AreEqual(H2H1InlinePromotionPath.Inline, context.SelectStreamPath(),
+            "a promoted connection selects the inline path for subsequent streams");
+    }
+
+    [TestMethod]
+    public void LiveOriginLane_ResolvesHttp1AndExcludesH2Upstream()
+    {
+        var h1c = new Titanium.Web.Proxy.Models.TransparentProxyEndPoint(
+            System.Net.IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 80,
+            ForwardCleartext = true,
+        };
+        Assert.IsTrue(H2H1SessionlessFastPath.ResolveOriginIsHttp1Lane(h1c),
+            "a cleartext origin is an H1 lane");
+
+        var h1tls = new Titanium.Web.Proxy.Models.TransparentProxyEndPoint(
+            System.Net.IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+            UpstreamHttpProtocol = UpstreamHttpProtocol.Http11,
+            AllowHttpProtocolTranslation = true,
+        };
+        Assert.IsTrue(H2H1SessionlessFastPath.ResolveOriginIsHttp1Lane(h1tls),
+            "HTTP/1.1 with translation is an H1 lane");
+
+        var h2 = new Titanium.Web.Proxy.Models.TransparentProxyEndPoint(
+            System.Net.IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+            UpstreamHttpProtocol = UpstreamHttpProtocol.Http2,
+            AllowHttpProtocolTranslation = true,
+        };
+        Assert.IsFalse(H2H1SessionlessFastPath.ResolveOriginIsHttp1Lane(h2),
+            "an H2 upstream must never be a promotion target");
+    }
+
 }

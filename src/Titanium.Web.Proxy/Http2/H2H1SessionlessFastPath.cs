@@ -109,11 +109,26 @@ internal static partial class H2H1SessionlessFastPath
             ConnectHost = connectHost,
             ConnectPort = connectPort,
             Eligible = ConnectionEligible(server, endPoint),
-            Promotion = new H2H1InlinePromotion(originIsHttp1: true),
+            Promotion = new H2H1InlinePromotion(ResolveOriginIsHttp1Lane(endPoint)),
         };
         if (context.Eligible)
             HoistStaticDestination(context);
         return context;
+    }
+
+    /// <summary>
+    ///     Resolves the live origin lane for an H2-to-H1.x bridge connection. Cleartext origins and
+    ///     re-encrypting origins that explicitly resolve HTTP/1.1 with translation are HTTP/1.x lanes;
+    ///     H2 upstreams (HTTP/2 preference or coupled auto) are never promotion targets.
+    /// </summary>
+    internal static bool ResolveOriginIsHttp1Lane(ProxyEndPoint endPoint)
+    {
+        if (endPoint is not TransparentBaseProxyEndPoint transparent)
+            return false;
+        var upstreamProtocol = (endPoint as TransparentProxyEndPoint)?.UpstreamHttpProtocol
+            ?? UpstreamHttpProtocol.Auto;
+        var allowTranslation = (endPoint as TransparentProxyEndPoint)?.AllowHttpProtocolTranslation ?? false;
+        return H2H1InlinePromotion.OriginIsHttp1Lane(transparent.ForwardCleartext, upstreamProtocol, allowTranslation);
     }
 
     private static void HoistStaticDestination(H2H1BridgeContext context)
@@ -161,6 +176,9 @@ internal static partial class H2H1SessionlessFastPath
             task = Task.CompletedTask;
             return false;
         }
+
+        if (context.SelectStreamPath() == H2H1InlinePromotionPath.Inline)
+            Interlocked.Increment(ref context.InlinePathStreams);
 
         var decoded = context.Decoded;
         decoded.Reset();
@@ -1116,6 +1134,7 @@ internal static partial class H2H1SessionlessFastPath
                 var reserved = flow.TryReservePartial(streamId, want);
                 if (reserved == 0)
                 {
+                    connectionState.SessionlessH2H1?.Promotion.ObserveClientWindowStall();
                     var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
                     if (waitFor <= 0)
                         waitFor = 1;
@@ -1994,6 +2013,7 @@ internal static partial class H2H1SessionlessFastPath
             var reserved = flow.TryReservePartial(streamId, want);
             if (reserved == 0)
             {
+                connectionState.SessionlessH2H1?.Promotion.ObserveClientWindowStall();
                 var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
                 if (waitFor <= 0)
                     waitFor = 1;
@@ -2236,6 +2256,14 @@ internal sealed class H2H1BridgeContext
     public int? ConnectPort { get; init; }
     public bool Eligible { get; init; }
     internal H2H1InlinePromotion Promotion { get; init; } = H2H1InlinePromotion.Disabled;
+    internal long InlinePathStreams;
+
+    /// <summary>
+    ///     Reads the promotion state once per stream to select the path the next stream runs on. A promoted
+    ///     connection selects the inline origin-pool path; every unpromoted connection stays on the current path.
+    /// </summary>
+    internal H2H1InlinePromotionPath SelectStreamPath() =>
+        Promotion.IsPromoted ? H2H1InlinePromotionPath.Inline : H2H1InlinePromotionPath.Current;
     public int RoundRobin;
     public ConcurrentDictionary<string, long> InFlight { get; } = new();
     internal readonly H2H1DecodedRequest Decoded = new();
