@@ -1694,7 +1694,7 @@ public class H1InlineOriginTlsCoverageTests
             using (originRead)
             using (originWrite)
             {
-            var kernel = new OriginTlsKernel { FailRegisterReadForAny = true };
+            var kernel = new OriginTlsKernel { FailRegisterReadForOrigin = true };
                 byte[] clientCiphertext = ProtectRecords(clientSender, 23, Encoding.ASCII.GetBytes(WebSocketRequest));
                 var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
                     Handoff(clientRead, clientWrite, clientCiphertext));
@@ -2536,7 +2536,7 @@ public class H1InlineOriginTlsCoverageTests
                 "a non-IPv4 forward host cannot start the non-blocking connect");
 
             target.EndPoint.ForwardHost = "127.0.0.1";
-            var kernel = new OriginTlsKernel { FailRegisterReadForOrigin = true };
+            var kernel = new OriginTlsKernel { FailRegisterReadForAny = true };
             var failed = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
             Assert.AreEqual("Failed",
                 InvokePrivate(failed, "StartOriginTlsDial", "127.0.0.1")!.ToString(),
@@ -2568,6 +2568,7 @@ public class H1InlineOriginTlsCoverageTests
         using var client = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(client);
         SetField(connection, "_originTlsClient", client);
+        SetField(connection, "_client", -1);
         SetField(connection, "_origin", OriginDescriptor);
         SetField(connection, "_originHandshakePending", true);
         SetField(connection, "_originHandshakeCounted", 1);
@@ -2598,7 +2599,8 @@ public class H1InlineOriginTlsCoverageTests
         var connectConnection = new H1InlineConnection(connectKernel, proxy, target, ClientDescriptor);
         using var connectClient = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(connectClient);
-        SetField(connectConnection, "_origin", OriginDescriptor);
+        SetField(connectConnection, "_origin", 999999);
+        SetField(connectConnection, "_client", -1);
         SetField(connectConnection, "_originTlsClient", connectClient);
         SetField(connectConnection, "_originHandshakePending", true);
         SetField(connectConnection, "_originConnectPending", true);
@@ -2611,6 +2613,7 @@ public class H1InlineOriginTlsCoverageTests
         using var readClient = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(readClient);
         SetField(readConnection, "_origin", OriginDescriptor);
+        SetField(readConnection, "_client", -1);
         SetField(readConnection, "_originTlsClient", readClient);
         SetField(readConnection, "_originHandshakePending", true);
         SetField(readConnection, "_originConnectPending", false);
@@ -2625,6 +2628,7 @@ public class H1InlineOriginTlsCoverageTests
         using var retryClient = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(retryClient);
         SetField(retryConnection, "_origin", OriginDescriptor);
+        SetField(retryConnection, "_client", -1);
         SetField(retryConnection, "_originTlsClient", retryClient);
         SetField(retryConnection, "_originConnectPending", false);
         retryKernel.EnqueueSendError(OriginDescriptor, H1InlineErrors.LinuxAgain);
@@ -2639,6 +2643,7 @@ public class H1InlineOriginTlsCoverageTests
         using var fatalClient = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(fatalClient);
         SetField(fatalConnection, "_origin", OriginDescriptor);
+        SetField(fatalConnection, "_client", -1);
         SetField(fatalConnection, "_originTlsClient", fatalClient);
         SetField(fatalConnection, "_originHandshakePending", true);
         SetField(fatalConnection, "_originConnectPending", false);
@@ -2652,6 +2657,7 @@ public class H1InlineOriginTlsCoverageTests
         Assert.IsNotNull(disposedClient);
         disposedClient!.Dispose();
         SetField(disposedConnection, "_origin", OriginDescriptor);
+        SetField(disposedConnection, "_client", -1);
         SetField(disposedConnection, "_originTlsClient", disposedClient);
         SetField(disposedConnection, "_originHandshakePending", true);
         SetField(disposedConnection, "_originConnectPending", false);
@@ -2677,6 +2683,7 @@ public class H1InlineOriginTlsCoverageTests
         using var client = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
         Assert.IsNotNull(client);
         SetField(connection, "_origin", OriginDescriptor);
+        SetField(connection, "_client", -1);
         SetField(connection, "_originTlsClient", client);
         SetField(connection, "_originHandshakePending", true);
         Assert.AreEqual(false,
@@ -2804,6 +2811,7 @@ public class H1InlineOriginTlsCoverageTests
             var kernel = new OriginTlsKernel();
             var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
             SetField(connection, "_origin", OriginDescriptor);
+            SetField(connection, "_client", -1);
             SetField(connection, "_originTlsClient", client);
             SetField(connection, "_originHandshakePending", true);
             SetField(connection, "_originHandshakeCounted", 1);
