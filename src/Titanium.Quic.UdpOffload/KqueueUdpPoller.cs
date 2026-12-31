@@ -359,8 +359,9 @@ internal sealed class KqueueUdpRegistration : IDisposable
 ///     <para>
 ///         The thread waits on the queue only while a reader is parked. With nobody parked, a level-triggered filter on a
 ///         socket that still holds bytes stays ready, so a wait would return at once for a socket nobody is reading and the
-///         shard would spin a core; the monitor is used instead, and a park pulses it. Nothing is lost by that: the filter
-///         is never disarmed, so the wait that follows a park reports the datagram that arrived in between.
+///         shard would spin a core; the monitor is used instead, and a park pulses it. Nothing is lost by that: a report
+///         that finds no parked waiter disables the filter, and the next park re-enables it, so a datagram that arrived
+///         in between is still queued and the wait that follows reports it at once.
 ///     </para>
 /// </summary>
 internal sealed class KqueueUdpPoller : IDisposable
