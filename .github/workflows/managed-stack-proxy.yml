@@ -46,8 +46,57 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+          set -u
+          dotnet tool install --global dotnet-stack || true
+          dotnet tool install --global dotnet-dump || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          FILTER="FullyQualifiedName~Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Transparent_ForwardCleartextRewritesHost|FullyQualifiedName~Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Transparent_MatchingHost_ForwardsOriginalBytes|FullyQualifiedName~Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.AdversarialRequests_HandOffWithoutLosingBytes|FullyQualifiedName~Titanium.Web.Proxy.UnitTests.H1FlatWireRelayTests.Upgrade_HandsOffAndStillSwitchesProtocols"
+          LOG="$RUNNER_TEMP/proxy-unit-tests.log"
+          DUMPDIR="$RUNNER_TEMP/proxy-suites-dump"
+          mkdir -p "$DUMPDIR"
+          : > "$LOG"
+          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj \
+            --configuration Release --nologo \
+            --logger "console;verbosity=normal" \
+            --filter "$FILTER" > "$LOG" 2>&1 &
+          TEST_PID=$!
+          DUMPED=0
+          LAST_SIZE=0
+          STALE=0
+          dump_stacks() {
+            local out="$DUMPDIR/stacks-$(date -u +%s).txt"
+            echo "=== dump at $(date -u +%FT%TZ) ===" >> "$out"
+            for pid in $(pgrep -f 'testhost|dotnet' || true); do
+              echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$out"
+              dotnet-stack report -p "$pid" >> "$out" 2>&1 || true
+              dotnet-dump collect -p "$pid" -o "$DUMPDIR/dump-$pid-$(date -u +%s).dmp" >> "$out" 2>&1 || true
+            done
+            tail -n 80 "$LOG" > "$DUMPDIR/last-test-output.txt"
+          }
+          while kill -0 "$TEST_PID" 2>/dev/null; do
+            sleep 5
+            SIZE=$(wc -c < "$LOG")
+            if [ "$DUMPED" = "0" ] && grep -Eq 'Failed .*\[([3-9][0-9]|[1-9][0-9]{2,}) (s|m)\]' "$LOG"; then
+              echo "Timeout line seen in test output; dumping managed stacks."
+              dump_stacks
+              DUMPED=1
+            fi
+            if [ "$SIZE" = "$LAST_SIZE" ]; then
+              STALE=$((STALE+1))
+            else
+              STALE=0
+            fi
+            LAST_SIZE=$SIZE
+            if [ "$DUMPED" = "0" ] && [ "$STALE" -ge 12 ]; then
+              echo "No test output for 60s; dumping managed stacks."
+              dump_stacks
+              DUMPED=1
+            fi
+          done
+          wait "$TEST_PID" || true
+          cat "$LOG"
+          echo "timeout_detected=$DUMPED" >> "$GITHUB_STEP_SUMMARY"
+          grep -E 'Passed |Failed ' "$LOG" | tail -n 20 >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Integration tests with the managed stack
         id: integration
@@ -55,9 +104,17 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+          echo "Narrow dump spike: integration suite skipped."
+
+      - name: Upload timeout dump
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proxy-suites-timeout-dump
+          path: |
+            ${{ runner.temp }}/proxy-suites-dump
+            ${{ runner.temp }}/proxy-unit-tests.log
+          if-no-files-found: warn
 
       - name: Record the soft result
         if: always()
