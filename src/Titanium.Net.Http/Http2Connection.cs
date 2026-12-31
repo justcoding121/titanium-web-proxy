@@ -8,6 +8,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +20,9 @@ namespace Titanium.Net.Http;
 internal sealed class Http2Connection : IDisposable
 {
     private const int FrameHeaderBytes = 9;
+    private const int OutboundBufferBytes = 65536;
+    private const int OutboundChunkBytes = 16384;
+    private const int OutboundBufferMask = OutboundBufferBytes - 1;
     private const int MaxConcurrentStreams = 100;
     private const byte DataFrame = 0;
     private const byte HeadersFrame = 1;
@@ -39,17 +43,27 @@ internal sealed class Http2Connection : IDisposable
 
     private static readonly byte[] Preface = Encoding.ASCII.GetBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
-    private readonly TlsStream _tls;
+    private readonly Stream _tls;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly object _sync = new();
     private readonly Dictionary<int, Http2Stream> _streams = new();
     private readonly Http2HpackDecoder _decoder = new();
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly Action _onStateChanged;
     private readonly byte[] _header = new byte[FrameHeaderBytes];
     private readonly byte[] _payload = ArrayPool<byte>.Shared.Rent(16384);
+    private readonly byte[] _outbound = new byte[OutboundBufferBytes];
+    private readonly byte[] _outboundChunk = new byte[OutboundChunkBytes];
+    private readonly object _outboundSync = new();
+    private TaskCompletionSource _outboundSignal = NewSignal();
     private Task _readLoop = Task.CompletedTask;
     private TaskCompletionSource _windowChanged = NewSignal();
+    private long _outboundHead;
+    private long _outboundTail;
+    private bool _outboundDrainStarted;
+    private bool _outboundFaulted;
+    private Exception? _outboundError;
     private int _nextStreamId = 1;
     private int _activeStreams;
     private int _connectionSendWindow = 65535;
@@ -63,10 +77,11 @@ internal sealed class Http2Connection : IDisposable
     private byte[]? _pendingHeaderBlock;
     private int _pendingHeaderLength;
 
-    private Http2Connection(TlsStream tls, Action onStateChanged)
+    internal Http2Connection(Stream tls, Action onStateChanged)
     {
         _tls = tls;
         _onStateChanged = onStateChanged;
+        _lifetimeToken = _lifetime.Token;
         CreatedMs = Environment.TickCount64;
     }
 
@@ -562,7 +577,7 @@ internal sealed class Http2Connection : IDisposable
         ReleaseStream(stream);
     }
 
-    private async Task WriteFrameAsync(
+    internal async Task WriteFrameAsync(
         byte type,
         byte flags,
         int streamId,
@@ -570,7 +585,8 @@ internal sealed class Http2Connection : IDisposable
         CancellationToken cancellationToken,
         bool throwOnFailure = true)
     {
-        CancellationToken token = throwOnFailure ? cancellationToken : _lifetime.Token;
+        CancellationToken token = throwOnFailure ? cancellationToken : _lifetimeToken;
+        token.ThrowIfCancellationRequested();
         await _writeLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -590,18 +606,203 @@ internal sealed class Http2Connection : IDisposable
         CancellationToken token)
     {
         int total = FrameHeaderBytes + payload.Length;
-        byte[] frame = ArrayPool<byte>.Shared.Rent(total);
+        if (total > OutboundBufferBytes)
+        {
+            throw new HttpRequestException(HttpRequestError.HttpProtocolError, "The HTTP/2 frame exceeds the outbound buffer.");
+        }
+
+        while (true)
+        {
+            Task? waitTask = null;
+            TaskCompletionSource? signal = null;
+            bool startDrainer = false;
+            lock (_outboundSync)
+            {
+                token.ThrowIfCancellationRequested();
+                ThrowIfOutboundFaultedLocked();
+                int count = (int)(_outboundTail - _outboundHead);
+                if (OutboundBufferBytes - count >= total)
+                {
+                    WriteFrameToOutboundLocked(type, flags, streamId, payload);
+                    startDrainer = !_outboundDrainStarted;
+                    _outboundDrainStarted = true;
+                    signal = SwapOutboundSignalLocked();
+                }
+                else
+                {
+                    waitTask = _outboundSignal.Task;
+                }
+            }
+
+            if (waitTask is not null)
+            {
+                await waitTask.WaitAsync(token).ConfigureAwait(false);
+                continue;
+            }
+
+            signal?.TrySetResult();
+            if (startDrainer)
+            {
+                _ = DrainLoopAsync();
+            }
+
+            return;
+        }
+    }
+
+    private void WriteFrameToOutboundLocked(
+        byte type,
+        byte flags,
+        int streamId,
+        ReadOnlyMemory<byte> payload)
+    {
+        Span<byte> header = stackalloc byte[FrameHeaderBytes];
+        WriteHeader(header, type, flags, streamId, payload.Length);
+        int tail = (int)(_outboundTail & OutboundBufferMask);
+        tail = CopyToOutboundLocked(tail, header);
+        CopyToOutboundLocked(tail, payload.Span);
+        _outboundTail += FrameHeaderBytes + payload.Length;
+    }
+
+    private int CopyToOutboundLocked(int tail, ReadOnlySpan<byte> source)
+    {
+        if (source.Length == 0)
+        {
+            return tail;
+        }
+
+        int first = Math.Min(source.Length, OutboundBufferBytes - tail);
+        source[..first].CopyTo(_outbound.AsSpan(tail, first));
+        int remaining = source.Length - first;
+        if (remaining > 0)
+        {
+            source[first..].CopyTo(_outbound.AsSpan(0, remaining));
+        }
+
+        return (tail + source.Length) & OutboundBufferMask;
+    }
+
+    private void CopyFromOutboundLocked(int start, int length)
+    {
+        int first = Math.Min(length, OutboundBufferBytes - start);
+        _outbound.AsSpan(start, first).CopyTo(_outboundChunk.AsSpan(0, first));
+        int remaining = length - first;
+        if (remaining > 0)
+        {
+            _outbound.AsSpan(0, remaining).CopyTo(_outboundChunk.AsSpan(first, remaining));
+        }
+    }
+
+    private TaskCompletionSource SwapOutboundSignalLocked()
+    {
+        TaskCompletionSource previous = _outboundSignal;
+        _outboundSignal = NewSignal();
+        return previous;
+    }
+
+    private void ThrowIfOutboundFaultedLocked()
+    {
+        if (_outboundFaulted)
+        {
+            Exception error = _outboundError ?? new ObjectDisposedException(nameof(Http2Connection));
+            ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    private async Task DrainLoopAsync()
+    {
+        CancellationToken token = _lifetimeToken;
+        int batch = 0;
         try
         {
-            WriteHeader(frame, type, flags, streamId, payload.Length);
-            payload.Span.CopyTo(frame.AsSpan(FrameHeaderBytes));
-            await _tls.WriteAsync(frame.AsMemory(0, total), token).ConfigureAwait(false);
-            await _tls.FlushAsync(token).ConfigureAwait(false);
+            await Task.Yield();
+            while (true)
+            {
+                Task? waitTask = null;
+                int chunkLength = 0;
+                lock (_outboundSync)
+                {
+                    if (_outboundFaulted)
+                    {
+                        return;
+                    }
+
+                    int count = (int)(_outboundTail - _outboundHead);
+                    if (count == 0)
+                    {
+                        waitTask = _outboundSignal.Task;
+                    }
+                    else
+                    {
+                        int room = OutboundChunkBytes - batch;
+                        chunkLength = Math.Min(count, room);
+                        int start = (int)(_outboundHead & OutboundBufferMask);
+                        CopyFromOutboundLocked(start, chunkLength);
+                    }
+                }
+
+                if (waitTask is not null)
+                {
+                    batch = 0;
+                    await waitTask.WaitAsync(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                await _tls.WriteAsync(_outboundChunk.AsMemory(0, chunkLength), token).ConfigureAwait(false);
+                batch += chunkLength;
+                bool flush;
+                TaskCompletionSource signal;
+                lock (_outboundSync)
+                {
+                    _outboundHead += chunkLength;
+                    int remaining = (int)(_outboundTail - _outboundHead);
+                    flush = batch >= OutboundChunkBytes || remaining == 0;
+                    signal = SwapOutboundSignalLocked();
+                }
+
+                signal.TrySetResult();
+                if (flush)
+                {
+                    await _tls.FlushAsync(token).ConfigureAwait(false);
+                    batch = 0;
+                }
+            }
         }
-        finally
+        catch (OperationCanceledException ex)
         {
-            ArrayPool<byte>.Shared.Return(frame);
+            FailOutbound(ex);
         }
+        catch (ObjectDisposedException ex)
+        {
+            FailOutbound(ex);
+        }
+        catch (IOException ex)
+        {
+            FailOutbound(ex);
+            FailConnection(ex);
+        }
+        catch (Exception ex)
+        {
+            FailOutbound(ex);
+            FailConnection(ex);
+        }
+    }
+
+    private void FailOutbound(Exception error)
+    {
+        TaskCompletionSource signal;
+        lock (_outboundSync)
+        {
+            if (!_outboundFaulted)
+            {
+                _outboundFaulted = true;
+                _outboundError = error;
+            }
+
+            signal = SwapOutboundSignalLocked();
+        }
+
+        signal.TrySetResult();
     }
 
     private async Task ReadLoopAsync()
@@ -1151,7 +1352,7 @@ internal sealed class Http2Connection : IDisposable
         }
     }
 
-    private static void WriteHeader(byte[] buffer, byte type, byte flags, int streamId, int length)
+    private static void WriteHeader(Span<byte> buffer, byte type, byte flags, int streamId, int length)
     {
         buffer[0] = (byte)((length >> 16) & 0xFF);
         buffer[1] = (byte)((length >> 8) & 0xFF);
@@ -1179,6 +1380,7 @@ internal sealed class Http2Connection : IDisposable
             return;
         }
 
+        FailOutbound(new ObjectDisposedException(nameof(Http2Connection)));
         try
         {
             _lifetime.Cancel();
