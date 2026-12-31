@@ -54,7 +54,7 @@ internal readonly struct H1InlineIntake
 }
 
 /// <summary>
-///     The detached TLS record-layer state of an origin leg dialled and handshaken off the shard thread, handed back
+///     The detached TLS record-layer state of an origin leg after the on-shard non-blocking TLS handshake, attached
 ///     to the shard so the inline relay can encrypt the request and decrypt the response without a thread-pool hop.
 ///     Mirrors <see cref="H1InlineTlsHandoff" /> for the origin direction.
 /// </summary>

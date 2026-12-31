@@ -378,7 +378,7 @@ internal sealed class H1InlineReactor
             return true;
         }
 
-        /// <summary>Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it.</summary>
+        /// <summary>Queues an origin-TLS handoff for this shard to attach and wakes it; the origin connect and handshake run non-blockingly on the shard.</summary>
         public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
         {
             if (_wake < 0)
@@ -745,8 +745,8 @@ internal sealed class H1InlineReactor
         }
 
         /// <summary>
-        ///     Attaches origin-TLS handoffs produced off the shard thread. A null handoff is a failed dial, so the
-        ///     connection hands its untouched client back to the session path.
+        ///     Attaches origin-TLS handoffs queued for this shard; the origin connect and handshake run non-blockingly on
+        ///     the shard thread. A null handoff is a failed dial, so the connection hands its untouched client back to the session path.
         /// </summary>
         private void DrainOriginIntake()
         {

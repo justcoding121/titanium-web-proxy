@@ -111,8 +111,8 @@ internal interface IH1InlineKernel
     void Attach(H1InlineConnection connection, int client, int origin);
 
     /// <summary>
-    ///     Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it. A null
-    ///     <paramref name="handoff" /> signals that the dial failed, so the shard can hand the untouched client back.
+    ///     Queues an origin-TLS handoff for the shard to attach and wakes it; the origin connect and handshake run
+    ///     non-blockingly on the shard thread. A null <paramref name="handoff" /> signals that the dial failed, so the shard can hand the untouched client back.
     /// </summary>
     bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff);
 

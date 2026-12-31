@@ -2307,6 +2307,32 @@ public class H1InlineOriginTlsCoverageTests
     }
 
     [TestMethod]
+    public void OriginTlsClient_PlaceholderDisposeAsync_CompletesSynchronously()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        proxy.ServerCertificateValidationCallback += (_, args) =>
+        {
+            args.IsValid = true;
+            return Task.CompletedTask;
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        using var client = H1InlineOriginTlsClient.TryCreate(proxy, "127.0.0.1", endpoint);
+        Assert.IsNotNull(client);
+        var placeholder = typeof(H1InlineOriginTlsClient)
+            .GetField("_placeholder", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(client) as Stream;
+        Assert.IsNotNull(placeholder, "a validation callback builds the placeholder session stream");
+        var dispose = placeholder!.DisposeAsync();
+        Assert.IsTrue(dispose.IsCompletedSuccessfully,
+            "placeholder dispose must complete synchronously without blocking the shard");
+    }
+
+    [TestMethod]
     public void OriginTlsClient_NonBlockingHandshake_SucceedsOnLoopback()
     {
         RequireInlineHost();
