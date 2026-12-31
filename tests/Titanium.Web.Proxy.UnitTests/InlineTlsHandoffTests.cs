@@ -74,6 +74,81 @@ public class InlineTlsHandoffTests
 
     [TestMethod]
     [Timeout(60_000)]
+    public async Task HandleInlineTlsHandOff_NonBlockingDescriptor_CompletesHandoff()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "nonblocking-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+
+        var response = await SendDirectTlsHandoffAsync(proxy, endpoint, origin, nonBlockingServer: true);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("nonblocking-ok", response.Body);
+        Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandleInlineTlsHandOff_PlaintextTail_DisposesDetachBuffersWithoutPoolError()
+    {
+        using var cert = CreateOriginCert();
+        await using var origin = await LoopbackOrigin.Start(cert, "tail-origin-ok");
+        using var proxy = CreateProxy();
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = false,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+
+        var response = await SendDirectTlsHandoffAsync(proxy, endpoint, origin,
+            requestInHandoffPlaintext: true);
+
+        Assert.AreEqual(200, response.Status);
+        Assert.AreEqual("tail-origin-ok", response.Body);
+        Assert.IsTrue(origin.RequestReceived, "the origin must receive the forwarded request");
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public void NonBlockingDescriptor_GetStreamSucceedsAfterBlockingRestore()
+    {
+        (Socket client, Socket server) = PairSockets();
+        using (client)
+        {
+            server.Blocking = false;
+            int descriptor = (int)server.Handle;
+            server.SafeHandle.SetHandleAsInvalid();
+
+            using var adopted = new Socket(new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true));
+            adopted.Blocking = true;
+            Assert.IsTrue(adopted.Blocking, "the restore must leave the adopted socket blocking");
+            using var stream = new NetworkStream(adopted, ownsSocket: false);
+            byte[] payload = [1, 2, 3, 4];
+            client.Send(payload);
+            byte[] buffer = new byte[payload.Length];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                read += stream.Read(buffer, read, buffer.Length - read);
+            }
+
+            CollectionAssert.AreEqual(payload, buffer);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
     public async Task ReencryptingInlineListener_NonWebSocketRequest_ForwardsToTlsOrigin()
     {
         if (!IsInlineHost)
@@ -198,9 +273,15 @@ public class InlineTlsHandoffTests
     };
 
     private static async Task<InlineResponse> SendDirectTlsHandoffAsync(ProxyServer proxy,
-        TransparentProxyEndPoint endpoint, LoopbackOrigin origin)
+        TransparentProxyEndPoint endpoint, LoopbackOrigin origin, bool nonBlockingServer = false,
+        bool requestInHandoffPlaintext = false)
     {
         (Socket client, Socket server) = PairSockets();
+        if (nonBlockingServer)
+        {
+            server.Blocking = false;
+        }
+
         int descriptor = (int)server.Handle;
         server.SafeHandle.SetHandleAsInvalid();
         using (client)
@@ -215,18 +296,23 @@ public class InlineTlsHandoffTests
             using var receiver = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
 
             byte[] request = Encoding.ASCII.GetBytes("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
-            byte[] ciphertext = ProtectRecord(sender, request);
-            int sent = 0;
-            while (sent < ciphertext.Length)
+            if (!requestInHandoffPlaintext)
             {
-                sent += client.Send(ciphertext, sent, ciphertext.Length - sent, SocketFlags.None);
+                byte[] ciphertext = ProtectRecord(sender, request);
+                int sent = 0;
+                while (sent < ciphertext.Length)
+                {
+                    sent += client.Send(ciphertext, sent, ciphertext.Length - sent, SocketFlags.None);
+                }
             }
 
             client.Shutdown(SocketShutdown.Send);
 
             var handoff = new H1InlineTlsHandoff(
                 new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
-                Array.Empty<byte>(), Array.Empty<byte>(), SslProtocols.Tls13,
+                Array.Empty<byte>(),
+                requestInHandoffPlaintext ? request : Array.Empty<byte>(),
+                SslProtocols.Tls13,
                 TlsCipherSuite.TLS_AES_128_GCM_SHA256);
 
             var admit = typeof(ProxyServer).GetMethod("TryAdmitClientConnection",

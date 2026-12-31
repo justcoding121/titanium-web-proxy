@@ -19,6 +19,7 @@ namespace Titanium.Web.Proxy.Network;
 internal sealed class H1InlineReactor
 {
     private readonly H1InlineEndpoint _endpoint;
+    private readonly H1InlineRelayTarget _target;
     private readonly Shard[] _shards;
     private int _stop;
     private int _nextShard = -1;
@@ -58,6 +59,8 @@ internal sealed class H1InlineReactor
     {
         Server = server;
         _endpoint = endpoint;
+        _target = new H1InlineRelayTarget(endpoint.Lane, endpoint.EndPoint, endpoint.TryDialOrigin,
+            endpoint.RouteTable, static fd => LinuxEpollNative.Close(fd));
         _shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
         {
@@ -274,6 +277,8 @@ internal sealed class H1InlineReactor
         {
             shard.JoinThread();
         }
+
+        _target.DrainIdleOrigins();
     }
 
     /// <summary>One <c>epoll</c> shard: its listener, its wake eventfd, and the connections it serves.</summary>
@@ -296,8 +301,6 @@ internal sealed class H1InlineReactor
             _reactor = reactor;
             _index = index;
             Kernel = new LinuxEpollKernel(this);
-            Target = new H1InlineRelayTarget(reactor._endpoint.Lane, reactor._endpoint.EndPoint,
-                reactor._endpoint.TryDialOrigin, reactor._endpoint.RouteTable);
             _events = new byte[LinuxEpollNative.WaitSlots * LinuxEpollNative.EventStride];
         }
 
@@ -307,8 +310,8 @@ internal sealed class H1InlineReactor
         /// </summary>
         internal IH1InlineKernel Kernel { get; }
 
-        /// <summary>The lane, endpoint, and origin dial this shard relays for, built once per shard.</summary>
-        internal H1InlineRelayTarget Target { get; }
+        /// <summary>The lane, endpoint, and origin dial this shard relays for, shared across shards.</summary>
+        internal H1InlineRelayTarget Target => _reactor._target;
 
         internal int BoundPort { get; private set; }
 

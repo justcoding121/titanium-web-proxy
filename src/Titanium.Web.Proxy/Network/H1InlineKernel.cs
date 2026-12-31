@@ -133,13 +133,21 @@ internal interface IH1InlineKernel
 /// </summary>
 internal sealed class H1InlineRelayTarget
 {
+    private const int MaxIdleOrigins = 8;
+
+    private readonly int[] _idleOrigins = new int[MaxIdleOrigins];
+    private readonly Action<int>? _closeOrigin;
+    private readonly object _idleGate = new();
+    private int _idleOriginCount;
+
     internal H1InlineRelayTarget(H1FlatWireRelay.InlineRelayLane lane, TransparentBaseProxyEndPoint endPoint,
-        Func<int> dialOrigin, InlineRouteTable? routes = null)
+        Func<int> dialOrigin, InlineRouteTable? routes = null, Action<int>? closeOrigin = null)
     {
         Lane = lane;
         EndPoint = endPoint;
         DialOrigin = dialOrigin;
         Routes = routes;
+        _closeOrigin = closeOrigin;
     }
 
     /// <summary>The precomputed static route snapshot, or null when the listener has no configured routes.</summary>
@@ -156,6 +164,91 @@ internal sealed class H1InlineRelayTarget
 
     /// <summary>Dials one origin descriptor for a fresh client pair. Returns -1 when the dial fails.</summary>
     internal Func<int> DialOrigin { get; }
+
+    /// <summary>Idle origin descriptors currently held for reuse. Read by tests; never on the hot path.</summary>
+    internal int IdleOriginCount
+    {
+        get
+        {
+            lock (_idleGate)
+            {
+                return _idleOriginCount;
+            }
+        }
+    }
+
+    /// <summary>Pops an idle origin descriptor, or returns -1 when none is pooled.</summary>
+    internal int TryRentOrigin()
+    {
+        lock (_idleGate)
+        {
+            if (_idleOriginCount == 0)
+            {
+                return -1;
+            }
+
+            var index = --_idleOriginCount;
+            var fd = _idleOrigins[index];
+            _idleOrigins[index] = -1;
+            return fd;
+        }
+    }
+
+    /// <summary>Pushes a clean reusable origin descriptor, evicting and closing the oldest at capacity.</summary>
+    internal void ReturnOrigin(int fd)
+    {
+        if (fd < 0)
+        {
+            return;
+        }
+
+        int evicted = -1;
+        lock (_idleGate)
+        {
+            if (_idleOriginCount == MaxIdleOrigins)
+            {
+                evicted = _idleOrigins[0];
+                Array.Copy(_idleOrigins, 1, _idleOrigins, 0, MaxIdleOrigins - 1);
+                _idleOriginCount--;
+            }
+
+            _idleOrigins[_idleOriginCount++] = fd;
+        }
+
+        if (evicted >= 0)
+        {
+            _closeOrigin?.Invoke(evicted);
+        }
+    }
+
+    /// <summary>Closes every idle origin descriptor, called when the reactor or shard stops.</summary>
+    internal void DrainIdleOrigins()
+    {
+        int[] drained;
+        int count;
+        lock (_idleGate)
+        {
+            count = _idleOriginCount;
+            drained = count == 0 ? Array.Empty<int>() : new int[count];
+            for (var i = 0; i < count; i++)
+            {
+                drained[i] = _idleOrigins[i];
+                _idleOrigins[i] = -1;
+            }
+
+            _idleOriginCount = 0;
+        }
+
+        if (_closeOrigin is null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            _closeOrigin(drained[i]);
+        }
+    }
 }
 
 /// <summary>

@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -582,6 +583,45 @@ public sealed class TlsDetachTests
             TlsCipherSuite.TLS_AES_128_GCM_SHA256);
         closedDetach.Dispose();
         Assert.IsTrue(closedTransport.Disposed);
+    }
+
+    [TestMethod]
+    public void TlsStreamDetachDisposeSkipsBuffersItDoesNotOwn()
+    {
+        byte[] key = new byte[16];
+        byte[] iv = new byte[12];
+        key[0] = 25;
+        iv[0] = 26;
+        using var write = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        using var read = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, key, iv);
+        byte[] ciphertext = new byte[13];
+        byte[] plaintext = new byte[39];
+        for (int i = 0; i < plaintext.Length; i++)
+        {
+            plaintext[i] = (byte)(i + 1);
+        }
+
+        var transport = new TrackingStream(new MemoryStream());
+        var detach = new TlsStreamDetach(
+            new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+            transport,
+            leaveTransportOpen: false,
+            ciphertext,
+            0,
+            ciphertext.Length,
+            plaintext,
+            0,
+            plaintext.Length,
+            SslProtocols.Tls13,
+            TlsCipherSuite.TLS_AES_128_GCM_SHA256,
+            ownsCiphertextBuffer: false,
+            ownsPlaintextBuffer: false);
+
+        detach.Dispose();
+
+        Assert.IsTrue(transport.Disposed);
+        CollectionAssert.AreEqual(new byte[13], ciphertext);
+        CollectionAssert.AreEqual(Enumerable.Range(1, plaintext.Length).Select(i => (byte)i).ToArray(), plaintext);
     }
 
     [TestMethod]

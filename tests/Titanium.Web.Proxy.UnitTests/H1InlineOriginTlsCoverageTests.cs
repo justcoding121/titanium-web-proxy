@@ -1320,6 +1320,53 @@ public class H1InlineOriginTlsCoverageTests
     }
 
     [TestMethod]
+    public void OriginTlsHttpPhase_CleartextClientCloseRequest_StaysInlineAndClosesBothLegs()
+    {
+        var (proxy, target) = CreateTarget(originTls: true, forwardPort: 443, decryptSsl: false);
+        using (proxy)
+        {
+            var (originRead, originWrite, originSender, originKey, originIv) = CreateKeys();
+            using (originRead)
+            using (originWrite)
+            using (originSender)
+            using (var originVerifier = new TlsRecordProtector(TlsAeadSuite.Aes128Gcm, originKey, originIv))
+            {
+                const string request =
+                    "GET /close HTTP/1.1\r\nHost: origin.example\r\nConnection: close\r\n\r\n";
+                var kernel = new OriginTlsKernel();
+                kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes(request));
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+                connection.AttachOriginTls(OriginDescriptor, OriginHandoff(originRead, originWrite));
+
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.AreEqual(H1InlineHandoffReason.None, connection.LastHandoffReason,
+                    "a connection-close request stays on the inline path instead of handing off");
+                Assert.AreEqual(1, kernel.SentToOrigin.Count,
+                    "the close request is encrypted to the origin on the inline path");
+                Assert.AreEqual(request, DecryptOriginRecord(originVerifier, kernel.SentToOrigin[0]),
+                    "a lane that cannot reproduce the session path's Connection removal relays it verbatim");
+
+                if (!IsInlineHost)
+                {
+                    // Delivering the close response clears SO_LINGER through libc, which only the inline hosts load.
+                    return;
+                }
+
+                const string response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                kernel.EnqueueRecv(OriginDescriptor, ProtectRecords(originSender, 23,
+                    Encoding.ASCII.GetBytes(response)));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+                Assert.AreEqual(1, kernel.SentToClient.Count);
+                StringAssert.EndsWith(Encoding.ASCII.GetString(kernel.SentToClient[0]), "ok");
+                CollectionAssert.Contains(kernel.ShutdownWrites, ClientDescriptor,
+                    "the client write side is shut down after the response is delivered");
+                Assert.AreEqual(2, kernel.CloseCount, "both descriptors are closed after delivery");
+            }
+        }
+    }
+
+    [TestMethod]
     public void OriginTlsHttpPhase_DualTlsKeepAlive_ReusesEncryptedOriginWithoutHandoff()
     {
         var (proxy, target) = CreateTarget(originTls: true, forwardPort: 443);
