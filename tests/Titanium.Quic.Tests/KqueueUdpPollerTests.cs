@@ -185,10 +185,12 @@ public sealed class KqueueUdpPollerTests
         var waiter = new RecordingWaiter();
         Assert.IsFalse(ready.TryPark(waiter), "the recorded report is drained before parking");
         ready.ClearPending();
-        int changesBefore = hook.Changes.Count;
+        int changesBefore = hook.ChangeCount;
         Assert.IsTrue(ready.TryPark(waiter));
-        Assert.AreEqual(changesBefore + 1, hook.Changes.Count, "parking re-enables the disabled filter");
-        Assert.AreEqual(KqueueUdpPoller.FlagEnable, hook.Changes[^1].Flags);
+        MacKevent[] afterPark = hook.ChangesSince(changesBefore);
+        Assert.IsTrue(afterPark.Length >= 1, "parking re-enables the disabled filter");
+        Assert.AreEqual((nuint)201, afterPark[0].Ident, "the first change after the park is for the socket that was disabled");
+        Assert.AreEqual(KqueueUdpPoller.FlagEnable, afterPark[0].Flags, "parking re-enables the disabled filter");
 
         Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(3)),
             "the still-ready datagram reaches the reader that parks later");
@@ -1006,6 +1008,30 @@ public sealed class KqueueUdpPollerTests
         private int _next = 40;
 
         internal List<MacKevent> Changes { get; } = [];
+
+        internal int ChangeCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return Changes.Count;
+                }
+            }
+        }
+
+        internal MacKevent[] ChangesSince(int index)
+        {
+            lock (_gate)
+            {
+                if (index >= Changes.Count)
+                {
+                    return [];
+                }
+
+                return Changes.GetRange(index, Changes.Count - index).ToArray();
+            }
+        }
 
         internal List<int> Closed { get; } = [];
 
