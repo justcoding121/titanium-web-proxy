@@ -52,6 +52,12 @@ public partial class ProxyServer
             return false;
         }
 
+        var promoted = InlineH2HandoffPromoted(endPoint);
+        if (promoted && !inlineH2Reactors.ContainsKey(endPoint))
+        {
+            EnsureInlineH2ReactorFor((TransparentBaseProxyEndPoint)endPoint);
+        }
+
         inlineReactors.TryGetValue(endPoint, out var reactor);
         macInlineReactors.TryGetValue(endPoint, out var macReactor);
         inlineH2Reactors.TryGetValue(endPoint, out var h2Reactor);
@@ -81,7 +87,7 @@ public partial class ProxyServer
         }
 
         var negotiated = clientConnection.NegotiatedApplicationProtocol;
-        var admitsH2 = InlineAdmitsH2(endPoint, negotiated, upstreamProtocol, allowHttpProtocolTranslation)
+        var admitsH2 = InlineAdmitsH2(endPoint, negotiated, upstreamProtocol, allowHttpProtocolTranslation, promoted)
             && h2Reactor is not null;
         var admitsH1 = InlineAdmitsProtocol(negotiated) && (reactor is not null || macReactor is not null);
 

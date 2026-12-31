@@ -282,9 +282,8 @@ namespace Titanium.Web.Proxy.Http2
             // Dedicated writers (share the direction locks so control-frame paths cannot interleave).
             connectionState.ClientFrameWriter =
                 new Http2FrameWriter(clientStream, connectionState.ClientWriteLock);
-            var clientPromotion = sessionlessH2H1?.Promotion;
-            if (clientPromotion is not null)
-                connectionState.ClientFrameWriter.WriteLatencyObserver = clientPromotion.ObserveClientWriteLatency;
+            if (sessionlessH2H1 is not null)
+                connectionState.ClientFrameWriter.WriteLatencyObserver = sessionlessH2H1.ObserveClientWriteLatency;
             connectionState.ServerFrameWriter =
                 new Http2FrameWriter(serverStream, connectionState.ServerWriteLock);
             connectionState.AttachFrameWriterFaultTeardown();

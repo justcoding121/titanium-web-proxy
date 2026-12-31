@@ -1626,6 +1626,132 @@ public class H2H1FastPathTests
         Assert.IsTrue(StreamExtensions.RequiresExplicitFlush(new MemoryStream()));
     }
 
+    [TestMethod]
+    public async Task SmallRequest_DoesNotPromoteOrStartInlineH2Reactor()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        origin.Start();
+        ProxyServer.SetInlineH2AdmissionForTests(false);
+        try
+        {
+            await using var harness = FastHarness.Start(origin.Port);
+            var context = harness.State.SessionlessH2H1!;
+            Assert.IsFalse(ProxyServer.InlineH2AdmissionEnabled);
+            Assert.IsFalse(context.Server.HasInlineH2ReactorFor(context.EndPoint));
+            Assert.AreEqual(0, context.Server.InlineH2LazyStartAttempts);
+
+            await DrainFast(harness, 1);
+
+            Assert.IsFalse(context.PromotionGate.IsPromoted, "a small healthy request must not promote the gate");
+            Assert.IsFalse(context.Server.InlineH2HandoffPromoted(context.EndPoint));
+            Assert.AreEqual(0, context.Server.InlineH2LazyStartAttempts,
+                "a small unpromoted request must not start the inline H2 reactor");
+            Assert.IsFalse(context.Server.HasInlineH2ReactorFor(context.EndPoint));
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public async Task FastPathBackpressure_PromotesGateAndLazilyStartsReactorOnce()
+    {
+        ProxyServer.SetInlineH2AdmissionForTests(false);
+        try
+        {
+            await using var origin = new ScriptedOrigin();
+            origin.Start();
+            await using var harness = FastHarness.Start(origin.Port);
+            var context = harness.State.SessionlessH2H1!;
+            Assert.IsFalse(context.Server.HasInlineH2ReactorFor(context.EndPoint));
+            Assert.AreEqual(0, context.Server.InlineH2LazyStartAttempts);
+
+            context.ObserveClientBackpressure();
+
+            Assert.IsTrue(context.PromotionGate.IsPromoted, "client write backpressure must promote the gate");
+            Assert.IsTrue(context.Server.InlineH2HandoffPromoted(context.EndPoint),
+                "promotion must switch later H2-to-H1.x connections at handshake");
+            Assert.AreEqual(1, context.Server.InlineH2LazyStartAttempts,
+                "the first promotion lazily starts the inline H2 reactor once");
+            Assert.IsFalse(ProxyServer.InlineH2AdmissionEnabled, "the admission flag stays off");
+
+            context.ObserveClientBackpressure();
+            Assert.AreEqual(1, context.Server.InlineH2LazyStartAttempts,
+                "a repeated signal on a promoted gate must not start the reactor again");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public async Task FastPathSlowStreamStreak_PromotesGate()
+    {
+        ProxyServer.SetInlineH2AdmissionForTests(false);
+        try
+        {
+            await using var origin = new ScriptedOrigin();
+            origin.Start();
+            await using var harness = FastHarness.Start(origin.Port);
+            var context = harness.State.SessionlessH2H1!;
+            var slow = H2H1InlinePromotionGate.DefaultSlowStreamThresholdMicroseconds;
+
+            context.ObserveStreamCompletion(slow);
+            Assert.IsFalse(context.PromotionGate.IsPromoted, "one slow stream must not promote the gate");
+            Assert.AreEqual(0, context.Server.InlineH2LazyStartAttempts);
+
+            context.ObserveStreamCompletion(0);
+            context.ObserveStreamCompletion(slow);
+            Assert.IsFalse(context.PromotionGate.IsPromoted, "a healthy stream breaks the slow streak");
+
+            context.ObserveStreamCompletion(slow);
+            Assert.IsTrue(context.PromotionGate.IsPromoted, "consecutive slow streams promote the gate");
+            Assert.AreEqual(1, context.Server.InlineH2LazyStartAttempts);
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    public void PromotionGate_ChangesHandshakeSelectionButExcludesH2Upstream()
+    {
+        ProxyServer.SetInlineH2AdmissionForTests(false);
+        try
+        {
+            using var server = new ProxyServer();
+            var h1 = ForwardEndPoint(9);
+            var h2 = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = 443,
+                ForwardCleartext = false,
+                UpstreamHttpProtocol = UpstreamHttpProtocol.Http2,
+                AllowHttpProtocolTranslation = true,
+            };
+
+            var h1Gate = server.GetInlineH2PromotionGate(h1);
+            Assert.IsFalse(server.InlineH2HandoffPromoted(h1));
+            Assert.IsFalse(server.InlineH2HandoffPromoted(h2));
+
+            Assert.IsTrue(h1Gate.ObserveClientWindowStall());
+
+            Assert.IsTrue(server.InlineH2HandoffPromoted(h1),
+                "a promoted H2-to-H1.x lane must select the inline handoff path at handshake");
+            Assert.IsFalse(server.InlineH2HandoffPromoted(h2),
+                "an H2 upstream must never select the inline handoff path");
+            Assert.IsFalse(server.GetInlineH2PromotionGate(h2).Eligible);
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
     private static bool Eligible(ReverseProxyOptions options)
     {
         var server = new ProxyServer { ReverseProxy = options };

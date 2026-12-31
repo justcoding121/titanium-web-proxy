@@ -69,6 +69,38 @@ public class H2H1InlineAdmissionTests
     }
 
     [TestMethod]
+    public void Promoted_AdmitsEligibleLaneWithFlagOff()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 shard admission is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(null);
+        try
+        {
+            using var server = new ProxyServer(false, false, false)
+            {
+                EnableHttp2 = true,
+                UseManagedTlsStack = true,
+            };
+            var endpoint = EligibleEndpoint();
+            Assert.IsFalse(ProxyServer.InlineH2AdmissionEnabled);
+            Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2),
+                "flag off keeps an unpromoted lane on the session path");
+            Assert.IsTrue(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http2, promoted: true),
+                "a promoted h2tls→h1c lane is admitted with the flag off");
+            Assert.IsFalse(server.InlineAdmitsH2(endpoint, SslApplicationProtocol.Http11, promoted: true),
+                "promotion does not admit the h1.1 protocol lane");
+        }
+        finally
+        {
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
     public void FlagOn_AdmitsOnlyEligibleLinuxH2TlsToH1cLane()
     {
         if (!OperatingSystem.IsLinux())
@@ -471,6 +503,92 @@ public class H2H1InlineAdmissionTests
                 "the proof marker must count the successful inline H2 handoff");
             StringAssert.Contains(capturedError.ToString(), "inline-h2-admitted count=1",
                 "the flag must emit the inline H2 admission marker on stderr with the new count");
+        }
+        finally
+        {
+            if (acceptedClient is not null && !handedOff)
+            {
+                acceptedClient.Dispose();
+            }
+
+            server.Stop();
+            ProxyServer.SetInlineH2AdmissionForTests(null);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task FlagOff_PromotedGate_AdmitsH2HandoffAndStartsReactorLazily()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("The inline H2 handoff is Linux-only.");
+            return;
+        }
+
+        ProxyServer.SetInlineH2AdmissionForTests(null);
+        using var cert = CreateCert();
+        using var server = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = true,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = EligibleEndpoint(cert);
+        server.AddEndPoint(endpoint);
+        server.Start();
+        Socket? acceptedClient = null;
+        var handedOff = false;
+        try
+        {
+            Assert.IsFalse(ProxyServer.InlineH2AdmissionEnabled, "the admission flag stays off by default");
+            Assert.IsFalse(server.HasInlineH2ReactorFor(endpoint),
+                "flag-off boot must not start the H2 reactor before any promotion");
+            Assert.AreEqual(0, server.InlineH2LazyStartAttempts);
+
+            var gate = server.GetInlineH2PromotionGate(endpoint);
+            Assert.IsTrue(gate.ObserveClientWindowStall(), "backpressure must promote the lane gate");
+            Assert.IsTrue(server.InlineH2HandoffPromoted(endpoint));
+            Assert.IsFalse(server.HasInlineH2ReactorFor(endpoint));
+
+            using var pairListener = new TcpListener(IPAddress.Loopback, 0);
+            pairListener.Start();
+            using var pairClient = new TcpClient();
+            pairClient.Connect(IPAddress.Loopback, ((IPEndPoint)pairListener.LocalEndpoint).Port);
+            var acceptedSocket = pairListener.AcceptSocket();
+            acceptedClient = acceptedSocket;
+            using var connection = new TcpClientConnection(server, acceptedSocket);
+            var transport = connection.GetStream();
+            using var managed = new TlsStream(transport, leaveInnerStreamOpen: false);
+            using var clientTls = new TlsStream(pairClient.GetStream(), leaveInnerStreamOpen: false);
+            var serverAuth = managed.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = cert,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+            });
+            var clientAuth = clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls13,
+                ApplicationProtocols = [SslApplicationProtocol.Http2],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            });
+            await Task.WhenAll(serverAuth, clientAuth);
+
+            byte[] payload = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8.ToArray();
+            await clientTls.WriteAsync(payload);
+            await clientTls.FlushAsync();
+
+            connection.NegotiatedApplicationProtocol = SslApplicationProtocol.Http2;
+            Stream? fallback;
+            handedOff = server.TryHandOffManagedTlsToInline(endpoint, connection, managed, out fallback);
+
+            Assert.IsTrue(server.HasInlineH2ReactorFor(endpoint),
+                "the promoted handshake must lazily start the inline H2 reactor with the flag off");
+            Assert.IsTrue(handedOff, "a promoted h2 connection must hand off to the inline shard with the flag off");
+            Assert.IsNull(fallback, "the promoted connection must be admitted, not dropped or returned to the session path");
+            Assert.AreEqual(1, server.InlineH2AdmittedConnectionCount);
+            Assert.IsTrue(server.InlineH2LazyStartAttempts >= 1);
         }
         finally
         {

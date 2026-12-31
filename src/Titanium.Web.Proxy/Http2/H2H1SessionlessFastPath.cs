@@ -110,6 +110,7 @@ internal static partial class H2H1SessionlessFastPath
             ConnectPort = connectPort,
             Eligible = ConnectionEligible(server, endPoint),
             Promotion = new H2H1InlinePromotion(ResolveOriginIsHttp1Lane(endPoint)),
+            PromotionGate = server.GetInlineH2PromotionGate(endPoint),
         };
         if (context.Eligible)
             HoistStaticDestination(context);
@@ -176,9 +177,6 @@ internal static partial class H2H1SessionlessFastPath
             task = Task.CompletedTask;
             return false;
         }
-
-        if (context.SelectStreamPath() == H2H1InlinePromotionPath.Inline)
-            Interlocked.Increment(ref context.InlinePathStreams);
 
         var decoded = context.Decoded;
         decoded.Reset();
@@ -683,7 +681,7 @@ internal static partial class H2H1SessionlessFastPath
         try
         {
             if (started != 0)
-                context.Promotion.ObserveStreamCompletion(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
+                context.ObserveStreamCompletion(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
             state.SessionlessBody?.Return();
             state.SessionlessBody = null;
             if (wire != null)
@@ -1134,7 +1132,7 @@ internal static partial class H2H1SessionlessFastPath
                 var reserved = flow.TryReservePartial(streamId, want);
                 if (reserved == 0)
                 {
-                    connectionState.SessionlessH2H1?.Promotion.ObserveClientWindowStall();
+                    connectionState.SessionlessH2H1?.ObserveClientBackpressure();
                     var waitFor = Math.Min(want, Http2FlowController.PartialDataFrameFloor);
                     if (waitFor <= 0)
                         waitFor = 1;
@@ -2256,7 +2254,34 @@ internal sealed class H2H1BridgeContext
     public int? ConnectPort { get; init; }
     public bool Eligible { get; init; }
     internal H2H1InlinePromotion Promotion { get; init; } = H2H1InlinePromotion.Disabled;
-    internal long InlinePathStreams;
+    internal H2H1InlinePromotionGate PromotionGate { get; init; } = H2H1InlinePromotionGate.Disabled;
+
+    internal void ObserveClientBackpressure()
+    {
+        Promotion.ObserveClientWindowStall();
+        if (PromotionGate.ObserveClientWindowStall())
+            StartInlineReactorForPromotion();
+    }
+
+    internal void ObserveClientWriteLatency(long elapsedMicroseconds)
+    {
+        Promotion.ObserveClientWriteLatency(elapsedMicroseconds);
+        if (PromotionGate.ObserveClientWriteLatency(elapsedMicroseconds))
+            StartInlineReactorForPromotion();
+    }
+
+    internal void ObserveStreamCompletion(long elapsedMicroseconds)
+    {
+        Promotion.ObserveStreamCompletion(elapsedMicroseconds);
+        if (PromotionGate.ObserveStreamCompletion(elapsedMicroseconds))
+            StartInlineReactorForPromotion();
+    }
+
+    private void StartInlineReactorForPromotion()
+    {
+        if (EndPoint is TransparentBaseProxyEndPoint transparent)
+            Server.EnsureInlineH2ReactorFor(transparent);
+    }
 
     /// <summary>
     ///     Reads the promotion state once per stream to select the path the next stream runs on. A promoted
