@@ -1,6 +1,9 @@
 name: spike-alpn-diag
 
 on:
+  push:
+    branches:
+      - spike/alpn-origin-timeout
   workflow_dispatch:
 
 permissions:
