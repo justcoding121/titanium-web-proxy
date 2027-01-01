@@ -159,6 +159,13 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     public TlsAlgorithmPolicy AlgorithmPolicy { get; set; }
 
     /// <summary>
+    /// Gets or sets an explicit TLS cipher suite id list for the managed handshake. Null keeps the
+    /// engine defaults. Used by the benchmark harness to offer only one TLS 1.2 cipher on platforms
+    /// without a BCL cipher suite policy.
+    /// </summary>
+    internal ushort[]? TlsCipherSuites { get; set; }
+
+    /// <summary>
     /// Gets or sets whether a managed handshake may resume a TLS 1.3 session ticket this handler stored for
     /// the same origin. True by default, which is what <see cref="SocketsHttpHandler"/> does and what makes a
     /// pooled client cheap: the second and later connections to an origin skip the certificate and the
@@ -1001,6 +1008,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
             FingerprintProfile = FingerprintProfile,
             AllowManagedStackUnderFips = AllowManagedStackUnderFips,
             AlgorithmPolicy = AlgorithmPolicy,
+            CipherSuites = TlsCipherSuites,
             SessionCache = Sessions,
         });
         bool handedOff = false;

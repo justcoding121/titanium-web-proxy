@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Security.Cryptography;
 
 namespace Titanium.Tls;
 
@@ -89,6 +90,7 @@ internal sealed class HandshakeReassembler
     private byte[] _buffer;
     private readonly int _maxMessage;
     private int _length;
+    private int _used;
 
     internal HandshakeReassembler(int maxMessageBytes = HandshakeFraming.DefaultMaxMessageBytes)
     {
@@ -118,9 +120,11 @@ internal sealed class HandshakeReassembler
             return;
         }
 
+        CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _used));
         ArrayPool<byte>.Shared.Return(_buffer);
         _buffer = [];
         _length = 0;
+        _used = 0;
     }
 
     internal bool TryAppend(ReadOnlySpan<byte> fragment, out HandshakeAlert alert)
@@ -146,6 +150,11 @@ internal sealed class HandshakeReassembler
 
         fragment.CopyTo(_buffer.AsSpan(_length));
         _length += fragment.Length;
+        if (_length > _used)
+        {
+            _used = _length;
+        }
+
         if (_length >= HandshakeFraming.HeaderLength)
         {
             int bodyLength = (_buffer[1] << 16) | (_buffer[2] << 8) | _buffer[3];
@@ -225,9 +234,11 @@ internal sealed class HandshakeReassembler
 
         if (_buffer.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _used));
             ArrayPool<byte>.Shared.Return(_buffer);
         }
 
         _buffer = next;
+        _used = _length;
     }
 }

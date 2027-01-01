@@ -68,6 +68,7 @@ internal sealed class TlsOutput
     private readonly TlsEvent[] _events = new TlsEvent[8];
     private readonly TlsSegment[] _segments = new TlsSegment[8];
     private int _length;
+    private int _used;
     private int _eventCount;
     private int _segmentCount;
 
@@ -101,8 +102,10 @@ internal sealed class TlsOutput
         {
             // A socket keeps a reference to the last buffer a write used. Returning the buffer to the
             // shared pool means that reference costs an idle connection nothing.
+            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _used));
             ArrayPool<byte>.Shared.Return(_bytes);
             _bytes = [];
+            _used = 0;
         }
 
         Clear();
@@ -144,6 +147,10 @@ internal sealed class TlsOutput
         Ensure(_length + bytes.Length);
         bytes.CopyTo(_bytes.AsSpan(_length));
         _length += bytes.Length;
+        if (_length > _used)
+        {
+            _used = _length;
+        }
     }
 
     private void Ensure(int length)
@@ -172,10 +179,12 @@ internal sealed class TlsOutput
 
         if (_bytes.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_bytes.AsSpan(0, _used));
             ArrayPool<byte>.Shared.Return(_bytes);
         }
 
         _bytes = next;
+        _used = _length;
     }
 
     internal void AddEvent(TlsEventKind kind, byte alert = 0)
@@ -210,6 +219,7 @@ internal sealed partial class TlsEngine : IDisposable
     private bool _keepRecordBuffer;
     private int _stashLength;
     private int _stashHighWater;
+    private int _bodyUsed;
     private int _pendingHandshake;
     private int _emptyRecords;
 
@@ -285,6 +295,9 @@ internal sealed partial class TlsEngine : IDisposable
 
     /// <summary>When set, a protected alert is recorded and <see cref="TlsStream"/> writes it under the write lock.</summary>
     internal bool DeferSealedAlerts { get; set; }
+
+    /// <summary>When set, a client offers only these cipher suites, in this order.</summary>
+    internal ushort[]? ClientCipherSuites { get; set; }
 
     internal bool HasDeferredAlert { get; private set; }
 
@@ -786,6 +799,7 @@ internal sealed partial class TlsEngine : IDisposable
         // The body and the reassembler are one page. The record stash is rented only when a
         // record needs it, and returned once that record has been consumed.
         _body = ArrayPool<byte>.Shared.Rent(4096);
+        _bodyUsed = 0;
         _handshake = new HandshakeReassembler(_maxHandshakeMessage);
         _buffersReady = true;
     }
@@ -811,10 +825,12 @@ internal sealed partial class TlsEngine : IDisposable
         byte[] next = ArrayPool<byte>.Shared.Rent(size);
         if (_body.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_body.AsSpan(0, _bodyUsed));
             ArrayPool<byte>.Shared.Return(_body);
         }
 
         _body = next;
+        _bodyUsed = 0;
     }
 
     internal void ReleaseIdleBuffers()
@@ -912,8 +928,10 @@ internal sealed partial class TlsEngine : IDisposable
     {
         if (_body.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_body.AsSpan(0, _bodyUsed));
             ArrayPool<byte>.Shared.Return(_body);
             _body = [];
+            _bodyUsed = 0;
         }
 
         _handshake?.Return();
@@ -1061,6 +1079,11 @@ internal sealed partial class TlsEngine : IDisposable
             if (needMore)
             {
                 return true;
+            }
+
+            if (bodyLength > _bodyUsed)
+            {
+                _bodyUsed = bodyLength;
             }
 
             _pendingHandshake -= HandshakeFraming.HeaderLength + bodyLength;

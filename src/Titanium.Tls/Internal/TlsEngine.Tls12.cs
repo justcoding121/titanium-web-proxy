@@ -133,9 +133,8 @@ internal sealed partial class TlsEngine
     private byte[]? BuildClientHelloOfferingTls12()
     {
         bool tls13 = OffersTls13;
-        _offeredCiphers = tls13
-            ? [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8]
-            : [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8];
+        ushort[] ciphers = OfferedTls12ClientCiphers(tls13);
+        _offeredCiphers = ciphers;
         _offeredCount = 0;
         Span<byte> share = stackalloc byte[128];
         if (tls13)
@@ -151,7 +150,7 @@ internal sealed partial class TlsEngine
 
         var buffer = new byte[capacity];
         TlsWriter writer = TlsWriter.Over(buffer);
-        if (!TryWriteTls12HelloHeader(ref writer, tls13, out int lengthAt, out int extensionsLengthAt)
+        if (!TryWriteTls12HelloHeader(ref writer, ciphers, out int lengthAt, out int extensionsLengthAt)
             || !TryWriteTls12HelloExtensions(ref writer, tls13, share[.._publicLength])
             || !writer.TryPatchLength(extensionsLengthAt, 2)
             || !writer.TryPatchLength(lengthAt, 3))
@@ -162,6 +161,30 @@ internal sealed partial class TlsEngine
         var hello = new byte[writer.Written];
         buffer.AsSpan(0, writer.Written).CopyTo(hello);
         return hello;
+    }
+
+    private ushort[] OfferedTls12ClientCiphers(bool tls13)
+    {
+        ushort[] defaults = tls13
+            ? [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8]
+            : [0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8];
+        ushort[]? pinned = ClientCipherSuites;
+        if (pinned is null)
+        {
+            return defaults;
+        }
+
+        var offered = new ushort[pinned.Length];
+        int count = 0;
+        foreach (ushort suite in pinned)
+        {
+            if (Contains(defaults, suite) && !Contains(offered.AsSpan(0, count), suite))
+            {
+                offered[count++] = suite;
+            }
+        }
+
+        return count == offered.Length ? offered : offered.AsSpan(0, count).ToArray();
     }
 
     private int Tls12HelloCapacity(bool tls13)
@@ -181,23 +204,29 @@ internal sealed partial class TlsEngine
         return 1024 + variable;
     }
 
-    private bool TryWriteTls12HelloHeader(ref TlsWriter writer, bool tls13, out int lengthAt, out int extensionsLengthAt)
+    private bool TryWriteTls12HelloHeader(ref TlsWriter writer, ushort[] ciphers, out int lengthAt, out int extensionsLengthAt)
     {
         lengthAt = 0;
         extensionsLengthAt = 0;
-        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello) || !writer.TryReserveLength(3, out lengthAt))
+        if (!writer.TryWriteUInt8((byte)HandshakeType.ClientHello)
+            || !writer.TryReserveLength(3, out lengthAt)
+            || !writer.TryWriteUInt16(0x0303)
+            || !writer.TryWrite(_clientRandom)
+            || !writer.TryWriteVector8(_legacySessionId)
+            || !writer.TryWriteUInt16((ushort)(ciphers.Length * 2)))
         {
             return false;
         }
 
-        ReadOnlySpan<byte> ciphers = tls13
-            ? [0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0xCC, 0xA9, 0xCC, 0xA8]
-            : [0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30, 0xCC, 0xA9, 0xCC, 0xA8];
-        return writer.TryWriteUInt16(0x0303)
-            && writer.TryWrite(_clientRandom)
-            && writer.TryWriteVector8(_legacySessionId)
-            && writer.TryWriteVector16(ciphers)
-            && writer.TryWriteVector8([0])
+        foreach (ushort cipher in ciphers)
+        {
+            if (!writer.TryWriteUInt16(cipher))
+            {
+                return false;
+            }
+        }
+
+        return writer.TryWriteVector8([0])
             && writer.TryReserveLength(2, out extensionsLengthAt);
     }
 

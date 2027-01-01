@@ -148,6 +148,7 @@ internal sealed class TranscriptStore : IDisposable
             return;
         }
 
+        CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
         ArrayPool<byte>.Shared.Return(_buffer);
         _buffer = [];
         _length = 0;
@@ -163,6 +164,7 @@ internal sealed class TranscriptStore : IDisposable
         _disposed = true;
         if (_buffer.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
             ArrayPool<byte>.Shared.Return(_buffer);
         }
 
@@ -192,6 +194,7 @@ internal sealed class TranscriptStore : IDisposable
 
         if (_buffer.Length > 0)
         {
+            CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _length));
             ArrayPool<byte>.Shared.Return(_buffer);
         }
 

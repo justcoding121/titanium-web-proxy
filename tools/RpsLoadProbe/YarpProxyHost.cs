@@ -22,6 +22,19 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </summary>
 internal sealed class YarpProxyHost : IDisposable
 {
+    internal const TlsCipherSuite Tls13CipherSuite = TlsCipherSuite.TLS_AES_128_GCM_SHA256;
+    internal const TlsCipherSuite Tls12CipherSuite = TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+
+    /// <summary>
+    /// Windows Schannel has no per-listener cipher suite policy in .NET. On non-Windows the listener
+    /// pins its own suites; on Windows the peer comparison client restricts its TLS 1.2 offer to the
+    /// same AES-128-GCM suite so Schannel has only that common suite to select.
+    /// </summary>
+    internal static bool PinsCipherSuitesOnServer => !OperatingSystem.IsWindows();
+
+    internal static IReadOnlyList<TlsCipherSuite> PinnedCipherSuites(bool tls12) =>
+        tls12 ? [Tls12CipherSuite] : [Tls13CipherSuite];
+
     private readonly WebApplication app;
     private readonly X509Certificate2? serverCertificate;
 
@@ -413,9 +426,17 @@ internal sealed class YarpProxyHost : IDisposable
                         https.ServerCertificate = cert!;
                         // HTTP/3 needs TLS 1.3; keep 1.2 for H1/H2 terminate arms. A --tls12 run
                         // pins the peer to 1.2 so the compare-tls-cost h1tls12-* rows stay comparable.
-                        https.SslProtocols = TitaniumCliHost.Tls12Requested
+                        var tls12 = TitaniumCliHost.Tls12Requested;
+                        https.SslProtocols = tls12
                             ? SslProtocols.Tls12
                             : SslProtocols.Tls13;
+                        // Pin the matching AES-128-GCM suite (TLS 1.3 or TLS 1.2) like Titanium where
+                        // the platform backend allows an explicit per-listener cipher policy.
+                        if (PinsCipherSuitesOnServer)
+                        {
+                            https.OnAuthenticate = (_, ssl) =>
+                                ssl.CipherSuitesPolicy = new CipherSuitesPolicy(PinnedCipherSuites(tls12));
+                        }
                     });
                 }
             }

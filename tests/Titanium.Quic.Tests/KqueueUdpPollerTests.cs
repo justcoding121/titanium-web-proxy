@@ -140,13 +140,62 @@ public sealed class KqueueUdpPollerTests
         registration.ClearPending();
         Assert.IsFalse(registration.HasBuffered);
 
-        // The filter is level triggered and never masked, so the next arrival reaches a parked reader with no change at all.
+        // The report landed with nobody parked, so the filter was disabled; the next park re-enables it and the
+        // level-triggered datagram still reports at once.
         int changesBefore = hook.Changes.Count;
         Assert.IsTrue(registration.TryPark(waiter));
+        Assert.AreEqual(changesBefore + 1, hook.Changes.Count, "parking re-enables the filter disabled by the unclaimed report");
+        Assert.AreEqual(KqueueUdpPoller.FlagEnable, hook.Changes[^1].Flags);
+        int changesAfterArm = hook.Changes.Count;
         hook.Deliver(9);
         Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(2)));
-        Assert.AreEqual(changesBefore, hook.Changes.Count, "parking and reporting issue no kevent change");
+        Assert.AreEqual(changesAfterArm, hook.Changes.Count, "a parked receive issues no kevent change");
         registration.Dispose();
+    }
+
+    [TestMethod]
+    public void AReadySocketWithNoWaiterDisarmsInsteadOfSpinningAndALaterParkReceivesIt()
+    {
+        var hook = new FakeKqueueHook();
+        using var shard = new KqueueUdpPoller(hook, 0);
+        KqueueUdpRegistration ready = shard.Register(201)!;
+        KqueueUdpRegistration other = shard.Register(202)!;
+        ready.ClearPending();
+        other.ClearPending();
+
+        // A level-triggered socket stays ready while a reader is parked on another socket, so the shard is in its kevent
+        // wait branch and a still-armed ready filter would return from every wait for a descriptor nobody is reading.
+        hook.ReadyLevel(201);
+        var otherWaiter = new RecordingWaiter();
+        Assert.IsTrue(other.TryPark(otherWaiter));
+
+        Assert.IsTrue(SpinWait.SpinUntil(() => ready.HasBuffered, TimeSpan.FromSeconds(3)),
+            "the unclaimed report is recorded");
+        Assert.IsTrue(SpinWait.SpinUntil(() => hook.IsReadDisabled(201), TimeSpan.FromSeconds(3)),
+            "a report with no waiter disables the level-triggered read filter");
+
+        int settledWaits = shard.Waits;
+        Thread.Sleep(250);
+        int spinWaits = shard.Waits - settledWaits;
+        Assert.IsTrue(spinWaits <= 25,
+            "a ready socket with no waiter must not keep the shard spinning in kevent; saw " + spinWaits + " waits in 250 ms");
+
+        // The datagram was not lost: the pending report still makes the caller drain at once, and once drained a later
+        // park re-enables the filter and receives the still-ready socket without losing the datagram.
+        var waiter = new RecordingWaiter();
+        Assert.IsFalse(ready.TryPark(waiter), "the recorded report is drained before parking");
+        ready.ClearPending();
+        int changesBefore = hook.ChangeCount;
+        Assert.IsTrue(ready.TryPark(waiter));
+        MacKevent[] afterPark = hook.ChangesSince(changesBefore);
+        Assert.IsTrue(afterPark.Length >= 1, "parking re-enables the disabled filter");
+        Assert.AreEqual((nuint)201, afterPark[0].Ident, "the first change after the park is for the socket that was disabled");
+        Assert.AreEqual(KqueueUdpPoller.FlagEnable, afterPark[0].Flags, "parking re-enables the disabled filter");
+
+        Assert.IsTrue(SpinWait.SpinUntil(() => waiter.ReadableCount == 1, TimeSpan.FromSeconds(3)),
+            "the still-ready datagram reaches the reader that parks later");
+        ready.Dispose();
+        other.Dispose();
     }
 
     [TestMethod]
@@ -952,9 +1001,37 @@ public sealed class KqueueUdpPollerTests
 
         private readonly Queue<int> _ready = new();
 
+        private readonly HashSet<int> _levelReady = [];
+
+        private readonly HashSet<int> _disabled = [];
+
         private int _next = 40;
 
         internal List<MacKevent> Changes { get; } = [];
+
+        internal int ChangeCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return Changes.Count;
+                }
+            }
+        }
+
+        internal MacKevent[] ChangesSince(int index)
+        {
+            lock (_gate)
+            {
+                if (index >= Changes.Count)
+                {
+                    return [];
+                }
+
+                return Changes.GetRange(index, Changes.Count - index).ToArray();
+            }
+        }
 
         internal List<int> Closed { get; } = [];
 
@@ -971,6 +1048,24 @@ public sealed class KqueueUdpPollerTests
         private int _lastWaitTimeout;
 
         internal int LastWaitTimeout => Volatile.Read(ref _lastWaitTimeout);
+
+        /// <summary>Marks a descriptor as level-triggered ready until its read filter is disabled or deleted.</summary>
+        internal void ReadyLevel(int descriptor)
+        {
+            lock (_gate)
+            {
+                _ = _levelReady.Add(descriptor);
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        internal bool IsReadDisabled(int descriptor)
+        {
+            lock (_gate)
+            {
+                return _disabled.Contains(descriptor);
+            }
+        }
 
         /// <summary>Makes the next <paramref name="count"/> waits throw, the way an interrupted or failing syscall would.</summary>
         internal void FaultWaits(int count) => Interlocked.Exchange(ref _faultsLeft, count);
@@ -1013,6 +1108,29 @@ public sealed class KqueueUdpPollerTests
                 return -1;
             }
 
+            if (change.Filter == KqueueUdpPoller.FilterRead)
+            {
+                int descriptor = (int)change.Ident;
+                lock (_gate)
+                {
+                    if ((change.Flags & KqueueUdpPoller.FlagDisable) != 0)
+                    {
+                        _ = _disabled.Add(descriptor);
+                    }
+                    else if ((change.Flags & (KqueueUdpPoller.FlagEnable | KqueueUdpPoller.FlagAdd)) != 0)
+                    {
+                        _ = _disabled.Remove(descriptor);
+                    }
+                    else if ((change.Flags & KqueueUdpPoller.FlagDelete) != 0)
+                    {
+                        _ = _disabled.Remove(descriptor);
+                        _ = _levelReady.Remove(descriptor);
+                    }
+
+                    Monitor.PulseAll(_gate);
+                }
+            }
+
             return 0;
         }
 
@@ -1034,7 +1152,8 @@ public sealed class KqueueUdpPollerTests
 
             lock (_gate)
             {
-                if (_ready.Count == 0)
+                bool ready = _ready.Count > 0 || HasEnabledLevelReadyLocked();
+                if (!ready)
                 {
                     _ = Monitor.Wait(_gate, Math.Min(timeoutMilliseconds, 20));
                 }
@@ -1053,8 +1172,41 @@ public sealed class KqueueUdpPollerTests
                     count++;
                 }
 
+                if (count == 0)
+                {
+                    foreach (int descriptor in _levelReady)
+                    {
+                        if (count >= events.Length || _disabled.Contains(descriptor))
+                        {
+                            continue;
+                        }
+
+                        events[count] = new MacKevent
+                        {
+                            Ident = (nuint)descriptor,
+                            Filter = KqueueUdpPoller.FilterRead,
+                            Flags = 0,
+                            UserData = descriptor,
+                        };
+                        count++;
+                    }
+                }
+
                 return count;
             }
+        }
+
+        private bool HasEnabledLevelReadyLocked()
+        {
+            foreach (int descriptor in _levelReady)
+            {
+                if (!_disabled.Contains(descriptor))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public void Close(int queue)

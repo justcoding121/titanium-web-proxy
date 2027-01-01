@@ -33,9 +33,10 @@ internal interface IKqueueWaiter
 
 /// <summary>
 ///     One socket's slot on a <see cref="KqueueUdpPoller" /> shard. The read filter is added <b>once</b> and is <b>level
-///     triggered</b>, so the steady state issues no <c>kevent</c> change at all: a datagram that arrives between a drain
-///     and the next park leaves the filter ready, and the next wait reports it. That property is why a report can never be
-///     lost, and why the filter needs no per-receive arm or mask.
+///     triggered</b>. A steady run of receives issues no <c>kevent</c> change: while a waiter is parked the filter stays
+///     enabled, so a datagram that arrives between a drain and the next park still reports. When a report lands with nobody
+///     parked the filter is disabled, which keeps a level-triggered ready socket from waking every wait while no reader is
+///     there; the next park re-enables it and the still-queued datagram reports at once.
 /// </summary>
 internal sealed class KqueueUdpRegistration : IDisposable
 {
@@ -50,6 +51,10 @@ internal sealed class KqueueUdpRegistration : IDisposable
     private IKqueueWaiter? _inFlight;
 
     private int _registered;
+
+    // 1 while the read filter is enabled. It starts enabled after EV_ADD and is disabled only when a report lands with no
+    // parked waiter, so a level-triggered ready socket cannot spin the shard until a reader parks again.
+    private int _armed = 1;
 
     // Set when a report arrived and no reader took it, which happens between the drain that emptied the socket and the
     // park that follows. It is what DatagramPending answers, so the connection loop does not need a poll(2) per receive.
@@ -128,6 +133,14 @@ internal sealed class KqueueUdpRegistration : IDisposable
             // dequeue and decrement before the increment lands. Raising it after releasing the gate let the shard take the
             // waiter first and drive the shard-wide parked count negative, which made the loop believe a reader was still
             // waiting when none was.
+            if (Volatile.Read(ref _armed) == 0)
+            {
+                // The filter was disabled when a report found no reader. Re-enable it under the same gate that records the
+                // park so an earlier disable cannot land after this enable and leave the parked reader asleep.
+                Volatile.Write(ref _armed, 1);
+                Shard.EnableRead(Descriptor);
+            }
+
             Shard.NoteParked();
             return true;
         }
@@ -220,6 +233,15 @@ internal sealed class KqueueUdpRegistration : IDisposable
                 if (_waiters.Count == 0)
                 {
                     Volatile.Write(ref _pending, 1);
+                    if (Volatile.Read(ref _armed) != 0)
+                    {
+                        // Nobody is reading. Leave a level-triggered filter armed and the next wait returns the same ready
+                        // descriptor forever, spending a core in kevent. Disable it here, under the same gate that re-arms
+                        // on park, and the queued datagram is reported when a reader parks again.
+                        Volatile.Write(ref _armed, 0);
+                        Shard.DisableRead(Descriptor);
+                    }
+
                     return;
                 }
 
@@ -330,15 +352,16 @@ internal sealed class KqueueUdpRegistration : IDisposable
 ///     <see cref="EventsPerShard" />-entry event buffer (256 × 32 B = 8 KiB, allocated once per shard and reused by every
 ///     wait).
 ///     <para>
-///         Every socket it watches is registered <b>once</b> with <c>EVFILT_READ | EV_ADD</c> and is <b>level</b>
-///         triggered, and every wait is <c>kevent(nchanges = 0)</c>. A receive issues no change at all, and it no longer
-///         calls <c>poll(2)</c>: the shard's own report is the pending flag.
+    ///         Every socket it watches is registered <b>once</b> with <c>EVFILT_READ | EV_ADD</c> and is <b>level</b>
+    ///         triggered, and a steady receive issues no change at all. When a report lands with nobody parked its filter
+    ///         is disabled and re-enabled on the next park, so a ready socket with no reader cannot spin the shard's wait.
 ///     </para>
 ///     <para>
 ///         The thread waits on the queue only while a reader is parked. With nobody parked, a level-triggered filter on a
 ///         socket that still holds bytes stays ready, so a wait would return at once for a socket nobody is reading and the
-///         shard would spin a core; the monitor is used instead, and a park pulses it. Nothing is lost by that: the filter
-///         is never disarmed, so the wait that follows a park reports the datagram that arrived in between.
+///         shard would spin a core; the monitor is used instead, and a park pulses it. Nothing is lost by that: a report
+///         that finds no parked waiter disables the filter, and the next park re-enables it, so a datagram that arrived
+///         in between is still queued and the wait that follows reports it at once.
 ///     </para>
 /// </summary>
 internal sealed class KqueueUdpPoller : IDisposable
@@ -362,6 +385,10 @@ internal sealed class KqueueUdpPoller : IDisposable
     internal const ushort FlagAdd = 1;
 
     internal const ushort FlagDelete = 2;
+
+    internal const ushort FlagEnable = 4;
+
+    internal const ushort FlagDisable = 8;
 
     internal const ushort FlagClear = 0x0020;
 
@@ -539,6 +566,30 @@ internal sealed class KqueueUdpPoller : IDisposable
         }
 
         RemoveFilter(registration.Descriptor);
+    }
+
+    /// <summary>Enables the read filter for a registration that just gained a parked waiter.</summary>
+    internal void EnableRead(int descriptor) => SetReadEnabled(descriptor, true);
+
+    /// <summary>Disables the read filter for a registration whose report found no parked waiter.</summary>
+    internal void DisableRead(int descriptor) => SetReadEnabled(descriptor, false);
+
+    private void SetReadEnabled(int descriptor, bool enabled)
+    {
+        if (_queue < 0)
+        {
+            return;
+        }
+
+        var change = new MacKevent
+        {
+            Ident = (nuint)descriptor,
+            Filter = FilterRead,
+            Flags = enabled ? FlagEnable : FlagDisable,
+            UserData = descriptor,
+        };
+
+        _ = Change(ref change);
     }
 
     private void RemoveFilter(int descriptor)

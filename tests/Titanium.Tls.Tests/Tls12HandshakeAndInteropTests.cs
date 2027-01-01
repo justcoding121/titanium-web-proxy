@@ -37,6 +37,22 @@ public sealed class Tls12HandshakeAndInteropTests
         Assert.AreEqual(-1, hello.AsSpan(76, 4).IndexOf(new byte[] { 0xC0, 0x2B }));
     }
 
+    [TestMethod]
+    public void PinnedTls12ClientHelloOffersOnlyThePinnedSuite()
+    {
+        using var inner = new MemoryStream();
+        using var stream = new TlsStream(inner, new TlsStreamOptions { CipherSuites = [0xC02F] });
+        Assert.ThrowsExactly<IOException>(() => stream.AuthenticateAsClient(new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            EnabledSslProtocols = SslProtocols.Tls12,
+        }));
+        byte[] record = inner.ToArray();
+        Assert.IsTrue(HandshakeFraming.TryUnwrapHandshakeRecord(record, out ReadOnlySpan<byte> hello, out _, out _), "the client did not write a handshake record");
+        Assert.IsTrue(HandshakeMessages.TryReadClientHello(hello, out ClientHelloView view, out _));
+        CollectionAssert.AreEqual(new byte[] { 0xC0, 0x2F }, view.CipherSuites.ToArray());
+    }
+
     [DataTestMethod]
     [DataRow(false)]
     [DataRow(true)]
