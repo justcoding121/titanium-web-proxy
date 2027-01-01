@@ -66,7 +66,7 @@ jobs:
                 OUT="$DUMPDIR/stacks-iter-$iter-$(date -u +%s).txt"
                 echo "=== dump at $(date -u +%FT%TZ) elapsed=${ELAPSED}s ===" >> "$OUT"
                 ps -eo pid=,args= >> "$OUT" 2>&1 || true
-                for pid in $(ps -eo pid=,comm= | awk '$2 ~ /testhost/ ~ /testhost\\.dll/ {print $1}'); do
+                for pid in $(ps -eo pid=,args= | awk '$2 != "awk" && /testhost\.dll/ {print $1}'); do
                   echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$OUT"
                   dotnet-stack report -p "$pid" >> "$OUT" 2>&1 || true
                 done
