@@ -594,10 +594,12 @@ public class H1InlineShardHandshakeTests
         client.ApplicationProtocols = ["http/1.1"];
         var clientOutput = new TlsOutput();
         client.Advance(ReadOnlySpan<byte>.Empty, out _, clientOutput);
-        byte[] helloAndBadHeader = new byte[clientOutput.Bytes.Length + 5];
+        byte[] helloAndBadHeader = new byte[clientOutput.Bytes.Length + 5 + 4];
         clientOutput.Bytes.CopyTo(helloAndBadHeader);
         byte[] badHeader = [22, 9, 9, 0, 0];
         badHeader.CopyTo(helloAndBadHeader, clientOutput.Bytes.Length);
+        byte[] trailing = [1, 2, 3, 4];
+        trailing.CopyTo(helloAndBadHeader, clientOutput.Bytes.Length + badHeader.Length);
 
         var handshake = new TlsServerHandshake(new TlsStreamOptions(), CreateServerOptions(cert));
         var kernel = new ScriptedKernel { RecvBytes = helloAndBadHeader };
@@ -867,6 +869,109 @@ public class H1InlineShardHandshakeTests
             Assert.IsTrue(await WaitUntil(() => proxy.InlineAdmittedConnectionCount == 0),
                 "closing before ClientHello must release the admission slot");
             Assert.AreEqual(0, proxy.InlineAdmittedConnectionCount);
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task ShardStop_SweepsActiveHandshake()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("The epoll shard handshake runs only on Linux.");
+            return;
+        }
+
+        using var cert = CreateCert();
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 1,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        bool stopped = false;
+        try
+        {
+            H1InlineReactor.ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.HandshakesStarted, 1),
+                "the accepted socket must start a shard handshake");
+            Assert.IsTrue(await WaitUntil(() => proxy.InlineAdmittedConnectionCount == 1),
+                "the shard handshake must own the inline admission slot");
+
+            proxy.Stop();
+            stopped = true;
+
+            Assert.AreEqual(0, proxy.InlineAdmittedConnectionCount,
+                "the shard shutdown sweep must close the pending handshake and release its admission slot");
+        }
+        finally
+        {
+            if (!stopped)
+            {
+                proxy.Stop();
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task CompletedHandshake_WithBlockedLane_HandsOffToSessionPath()
+    {
+        if (!IsLinux)
+        {
+            Assert.Inconclusive("The epoll shard handshake runs only on Linux.");
+            return;
+        }
+
+        using var cert = CreateCert();
+        await using var origin = await KeepAliveOrigin.Start();
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = true,
+        };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = origin.Port,
+            ForwardCleartext = true,
+            GenericCertificate = cert,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            H1InlineReactor.ResetCounters();
+            using var tcp = new TcpClient();
+            await tcp.ConnectAsync(IPAddress.Loopback, endpoint.Port);
+            Assert.IsTrue(await WaitFor(() => H1InlineReactor.HandshakesStarted, 1),
+                "the accepted socket must reach the shard before any ClientHello is sent");
+
+            endpoint.BeforeHttpAuthenticate += static (_, _) => Task.CompletedTask;
+            var options = new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                EnabledSslProtocols = SslProtocols.Tls13,
+            };
+            await using var tls = new TlsStream(tcp.GetStream(), new TlsStreamOptions());
+            await tls.AuthenticateAsClientAsync(options);
+            Assert.AreEqual("ok", await SendAndReadAsync(tls));
         }
         finally
         {
