@@ -2493,6 +2493,11 @@ public partial class ProxyServer : IDisposable
                 continue;
             }
 
+            if (TryEnqueueShardClientHandshake(tcpClient, endPoint))
+            {
+                continue;
+            }
+
             if (!TryArmAcceptedClient(tcpClient, endPoint, cancellationToken, out var clientHelloWait))
             {
                 continue;

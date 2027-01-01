@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Logging;
 
 namespace Titanium.Web.Proxy.Network;
@@ -33,6 +34,9 @@ internal sealed class H1InlineReactor
     internal static long Exchanges => Volatile.Read(ref H1InlineCounters.Exchanges);
 
     internal static long Handoffs => Volatile.Read(ref H1InlineCounters.Handoffs);
+
+    /// <summary>Client TLS handshakes started on a shard thread, used to prove the accept path offered the socket before the handshake completed.</summary>
+    internal static long HandshakesStarted => Volatile.Read(ref H1InlineCounters.HandshakesStarted);
 
     /// <summary>
     ///     True while a pair on this reactor owes a response. Shared storage with the Darwin reactor, so a drain asks
@@ -222,6 +226,22 @@ internal sealed class H1InlineReactor
     }
 
     /// <summary>
+    ///     Hands an accepted client descriptor to a shard so the server TLS handshake runs on the shard loop. Returns
+    ///     false when this listener must keep the session path's handshake.
+    /// </summary>
+    internal bool TryOfferClientHandshake(int client)
+    {
+        if (!OperatingSystem.IsLinux() || !Server.CanRunShardClientHandshake(_endpoint.EndPoint))
+        {
+            return false;
+        }
+
+        var next = (uint)Interlocked.Increment(ref _nextShard);
+        var shard = _shards[(int)(next % (uint)_shards.Length)];
+        return shard.OfferHandshake(client);
+    }
+
+    /// <summary>
     ///     Binds every shard, releasing the ones already bound when one fails. An ephemeral port (port 0) is resolved
     ///     by the first bind and then pinned for the rest, or the listener would appear on N different ports.
     /// </summary>
@@ -282,10 +302,12 @@ internal sealed class H1InlineReactor
     }
 
     /// <summary>One <c>epoll</c> shard: its listener, its wake eventfd, and the connections it serves.</summary>
-    internal sealed class Shard
+    internal sealed class Shard : IH1InlineHandshakeSink
     {
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
+        private readonly Dictionary<int, H1InlineHandshakeConnection> _handshakes = new(256);
         private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
+        private readonly ConcurrentQueue<int> _handshakeIntake = new();
         private readonly ConcurrentQueue<H1InlineOriginTlsIntake> _originIntake = new();
         private readonly H1InlineReactor _reactor;
         private readonly int _index;
@@ -374,6 +396,19 @@ internal sealed class H1InlineReactor
             }
 
             _intake.Enqueue(intake);
+            Wake();
+            return true;
+        }
+
+        /// <summary>Queues an accepted client socket whose server TLS handshake runs on this shard.</summary>
+        internal bool OfferHandshake(int client)
+        {
+            if (_wake < 0)
+            {
+                return false;
+            }
+
+            _handshakeIntake.Enqueue(client);
             Wake();
             return true;
         }
@@ -603,6 +638,13 @@ internal sealed class H1InlineReactor
                 // a live shard instead of into a black hole.
             }
 
+            foreach (var handshake in new List<H1InlineHandshakeConnection>(_handshakes.Values))
+            {
+                handshake.Close();
+            }
+
+            _handshakes.Clear();
+
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
                 // A shutdown sweep is what a stop after a drain deadline reaches, so the pairs it closes get the same
@@ -656,6 +698,10 @@ internal sealed class H1InlineReactor
                     Detach(connection, connection.Client, connection.Origin);
                     connection.Close();
                 }
+                else if (_handshakes.TryGetValue(descriptor, out var handshake))
+                {
+                    handshake.Close();
+                }
             }
         }
 
@@ -685,6 +731,13 @@ internal sealed class H1InlineReactor
                 LinuxEpollNative.Close(stranded.Client);
             }
 
+            while (_handshakeIntake.TryDequeue(out var strandedHandshake))
+            {
+                LinuxEpollNative.Close(strandedHandshake);
+                _reactor.Server.AdoptInlineAdmission();
+                _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
+            }
+
             while (_originIntake.TryDequeue(out var strandedOrigin))
             {
                 strandedOrigin.Handoff?.DisposeKeys();
@@ -712,6 +765,34 @@ internal sealed class H1InlineReactor
             if (_connections.TryGetValue(descriptor, out var connection))
             {
                 connection.OnEvent(descriptor, ToReady(mask));
+                return;
+            }
+
+            if (_handshakes.TryGetValue(descriptor, out var handshake))
+            {
+                handshake.OnEvent(descriptor, ToReady(mask));
+            }
+        }
+
+        public void HandshakeCompleted(int client, H1InlineTlsHandoff handoff)
+        {
+            _handshakes.Remove(client);
+            if (!_reactor._endpoint.LaneStillApplies())
+            {
+                _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
+                    H1InlineHandoffReason.RequiresRewrite);
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
+                return;
+            }
+
+            StartConnection(client, handoff);
+        }
+
+        public void HandshakeClosed(int client, H1InlineHandshakeConnection connection)
+        {
+            if (_handshakes.TryGetValue(client, out var existing) && ReferenceEquals(existing, connection))
+            {
+                _handshakes.Remove(client);
             }
         }
 
@@ -723,6 +804,7 @@ internal sealed class H1InlineReactor
         {
             DrainEventFd();
             DrainIntake();
+            DrainHandshakeIntake();
             DrainOriginIntake();
             if (_reactor.Server.IsDrainingNewConnections)
             {
@@ -745,6 +827,43 @@ internal sealed class H1InlineReactor
                 }
 
                 intake.Connection.AttachOriginTls(intake.Origin, intake.Handoff);
+            }
+        }
+
+        private void DrainHandshakeIntake()
+        {
+            while (_handshakeIntake.TryDequeue(out int client))
+            {
+                if (!_reactor._endpoint.LaneStillApplies())
+                {
+                    _reactor.Server.QueueInlineHandOff(_reactor._endpoint.EndPoint, client,
+                        H1InlineHandoffReason.RequiresRewrite);
+                    continue;
+                }
+
+                TlsServerHandshake handshake;
+                try
+                {
+                    handshake = _reactor.Server.CreateShardClientHandshake(_reactor._endpoint.EndPoint);
+                }
+                catch (Exception)
+                {
+                    LinuxEpollNative.Close(client);
+                    _reactor.Server.AdoptInlineAdmission();
+                    _reactor.Server.ReleaseInlineClient(_reactor._endpoint.EndPoint);
+                    continue;
+                }
+
+                _reactor.Server.AdoptInlineAdmission();
+                H1InlineNative.PrepareDescriptor(client);
+                var connection = new H1InlineHandshakeConnection(Kernel, _reactor.Server, Target, this, client,
+                    handshake);
+                _handshakes[client] = connection;
+                Interlocked.Increment(ref H1InlineCounters.HandshakesStarted);
+                if (!connection.Register())
+                {
+                    continue;
+                }
             }
         }
 
@@ -878,9 +997,9 @@ internal sealed class H1InlineReactor
         {
             if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
             {
-                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
                     H1InlineHandoffReason.BodyTooLarge);
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 return;
             }
 
