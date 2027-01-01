@@ -356,71 +356,81 @@ internal sealed class Http2Connection : IDisposable
         }
     }
 
-    internal async Task SendRequestAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken)
+    internal Task SendRequestAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken) =>
+        SendRequestCoreAsync(stream, fields, cancellationToken);
+
+    private async Task SendRequestCoreAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken)
     {
-        byte[]? block = null;
         try
         {
-            byte flags = EndHeadersFlag;
-            HttpContent? content = stream.Request.Content;
-            if (content is null)
-            {
-                flags |= EndStreamFlag;
-            }
-
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            byte[]? block = null;
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                block = Http2Hpack.Encode(fields, out int length);
-                int streamId = RegisterStream(stream);
-                await WriteFrameLockedAsync(HeadersFrame, flags, streamId, block.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+                byte flags = EndHeadersFlag;
+                HttpContent? content = stream.Request.Content;
+                if (content is null)
+                {
+                    flags |= EndStreamFlag;
+                }
+
+                await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    block = Http2Hpack.Encode(fields, out int length);
+                    int streamId = RegisterStream(stream);
+                    await WriteFrameLockedAsync(HeadersFrame, flags, streamId, block.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
             }
             finally
             {
-                _writeLock.Release();
-            }
-        }
-        finally
-        {
-            if (block is not null)
-            {
-                ArrayPool<byte>.Shared.Return(block);
-            }
-        }
-
-        if (stream.Request.Content is null)
-        {
-            return;
-        }
-
-        Stream body = await stream.Request.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        if (body.CanSeek)
-        {
-            body.Position = 0;
-        }
-
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(16384);
-        try
-        {
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                int read = await body.ReadAsync(buffer.AsMemory(0, 16384), cancellationToken).ConfigureAwait(false);
-                if (read == 0)
+                if (block is not null)
                 {
-                    break;
+                    ArrayPool<byte>.Shared.Return(block);
                 }
-
-                await SendBodyChunkAsync(stream, buffer, read, cancellationToken).ConfigureAwait(false);
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
 
-        await WriteFrameAsync(DataFrame, EndStreamFlag, stream.Id, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+            if (stream.Request.Content is null)
+            {
+                return;
+            }
+
+            Stream body = await stream.Request.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            if (body.CanSeek)
+            {
+                body.Position = 0;
+            }
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(16384);
+            try
+            {
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int read = await body.ReadAsync(buffer.AsMemory(0, 16384), cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    await SendBodyChunkAsync(stream, buffer, read, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            await WriteFrameAsync(DataFrame, EndStreamFlag, stream.Id, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException ex) when (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new HttpRequestException(HttpRequestError.HttpProtocolError, "The HTTP/2 connection closed.", ex);
+        }
     }
 
     private async Task SendBodyChunkAsync(Http2Stream stream, byte[] buffer, int count, CancellationToken cancellationToken)
@@ -1406,7 +1416,6 @@ internal sealed class Http2Connection : IDisposable
 
         FailConnection(new HttpRequestException(HttpRequestError.HttpProtocolError, "The HTTP/2 connection was disposed."));
         _lifetime.Dispose();
-        _writeLock.Dispose();
     }
 }
 

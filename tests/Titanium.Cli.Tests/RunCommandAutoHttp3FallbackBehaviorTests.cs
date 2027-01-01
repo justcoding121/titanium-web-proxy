@@ -207,6 +207,7 @@ public class RunCommandAutoHttp3FallbackBehaviorTests
 
     private static int GetFreeLoopbackPort()
     {
+        var tried = new HashSet<int>();
         for (var attempt = 0; attempt < 128; attempt++)
         {
             var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -214,14 +215,24 @@ public class RunCommandAutoHttp3FallbackBehaviorTests
             {
                 probe.Start();
                 var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                if (!tried.Add(port))
+                {
+                    continue;
+                }
+
+                UdpClient? udp = null;
                 try
                 {
-                    using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
+                    udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, port));
                     return port;
                 }
                 catch (SocketException)
                 {
                     // The UDP port is busy; try another TCP-assigned port.
+                }
+                finally
+                {
+                    udp?.Dispose();
                 }
             }
             finally

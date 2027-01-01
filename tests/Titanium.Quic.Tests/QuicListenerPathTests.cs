@@ -182,8 +182,30 @@ public sealed class QuicListenerPathTests
 
         if (OperatingSystem.IsMacOS())
         {
-            // SendTo returns before a loopback datagram is queued. Wait until the socket reports one, then drain.
-            Assert.IsTrue(SpinWait.SpinUntil(() => receiver.DatagramPending, TimeSpan.FromSeconds(2)));
+            // SendTo returns before a loopback datagram is queued, and a pending report covers only one of them. Take the
+            // non-blocking drain one datagram at a time until all six have arrived or the wait times out.
+            long deadline = Environment.TickCount64 + 2000;
+            var sources = new List<(byte First, IPEndPoint Remote)>();
+            while (sources.Count < 6 && Environment.TickCount64 < deadline)
+            {
+                if (receiver.ReceiveQueued(1) == 1)
+                {
+                    sources.Add((receiver.QueuedDatagram(0)[0], receiver.QueuedRemote(0)));
+                    continue;
+                }
+
+                Thread.Sleep(1);
+            }
+
+            Assert.AreEqual(6, sources.Count);
+            for (int i = 0; i < sources.Count; i++)
+            {
+                Assert.AreEqual(i, sources[i].First);
+                Assert.AreEqual((IPEndPoint)(i % 2 == 0 ? first : second).LocalEndPoint!, sources[i].Remote);
+            }
+
+            Assert.AreEqual(0, receiver.ReceiveQueued(32));
+            return;
         }
 
         int count = receiver.ReceiveQueued(32);
