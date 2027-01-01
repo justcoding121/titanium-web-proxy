@@ -1037,11 +1037,10 @@ public class H2H1FastPathTests
 
     /// <summary>
     ///     A small known-length response whose head and body are already buffered is framed as one complete
-    ///     HEADERS + DATA batch. An idle writer must write that complete batch inline instead of queueing it on the
-    ///     drain channel, so the response does not wait on a background task wakeup.
+    ///     HEADERS + DATA batch and handed to the drain channel for the writer task to flush.
     /// </summary>
     [TestMethod]
-    public async Task CoalescedSmallResponse_WritesCompleteBatchInline()
+    public async Task CoalescedSmallResponse_QueuesCompleteBatchOnDrain()
     {
         await using var origin = new ScriptedOrigin { KeepOpen = true };
         origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
@@ -1056,21 +1055,21 @@ public class H2H1FastPathTests
         var lengths = capture.Lengths.ToArray();
         Assert.AreEqual(1, lengths.Length,
             "the complete response leaves as one write: [" + string.Join(',', lengths) + "]");
-        Assert.AreEqual(0, harness.Writer.HighWaterMark,
-            "a complete response batch on an idle writer must write inline, not queue on the channel");
-        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
-        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
-            "the ready response write ran inline on the completing thread");
-        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
-            "the ready response write must not queue a background drain item");
+        Assert.IsTrue(harness.Writer.HighWaterMark >= 1,
+            "the complete response batch queued on the drain channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the queued batch drained after the write");
+        Assert.AreEqual(inlineBefore, harness.Writer.InlineBatchWrites,
+            "the sessionless response write must not claim the idle socket inline");
+        Assert.AreEqual(queuedBefore + 1, harness.Writer.QueuedBatchWrites,
+            "the sessionless response write queues a background drain item");
     }
 
     /// <summary>
     ///     A small known-length response whose body arrives after the head is framed later as one complete
-    ///     HEADERS + DATA batch; an idle writer must write it inline instead of queueing it on the drain channel.
+    ///     HEADERS + DATA batch and handed to the drain channel for the writer task to flush.
     /// </summary>
     [TestMethod]
-    public async Task HeadersAndBodyResponse_WritesCompleteBatchInline()
+    public async Task HeadersAndBodyResponse_QueuesCompleteBatchOnDrain()
     {
         const int bodyBytes = 512;
         var body = new string('E', bodyBytes);
@@ -1091,21 +1090,21 @@ public class H2H1FastPathTests
         var lengths = capture.Lengths.ToArray();
         Assert.AreEqual(1, lengths.Length,
             "the framed HEADERS + DATA batch is one write: [" + string.Join(',', lengths) + "]");
-        Assert.AreEqual(0, harness.Writer.HighWaterMark,
-            "a complete HEADERS + DATA response batch must write inline, not queue on the channel");
-        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
-        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
-            "the ready response write ran inline on the completing thread");
-        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
-            "the ready response write must not queue a background drain item");
+        Assert.IsTrue(harness.Writer.HighWaterMark >= 1,
+            "the HEADERS + DATA response batch queued on the drain channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the queued batch drained after the write");
+        Assert.AreEqual(inlineBefore, harness.Writer.InlineBatchWrites,
+            "the sessionless response write must not claim the idle socket inline");
+        Assert.AreEqual(queuedBefore + 1, harness.Writer.QueuedBatchWrites,
+            "the sessionless response write queues a background drain item");
     }
 
     /// <summary>
-    ///     A HEAD response with a declared body is sent as a complete END_STREAM HEADERS block. An idle writer must
-    ///     write that complete batch inline instead of queueing it on the drain channel.
+    ///     A HEAD response with a declared body is sent as a complete END_STREAM HEADERS block and handed to the
+    ///     drain channel for the writer task to flush.
     /// </summary>
     [TestMethod]
-    public async Task HeadersOnlyEndStreamResponse_WritesCompleteBatchInline()
+    public async Task HeadersOnlyEndStreamResponse_QueuesCompleteBatchOnDrain()
     {
         const int bodyBytes = 10;
         await using var origin = new ScriptedOrigin { KeepOpen = true };
@@ -1125,13 +1124,13 @@ public class H2H1FastPathTests
         var lengths = capture.Lengths.ToArray();
         Assert.AreEqual(1, lengths.Length,
             "the END_STREAM HEADERS-only response leaves as one write: [" + string.Join(',', lengths) + "]");
-        Assert.AreEqual(0, harness.Writer.HighWaterMark,
-            "a complete END_STREAM HEADERS response batch must write inline, not queue on the channel");
-        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
-        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
-            "the ready response write ran inline on the completing thread");
-        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
-            "the ready response write must not queue a background drain item");
+        Assert.IsTrue(harness.Writer.HighWaterMark >= 1,
+            "the END_STREAM HEADERS response batch queued on the drain channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the queued batch drained after the write");
+        Assert.AreEqual(inlineBefore, harness.Writer.InlineBatchWrites,
+            "the sessionless response write must not claim the idle socket inline");
+        Assert.AreEqual(queuedBefore + 1, harness.Writer.QueuedBatchWrites,
+            "the sessionless response write queues a background drain item");
     }
 
     /// <summary>
