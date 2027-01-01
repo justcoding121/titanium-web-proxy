@@ -1,0 +1,95 @@
+name: spike-1608-stack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 1a76079ce5517a2873b8e4eeab6231a09144b5fa
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Build test project
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+            --configuration Release --nologo
+
+      - name: Repeat class and detect hang
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          set -u
+          OUTDIR="$RUNNER_TEMP/run-${{ matrix.repeat }}"
+          mkdir -p "$OUTDIR"
+          for iter in 1 2 3 4; do
+            LOG="$OUTDIR/iter-$iter.log"
+            : > "$LOG"
+            dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+              --configuration Release --no-build --nologo \
+              --settings tests/test.runsettings \
+              --logger "console;verbosity=normal" \
+              --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests." \
+              > "$LOG" 2>&1 &
+            TEST_PID=$!
+            START=$(date +%s)
+            LAST_SIZE=0
+            STALE=0
+            HANG=0
+            while kill -0 "$TEST_PID" 2>/dev/null; do
+              sleep 5
+              SIZE=$(wc -c < "$LOG")
+              NOW=$(date +%s)
+              ELAPSED=$((NOW - START))
+              if [ "$SIZE" = "$LAST_SIZE" ]; then STALE=$((STALE + 1)); else STALE=0; fi
+              LAST_SIZE=$SIZE
+              if [ "$HANG" = "0" ] && { grep -Eq 'Failed .*\[([3-9][0-9]|[1-9][0-9]{2,}) (s|m)\]' "$LOG" || { [ "$ELAPSED" -ge 25 ] && [ "$STALE" -ge 3 ]; }; }; then
+                HANG=1
+                echo "HANG_DETECTED iter=$iter elapsed=${ELAPSED}s at $(date -u +%FT%TZ)"
+              fi
+              if [ "$ELAPSED" -ge 100 ]; then
+                kill -9 "$TEST_PID" 2>/dev/null || true
+                echo "KILLED iter=$iter elapsed=${ELAPSED}s"
+                break
+              fi
+            done
+            wait "$TEST_PID" || true
+            END=$(date +%s)
+            TOTAL=$((END - START))
+            if [ "$HANG" = "1" ]; then
+              STATUS=hang
+              break
+            fi
+            if grep -Eq 'Passed!' "$LOG" && ! grep -Eq 'Failed!' "$LOG"; then
+              STATUS=pass
+              break
+            fi
+            STATUS=fail
+          done
+          echo "RESULT job=${{ matrix.repeat }} status=$STATUS iter=$iter elapsed=${TOTAL:-0}s" | tee "$OUTDIR/RESULT"
+          grep -E '^\s*(Passed|Failed|Skipped) ' "$LOG" || true
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spike-1608-run-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/run-${{ matrix.repeat }}
+          if-no-files-found: warn
