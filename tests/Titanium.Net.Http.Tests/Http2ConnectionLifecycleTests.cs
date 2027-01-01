@@ -120,21 +120,28 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.AreEqual(0, transport.TotalBytes);
 
         await connection.GrantReceiveCreditAsync(stream, 100, cancel.Token);
-        await WaitUntilAsync(() => transport.TotalBytes >= 26, cancel.Token);
+        Assert.AreEqual(0, transport.TotalBytes, "Credit below both thresholds must be suppressed.");
+
+        await connection.GrantReceiveCreditAsync(stream, 32667, cancel.Token);
+        await WaitUntilAsync(() => transport.TotalBytes >= 13, cancel.Token);
         List<(byte Type, int StreamId, byte[] Payload)> frames = transport.ParseFrames();
-        Assert.AreEqual(2, frames.Count);
+        Assert.AreEqual(1, frames.Count);
         Assert.AreEqual(WindowUpdateFrame, frames[0].Type);
-        Assert.AreEqual(0, frames[0].StreamId);
-        Assert.AreEqual(WindowUpdateFrame, frames[1].Type);
-        Assert.AreEqual(1, frames[1].StreamId);
+        Assert.AreEqual(1, frames[0].StreamId);
+        CollectionAssert.AreEqual(new byte[] { 0, 0, 0x7F, 0xFF }, frames[0].Payload);
 
         stream.Ended = true;
         int before = transport.TotalBytes;
         await connection.GrantReceiveCreditAsync(stream, 50, cancel.Token);
+        Assert.AreEqual(before, transport.TotalBytes, "Ended streams and below-threshold connection credit must be suppressed.");
+
+        await connection.GrantReceiveCreditAsync(stream, 524288 - 32817, cancel.Token);
         await WaitUntilAsync(() => transport.TotalBytes >= before + 13, cancel.Token);
         List<(byte Type, int StreamId, byte[] Payload)> endedFrames = transport.ParseFrames();
-        Assert.AreEqual(3, endedFrames.Count);
-        Assert.AreEqual(0, endedFrames[2].StreamId);
+        Assert.AreEqual(2, endedFrames.Count);
+        Assert.AreEqual(WindowUpdateFrame, endedFrames[1].Type);
+        Assert.AreEqual(0, endedFrames[1].StreamId);
+        CollectionAssert.AreEqual(new byte[] { 0, 0x08, 0, 0 }, endedFrames[1].Payload);
     }
 
     [TestMethod]
@@ -455,7 +462,7 @@ public sealed class Http2ConnectionLifecycleTests
         Assert.IsTrue(stream.BodyClosed);
         Assert.IsTrue(stream.Released);
         Assert.AreEqual(0, connection.ActiveStreams);
-        await WaitUntilAsync(() => transport.TotalBytes >= 26, cancel.Token);
+        Assert.AreEqual(0, transport.TotalBytes, "A small read below the update thresholds must not emit credit.");
         body.Dispose();
     }
 

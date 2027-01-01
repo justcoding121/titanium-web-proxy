@@ -23,6 +23,9 @@ internal sealed class Http2Connection : IDisposable
     private const int OutboundBufferBytes = 65536;
     private const int OutboundChunkBytes = 16384;
     private const int OutboundBufferMask = OutboundBufferBytes - 1;
+    private const int ConnectionReceiveWindowBytes = 1024 * 1024;
+    private const int ConnectionWindowUpdateThreshold = ConnectionReceiveWindowBytes / 2;
+    private const int DefaultStreamReceiveWindowBytes = 65535;
     private const int MaxConcurrentStreams = 100;
     private const byte DataFrame = 0;
     private const byte HeadersFrame = 1;
@@ -66,6 +69,8 @@ internal sealed class Http2Connection : IDisposable
     private Exception? _outboundError;
     private int _nextStreamId = 1;
     private int _activeStreams;
+    private int _pendingConnectionCredit;
+    private int _streamWindowUpdateThreshold = Math.Max(1, DefaultStreamReceiveWindowBytes / 2);
     private int _connectionSendWindow = 65535;
     private int _peerInitialWindow = 65535;
     private int _peerMaxFrameSize = 16384;
@@ -194,34 +199,44 @@ internal sealed class Http2Connection : IDisposable
 
     private async Task SendPrefaceAsync(int initialWindow, CancellationToken cancellationToken)
     {
-        byte[] settings = new byte[6];
-        settings[0] = 0;
-        settings[1] = 4;
-        int value = initialWindow < 0 ? 65535 : initialWindow;
-        settings[2] = (byte)((value >> 24) & 0xFF);
-        settings[3] = (byte)((value >> 16) & 0xFF);
-        settings[4] = (byte)((value >> 8) & 0xFF);
-        settings[5] = (byte)(value & 0xFF);
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        int value = initialWindow < 0 ? DefaultStreamReceiveWindowBytes : initialWindow;
+        _streamWindowUpdateThreshold = Math.Max(1, value / 2);
+        const int prefaceLength = 24;
+        const int settingsPayloadLength = 6;
+        const int updatePayloadLength = 4;
+        const int settingsFrameLength = FrameHeaderBytes + settingsPayloadLength;
+        const int updateFrameLength = FrameHeaderBytes + updatePayloadLength;
+        const int totalLength = prefaceLength + settingsFrameLength + updateFrameLength;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(totalLength);
         try
         {
-            await _tls.WriteAsync(Preface, cancellationToken).ConfigureAwait(false);
-            byte[] frame = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes + settings.Length);
+            Preface.CopyTo(buffer.AsSpan(0, prefaceLength));
+            int offset = prefaceLength;
+            WriteHeader(buffer.AsSpan(offset, FrameHeaderBytes), SettingsFrame, 0, 0, settingsPayloadLength);
+            Span<byte> settings = buffer.AsSpan(offset + FrameHeaderBytes, settingsPayloadLength);
+            settings.Clear();
+            settings[1] = 4;
+            settings[2] = (byte)((value >> 24) & 0xFF);
+            settings[3] = (byte)((value >> 16) & 0xFF);
+            settings[4] = (byte)((value >> 8) & 0xFF);
+            settings[5] = (byte)(value & 0xFF);
+            offset += settingsFrameLength;
+            WriteHeader(buffer.AsSpan(offset, FrameHeaderBytes), WindowUpdateFrame, 0, 0, updatePayloadLength);
+            WriteInt(buffer.AsSpan(offset + FrameHeaderBytes, updatePayloadLength), ConnectionReceiveWindowBytes - DefaultStreamReceiveWindowBytes);
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                WriteHeader(frame, SettingsFrame, 0, 0, settings.Length);
-                settings.CopyTo(frame.AsSpan(FrameHeaderBytes));
-                await _tls.WriteAsync(frame.AsMemory(0, FrameHeaderBytes + settings.Length), cancellationToken).ConfigureAwait(false);
+                await _tls.WriteAsync(buffer.AsMemory(0, totalLength), cancellationToken).ConfigureAwait(false);
                 await _tls.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(frame);
+                _writeLock.Release();
             }
         }
         finally
         {
-            _writeLock.Release();
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -324,25 +339,60 @@ internal sealed class Http2Connection : IDisposable
             return Task.CompletedTask;
         }
 
-        return GrantReceiveCreditCoreAsync(stream, consumed, cancellationToken);
+        int streamCredit = 0;
+        lock (stream.DataLock)
+        {
+            if (!stream.Ended)
+            {
+                stream.PendingReceiveCredit += consumed;
+                if (stream.PendingReceiveCredit >= _streamWindowUpdateThreshold)
+                {
+                    streamCredit = stream.PendingReceiveCredit;
+                    stream.PendingReceiveCredit = 0;
+                }
+            }
+        }
+
+        int connectionCredit = 0;
+        lock (_sync)
+        {
+            _pendingConnectionCredit += consumed;
+            if (_pendingConnectionCredit >= ConnectionWindowUpdateThreshold)
+            {
+                connectionCredit = _pendingConnectionCredit;
+                _pendingConnectionCredit = 0;
+            }
+        }
+
+        if (connectionCredit == 0 && streamCredit == 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        return GrantReceiveCreditCoreAsync(stream, connectionCredit, streamCredit);
     }
 
-    private async Task GrantReceiveCreditCoreAsync(Http2Stream stream, int consumed, CancellationToken cancellationToken)
+    private async Task GrantReceiveCreditCoreAsync(Http2Stream stream, int connectionCredit, int streamCredit)
     {
         try
         {
-            byte[] update = new byte[4];
-            WriteInt(update, consumed);
-            await WriteFrameAsync(WindowUpdateFrame, 0, 0, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
-            bool ended;
-            lock (stream.DataLock)
+            if (connectionCredit > 0)
             {
-                ended = stream.Ended;
+                await WriteWindowUpdateFrameAsync(0, connectionCredit).ConfigureAwait(false);
             }
 
-            if (!ended)
+            if (streamCredit > 0)
             {
-                await WriteFrameAsync(WindowUpdateFrame, 0, stream.Id, update, cancellationToken, throwOnFailure: false).ConfigureAwait(false);
+                bool ended;
+                lock (stream.DataLock)
+                {
+                    ended = stream.Ended;
+                }
+
+                if (!ended)
+                {
+                    await WriteWindowUpdateFrameAsync(stream.Id, streamCredit).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -354,6 +404,68 @@ internal sealed class Http2Connection : IDisposable
         catch (ObjectDisposedException)
         {
         }
+    }
+
+    private async Task WriteWindowUpdateFrameAsync(int streamId, int increment)
+    {
+        CancellationToken token = _lifetimeToken;
+        token.ThrowIfCancellationRequested();
+        await _writeLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            const int total = FrameHeaderBytes + 4;
+            while (true)
+            {
+                Task? waitTask = null;
+                TaskCompletionSource? signal = null;
+                bool startDrainer = false;
+                lock (_outboundSync)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ThrowIfOutboundFaultedLocked();
+                    int count = (int)(_outboundTail - _outboundHead);
+                    if (OutboundBufferBytes - count >= total)
+                    {
+                        WriteWindowUpdateToOutboundLocked(streamId, increment);
+                        startDrainer = !_outboundDrainStarted;
+                        _outboundDrainStarted = true;
+                        signal = SwapOutboundSignalLocked();
+                    }
+                    else
+                    {
+                        waitTask = _outboundSignal.Task;
+                    }
+                }
+
+                if (waitTask is not null)
+                {
+                    await waitTask.WaitAsync(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                signal?.TrySetResult();
+                if (startDrainer)
+                {
+                    _ = DrainLoopAsync();
+                }
+
+                return;
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void WriteWindowUpdateToOutboundLocked(int streamId, int increment)
+    {
+        Span<byte> frame = stackalloc byte[FrameHeaderBytes + 4];
+        WriteHeader(frame, WindowUpdateFrame, 0, streamId, 4);
+        WriteInt(frame[FrameHeaderBytes..], increment);
+        int tail = (int)(_outboundTail & OutboundBufferMask);
+        tail = CopyToOutboundLocked(tail, frame);
+        _outboundTail += FrameHeaderBytes + 4;
     }
 
     internal Task SendRequestAsync(Http2Stream stream, List<(string Name, string Value)> fields, CancellationToken cancellationToken) =>
@@ -543,6 +655,7 @@ internal sealed class Http2Connection : IDisposable
     {
         bool ended;
         bool already;
+        int discarded = 0;
         List<byte[]> toReturn = new();
         lock (stream.DataLock)
         {
@@ -555,6 +668,7 @@ internal sealed class Http2Connection : IDisposable
                 {
                     if (stream.CurrentChunk is not null)
                     {
+                        discarded += stream.CurrentLength - stream.CurrentOffset;
                         toReturn.Add(stream.CurrentChunk);
                         stream.CurrentChunk = null;
                         stream.CurrentOffset = 0;
@@ -563,7 +677,9 @@ internal sealed class Http2Connection : IDisposable
 
                     while (stream.Queue.Count > 0)
                     {
-                        toReturn.Add(stream.Queue.Dequeue().Buffer);
+                        (byte[] queued, int length) = stream.Queue.Dequeue();
+                        discarded += length;
+                        toReturn.Add(queued);
                     }
                 }
             }
@@ -579,12 +695,48 @@ internal sealed class Http2Connection : IDisposable
             return;
         }
 
+        if (discarded > 0)
+        {
+            int connectionCredit = 0;
+            lock (_sync)
+            {
+                _pendingConnectionCredit += discarded;
+                if (_pendingConnectionCredit >= ConnectionWindowUpdateThreshold)
+                {
+                    connectionCredit = _pendingConnectionCredit;
+                    _pendingConnectionCredit = 0;
+                }
+            }
+
+            if (connectionCredit > 0)
+            {
+                _ = EmitConnectionWindowUpdateAsync(connectionCredit);
+            }
+        }
+
         if (!ended && disposeEarly)
         {
             _ = ResetStreamAsync(stream.Id, CancelError, _lifetime.Token);
         }
 
         ReleaseStream(stream);
+    }
+
+    private async Task EmitConnectionWindowUpdateAsync(int connectionCredit)
+    {
+        try
+        {
+            await WriteWindowUpdateFrameAsync(0, connectionCredit).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     internal async Task WriteFrameAsync(
@@ -1375,7 +1527,7 @@ internal sealed class Http2Connection : IDisposable
         buffer[8] = (byte)(streamId & 0xFF);
     }
 
-    private static void WriteInt(byte[] buffer, int value)
+    private static void WriteInt(Span<byte> buffer, int value)
     {
         buffer[0] = (byte)((value >> 24) & 0xFF);
         buffer[1] = (byte)((value >> 16) & 0xFF);
@@ -1459,6 +1611,8 @@ internal sealed class Http2Stream
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal int SendWindow { get; set; }
+
+    internal int PendingReceiveCredit { get; set; }
 
     internal int ResetCode { get; set; }
 
