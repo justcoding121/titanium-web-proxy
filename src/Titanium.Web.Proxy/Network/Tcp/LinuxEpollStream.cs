@@ -337,22 +337,18 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
 
     private void DisposeCore()
     {
-        if (!TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        if (!TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+                out Socket? claimedSocket))
         {
             return;
         }
 
-        bool closeSocket = _ownsSocket || Volatile.Read(ref _handoff) != 0;
         DisposeRegistration(registration, fallback);
-        if (!closeSocket)
-        {
-            return;
-        }
-
-        DisposeClaimedSocket(ClaimSocket());
+        DisposeClaimedSocket(claimedSocket);
     }
 
-    private bool TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback)
+    private bool TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+        out Socket? claimedSocket)
     {
         lock (_gate)
         {
@@ -360,6 +356,7 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
             {
                 registration = null;
                 fallback = null;
+                claimedSocket = null;
                 return false;
             }
 
@@ -368,6 +365,32 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
             _registration = null;
             _fallback = null;
             Volatile.Write(ref _mode, 3);
+            claimedSocket = null;
+            if ((_ownsSocket || Volatile.Read(ref _handoff) != 0) && _gaveSocket == 0)
+            {
+                _gaveSocket = 1;
+                claimedSocket = _socket;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Applies the close linger only while the stream still owns the socket. Once the stream has
+    ///     claimed the socket for a deferred close it also decides the linger, so a graceful close stays
+    ///     graceful.
+    /// </summary>
+    internal bool TrySetLinger(LingerOption option)
+    {
+        lock (_gate)
+        {
+            if (_gaveSocket != 0)
+            {
+                return false;
+            }
+
+            _socket.LingerState = option;
             return true;
         }
     }
@@ -386,15 +409,11 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
     internal bool TryTakeSocketClose()
     {
         Volatile.Write(ref _handoff, 1);
-        if (TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        if (TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+                out Socket? claimedSocket))
         {
             DisposeRegistration(registration, fallback);
-            DisposeClaimedSocket(ClaimSocket());
-            return true;
-        }
-
-        if (Volatile.Read(ref _gaveSocket) != 0)
-        {
+            DisposeClaimedSocket(claimedSocket);
             return true;
         }
 
@@ -408,28 +427,46 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
     /// </summary>
     internal static bool TryTakeSocketClose(Stream? stream)
     {
+        return FindOwner(stream)?.TryTakeSocketClose() ?? false;
+    }
+
+    /// <summary>
+    ///     Walks a transport, including a TLS stream wrapped around it, to the epoll stream that owns the
+    ///     socket. Returns <see langword="null" /> when no epoll stream holds the socket.
+    /// </summary>
+    internal static LinuxEpollStream? FindOwner(Stream? stream)
+    {
         for (int depth = 0; depth < 4 && stream != null; depth++)
         {
             if (stream is LinuxEpollStream epoll)
             {
-                return epoll.TryTakeSocketClose();
+                return epoll;
             }
 
             Stream? inner = LinuxIoUringStream.UnwrapTransport(stream);
             if (inner == null)
             {
-                return false;
+                return null;
             }
 
             stream = inner;
         }
 
-        return false;
+        return null;
     }
 
     private Socket? ClaimSocket()
     {
-        return Interlocked.Exchange(ref _gaveSocket, 1) == 0 ? _socket : null;
+        lock (_gate)
+        {
+            if (_gaveSocket != 0)
+            {
+                return null;
+            }
+
+            _gaveSocket = 1;
+            return _socket;
+        }
     }
 
     private static void DisposeClaimedSocket(Socket? socket)

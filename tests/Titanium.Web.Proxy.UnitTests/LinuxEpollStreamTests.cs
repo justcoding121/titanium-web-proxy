@@ -953,6 +953,25 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public void TrySetLinger_IsIgnoredOnceTheStreamClaimsTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using (server)
+        {
+            var stream = new LinuxEpollStream(client, ownsSocket: true);
+            Assert.IsTrue(stream.TrySetLinger(new LingerOption(true, 0)));
+            LingerOption? linger = client.LingerState;
+            Assert.IsNotNull(linger);
+            Assert.IsTrue(linger.Enabled);
+            Assert.AreEqual(0, linger.LingerTime);
+            stream.Dispose();
+            Assert.IsFalse(stream.TrySetLinger(new LingerOption(false, 0)));
+        }
+    }
+
+    [TestMethod]
     [Timeout(20000)]
     public async Task RapidPeerCloseReturnsEof()
     {
