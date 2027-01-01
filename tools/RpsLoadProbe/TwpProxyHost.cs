@@ -143,8 +143,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -321,8 +321,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://localhost:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -364,8 +364,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://localhost:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -415,8 +415,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -455,8 +455,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://localhost:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -465,7 +465,10 @@ internal sealed class TwpProxyHost : IDisposable
         var proxy = CreateBaseProxy(enableHttp2: true, enableHttp3: false, maxCachedConnections);
         ConfigureSharedTestCa(proxy);
 
-        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true);
+        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true)
+        {
+            GenericCertificate = LoopbackCertificateAuthority.ServerCertificate
+        };
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: true);
@@ -572,8 +575,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://localhost:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -609,8 +612,8 @@ internal sealed class TwpProxyHost : IDisposable
             return Task.CompletedTask;
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://localhost:{endPoint.Port}/", isExplicitProxy: false);
     }
 
