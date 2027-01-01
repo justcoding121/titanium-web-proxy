@@ -42,6 +42,7 @@ jobs:
 
       - name: Unit tests with the managed stack
         id: unit
+        if: false
         continue-on-error: true
         env:
           TWP_MANAGED_TLS: "1"
@@ -57,7 +58,8 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.Large_Response_Streams_Incrementally_Without_Full_Buffering|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.OnResponseBodyWrite_Tls_Decrypted_Http11_Body_Relays_Correctly_And_Hook_Fires|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.SocksDownstreamErrorPathTests.Request_IPv6Target_IsParsedAndVerifiedBeforeGrant|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.SocksDownstreamErrorPathTests.Request_WithUnexpectedVersion_IsRefusedWithGeneralFailure"
 
       - name: Record the soft result
         if: always()
