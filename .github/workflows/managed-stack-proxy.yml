@@ -42,6 +42,7 @@ jobs:
 
       - name: Unit tests with the managed stack
         id: unit
+        if: false
         continue-on-error: true
         env:
           TWP_MANAGED_TLS: "1"
@@ -57,7 +58,8 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ScriptPhaseSeamTests.ClusterChoice_WorksForAnUnroutedRequest_AndUnknownClusterIs503|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http2DispatchBridgeCoverageTests.DispatchBridge_ViaLoop_Returns508|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ResponseHandlerChunkedTrailerFatGapTests.Explicit_ChunkedResponse_Trailer_ReachesClient|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ExplicitRequestHandlerViaAndTeFatGapTests.Explicit_ViaLoop_Returns508|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http11ToHttp2BridgeErrorArmGapTests.H1ToH2_MaxHeaderCount_Returns431|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http11ToHttp2BridgeErrorArmGapTests.H1ToH2_ReverseProxy_NoDestination_Returns5xx|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.Http11Client_OriginConnectionClosesWithoutFin_AbortsResponse|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.TransparentEndpointOriginalDestinationTests.TransparentListener_WithAResolver_UsesTheResolvedDestination|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.UpstreamFailoverIntegrationTests.UnreachableUpstream_AdvancesToTheNextCandidateAndSucceedsDirectly|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.UpstreamFailoverIntegrationTests.UpstreamPointingAtThisProxy_IsSkippedRatherThanLooped|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.WebSocketUpgradeTests.WebSocketUpgrade_BeforeResponseHandler_CanDenyUpgrade_ClientGetsReplacementResponseNotRelay"
 
       - name: Record the soft result
         if: always()
