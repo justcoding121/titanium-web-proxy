@@ -292,6 +292,36 @@ public sealed class Http2ConnectionLifecycleTests
     }
 
     [TestMethod]
+    public async Task DisposeDuringInFlightSendFailsClosedWithoutObjectDisposedException()
+    {
+        StubDuplexStream transport = new();
+        transport.BlockNextWrite();
+        Http2Connection connection = new(transport, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        using HttpRequestMessage request = new(HttpMethod.Post, "https://example.test/")
+        {
+            Content = new ByteArrayContent(new byte[200000]),
+        };
+        try
+        {
+            Assert.IsTrue(connection.TryAcquireStream());
+            Http2Stream stream = connection.CreateStream(request, DecompressionMethods.None);
+            Task send = connection.SendRequestAsync(stream, MinimalFields, cancel.Token);
+
+            await transport.WriteEntered.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+            Assert.IsFalse(send.IsCompleted);
+            connection.Dispose();
+            HttpRequestException error = await Assert.ThrowsExactlyAsync<HttpRequestException>(() => send);
+            Assert.IsTrue(error.Message.Contains("closed", StringComparison.OrdinalIgnoreCase), error.Message);
+        }
+        finally
+        {
+            transport.ReleaseBlockedWrite();
+            connection.Dispose();
+        }
+    }
+
+    [TestMethod]
     public async Task WriteFrameAsyncRejectsPayloadLargerThanOutboundBuffer()
     {
         StubDuplexStream transport = new();
@@ -512,12 +542,29 @@ public sealed class Http2ConnectionLifecycleTests
         private readonly object _sync = new();
         private readonly List<byte> _bytes = new();
         private readonly TaskCompletionSource _disposeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _writeEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private TaskCompletionSource? _writeGate;
 
         public Exception? WriteFailure { get; set; }
 
         public Task? DisposeGate { get; set; }
 
         public Task DisposeEntered => _disposeEntered.Task;
+
+        public Task WriteEntered => _writeEntered.Task;
+
+        public void BlockNextWrite() => _writeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void ReleaseBlockedWrite()
+        {
+            TaskCompletionSource? gate;
+            lock (_sync)
+            {
+                gate = _writeGate;
+            }
+
+            gate?.TrySetResult();
+        }
 
         public int TotalBytes
         {
@@ -612,12 +659,25 @@ public sealed class Http2ConnectionLifecycleTests
                 return new ValueTask(Task.FromException(failure));
             }
 
+            TaskCompletionSource? gate;
             lock (_sync)
             {
                 _bytes.AddRange(buffer.ToArray());
+                gate = _writeGate;
             }
 
-            return default;
+            if (gate is null)
+            {
+                return default;
+            }
+
+            _writeEntered.TrySetResult();
+            return WaitForGateAsync(gate.Task, cancellationToken);
+        }
+
+        private static async ValueTask WaitForGateAsync(Task gate, CancellationToken cancellationToken)
+        {
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         protected override void Dispose(bool disposing)
