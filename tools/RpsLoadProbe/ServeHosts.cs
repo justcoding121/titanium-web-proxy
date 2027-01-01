@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Titanium.Web.Proxy.Http2;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -1320,12 +1321,22 @@ internal static class ServeProxyHost
                 await ProbeLog.WriteProtocolLineAsync($"discovery_file={cliDiscoveryFile}", cancellationToken);
             await ProbeLog.WriteProtocolLineAsync("READY", cancellationToken);
 
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(Timeout.Infinite, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (proxy is TwpProxyHost)
+                {
+                    Http2FrameWriter.ObserveBatchWriteCounts(out var inlineWrites, out var queuedWrites);
+                    ProbeLog.Info($"http2_batch_writes InlineBatchWrites={inlineWrites} QueuedBatchWrites={queuedWrites}");
+                }
             }
         }
 
@@ -1649,12 +1660,22 @@ internal static class ServeHost
             ProbeLog.Info(string.Empty);
             ProbeLog.Info("Press Ctrl+C to stop.");
 
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(Timeout.Infinite, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (stack.TwpHost != null)
+                {
+                    Http2FrameWriter.ObserveBatchWriteCounts(out var inlineWrites, out var queuedWrites);
+                    ProbeLog.Info($"http2_batch_writes InlineBatchWrites={inlineWrites} QueuedBatchWrites={queuedWrites}");
+                }
             }
         }
 
@@ -1689,6 +1710,7 @@ internal static class ServeHost
         /// tunnel serve stacks; every other arm leaves it null.
         /// </summary>
         public int? TunnelTargetPort { get; init; }
+        public TwpProxyHost? TwpHost => twp;
 
         private ServeStack(IAsyncDisposable origin, IDisposable? proxy, TwpProxyHost? twp, string originHttpUrl,
             string? originHttpsUrl, IReadOnlyList<string> extraOriginHttpsUrls, string listenUrl,

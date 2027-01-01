@@ -191,6 +191,38 @@ public class Http2FrameWriterInlineBatchTests
         await output.DisposeAsync();
     }
 
+    [TestMethod]
+    public async Task ObservedBatchWriteCounts_ReportSameValuesAsWriterCounters()
+    {
+        await using var output = new HoldingStream();
+        var writer = new Http2FrameWriter(output);
+        try
+        {
+            Http2FrameWriter.ObserveBatchWriteCounts(out var inlineBefore, out var queuedBefore);
+
+            var inline = ArrayPool<byte>.Shared.Rent(16);
+            writer.EnqueueRentedSlice(inline, 0, 16, completeBatch: true);
+            await output.WaitForWriteStartedAsync();
+
+            var queued = ArrayPool<byte>.Shared.Rent(16);
+            writer.EnqueueRentedSlice(queued, 0, 16, completeBatch: true);
+
+            Assert.AreEqual(1, writer.InlineBatchWrites);
+            Assert.AreEqual(1, writer.QueuedBatchWrites);
+
+            Http2FrameWriter.ObserveBatchWriteCounts(out var inlineObserved, out var queuedObserved);
+            Assert.AreEqual(writer.InlineBatchWrites, inlineObserved - inlineBefore,
+                "observed inline batch writes must match the writer's internal counter");
+            Assert.AreEqual(writer.QueuedBatchWrites, queuedObserved - queuedBefore,
+                "observed queued batch writes must match the writer's internal counter");
+        }
+        finally
+        {
+            output.Release();
+            await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     private sealed class CountingCompletion : Http2FrameWriter.IBatchWriteCompletion
     {
         public TaskCompletionSource Signal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

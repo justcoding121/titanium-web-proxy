@@ -234,7 +234,29 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"));
         if (stack.OriginProcessId is null)
             throw new InvalidOperationException("Ramp requires a split origin child; combined --serve is not used.");
+        StartProxyOutputPump(proxy);
         return stack;
+    }
+
+    private static void StartProxyOutputPump(Process proxy)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var line = await proxy.StandardOutput.ReadLineAsync().ConfigureAwait(false);
+                    if (line == null)
+                        return;
+                    if (line.Length > 0)
+                        ProbeLog.Info(line);
+                }
+            }
+            catch
+            {
+            }
+        });
     }
 
     private static string? TryGet(Dictionary<string, string> map, string key) =>
