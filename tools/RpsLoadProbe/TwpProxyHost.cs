@@ -134,13 +134,9 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
-        };
-        endPoint.BeforeSslAuthenticate += (_, args) =>
-        {
-            args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http11;
-            args.AllowHttpProtocolTranslation = true;
-            return Task.CompletedTask;
+            MaxCachedConnections = 256,
+            UpstreamHttpProtocol = UpstreamHttpProtocol.Http11,
+            AllowHttpProtocolTranslation = true
         };
         proxy.AddEndPoint(endPoint);
         proxy.Start();

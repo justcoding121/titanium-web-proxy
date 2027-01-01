@@ -102,6 +102,67 @@ public sealed class LinuxEpollReadPathTests
 
     [TestMethod]
     [Timeout(15000)]
+    public async Task WaitReadableCompletesWithoutConsumingAndHonoursCancellation()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("epoll waits run on Linux.");
+            return;
+        }
+
+        using (var pair = Pair())
+        {
+            Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, out LinuxEpollEngine.Registration? registration));
+            Assert.IsNotNull(registration);
+            using (registration)
+            {
+                Task pending = registration.WaitReadableAsync().AsTask();
+                await Task.Delay(40);
+                Assert.IsFalse(pending.IsCompleted, "the wait must park until the descriptor is readable");
+                byte[] payload = { 1, 2, 3 };
+                pair.Client.Send(payload);
+                await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                byte[] buffer = new byte[8];
+                Assert.AreEqual(3, await registration.ReadAsync(buffer),
+                    "the readable wait must leave the bytes unread for the next read");
+                Assert.AreEqual(1, buffer[0]);
+                Assert.AreEqual(3, buffer[2]);
+            }
+        }
+
+        using (var pair = Pair())
+        {
+            Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, out LinuxEpollEngine.Registration? registration));
+            Assert.IsNotNull(registration);
+            using (registration)
+            {
+                using var cancel = new CancellationTokenSource();
+                Task pending = registration.WaitReadableAsync(cancel.Token).AsTask();
+                await Task.Delay(40);
+                await cancel.CancelAsync();
+                await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+                    () => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+        }
+
+        using (var pair = Pair())
+        {
+            Assert.IsTrue(LinuxEpollEngine.TryRegister(pair.Server, out LinuxEpollEngine.Registration? registration));
+            Assert.IsNotNull(registration);
+            pair.Client.Send(new byte[] { 7 });
+            await Task.Delay(30);
+            await registration.WaitReadableAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            byte[] buffer = new byte[1];
+            Assert.AreEqual(1, await registration.ReadAsync(buffer));
+            Assert.AreEqual(7, buffer[0]);
+            registration.Dispose();
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                () => registration.WaitReadableAsync().AsTask());
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
     public async Task ProvidedBuffersDrainABurst()
     {
         if (!OperatingSystem.IsLinux())

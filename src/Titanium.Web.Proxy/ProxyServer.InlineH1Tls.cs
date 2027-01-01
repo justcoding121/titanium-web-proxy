@@ -20,7 +20,9 @@ public partial class ProxyServer
     ///     was detached and must continue on the session path through a <see cref="TlsRecordLayerStream" />.
     /// </summary>
     internal bool TryHandOffManagedTlsToInline(TransparentBaseProxyEndPoint endPoint,
-        TcpClientConnection clientConnection, TlsStream managed, out Stream? fallbackStream)
+        TcpClientConnection clientConnection, TlsStream managed, out Stream? fallbackStream,
+        UpstreamHttpProtocol upstreamProtocol = UpstreamHttpProtocol.Auto,
+        bool allowHttpProtocolTranslation = false)
     {
         fallbackStream = null;
         if (!UseManagedTlsStack || !endPoint.DecryptSsl)
@@ -28,25 +30,38 @@ public partial class ProxyServer
             return false;
         }
 
+        var h2OriginTlsLane = IsOriginTlsInlineEligibleForH2(endPoint);
+
         // A re-encrypting listener is admitted only when its origin TLS leg can stay inline.
-        if (!endPoint.ForwardCleartext && !IsOriginTlsInlineEligible(endPoint))
+        if (!endPoint.ForwardCleartext && !IsOriginTlsInlineEligible(endPoint) && !h2OriginTlsLane)
         {
             return false;
         }
 
-        if (HasInlineBlockingFeature || InlineListenerBlocked(endPoint))
+        var listenerBlocked = h2OriginTlsLane
+            ? InlineListenerBlockedForH2OriginTls(endPoint)
+            : InlineListenerBlocked(endPoint);
+        if (HasInlineBlockingFeature || listenerBlocked)
         {
             return false;
         }
 
-        if (!H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _))
+        if (!H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _,
+                allowH2OriginTlsAuthenticate: h2OriginTlsLane))
         {
             return false;
+        }
+
+        var promoted = InlineH2HandoffPromoted(endPoint);
+        if (promoted && !inlineH2Reactors.ContainsKey(endPoint))
+        {
+            EnsureInlineH2ReactorFor((TransparentBaseProxyEndPoint)endPoint);
         }
 
         inlineReactors.TryGetValue(endPoint, out var reactor);
         macInlineReactors.TryGetValue(endPoint, out var macReactor);
-        if (reactor is null && macReactor is null)
+        inlineH2Reactors.TryGetValue(endPoint, out var h2Reactor);
+        if (reactor is null && macReactor is null && h2Reactor is null)
         {
             return false;
         }
@@ -61,9 +76,25 @@ public partial class ProxyServer
             return false;
         }
 
-        // A connection that negotiated h2 (or an unknown protocol) belongs to the HTTP/2 session handler. Decline
-        // before detaching keys or consuming any bytes so the session path receives the stream untouched.
-        if (clientConnection is null || !InlineAdmitsProtocol(clientConnection.NegotiatedApplicationProtocol))
+        if (h2Reactor is not null && !h2Reactor.EndPoint.LaneStillApplies())
+        {
+            return false;
+        }
+
+        if (clientConnection is null)
+        {
+            return false;
+        }
+
+        var negotiated = clientConnection.NegotiatedApplicationProtocol;
+        var admitsH2 = InlineAdmitsH2(endPoint, negotiated, upstreamProtocol, allowHttpProtocolTranslation, promoted)
+            && h2Reactor is not null;
+        var admitsH1 = InlineAdmitsProtocol(negotiated) && (reactor is not null || macReactor is not null);
+
+        // A connection that negotiated an unknown protocol, or h2 while H2 admission is unavailable, belongs to the
+        // HTTP/2 session handler. Decline before detaching keys or consuming any bytes so the session path receives
+        // the stream untouched.
+        if (!admitsH1 && !admitsH2)
         {
             return false;
         }
@@ -125,9 +156,19 @@ public partial class ProxyServer
         if (canOffer)
         {
             var handoff = new H1InlineTlsHandoff(detach.Keys, cipher, plain, detach.Protocol, detach.CipherSuite);
-            offered = reactor is not null
-                ? reactor.OfferTls(fd, handoff)
-                : macReactor!.OfferTls(fd, handoff);
+            offered = admitsH2
+                ? h2Reactor!.OfferTls(fd, handoff)
+                : reactor is not null
+                    ? reactor.OfferTls(fd, handoff)
+                    : macReactor!.OfferTls(fd, handoff);
+            if (offered && admitsH2)
+            {
+                var admitted = Interlocked.Increment(ref inlineH2AdmittedConnections);
+                if (InlineH2AdmissionEnabled)
+                {
+                    Console.Error.WriteLine($"inline-h2-admitted count={admitted}");
+                }
+            }
         }
 
         if (!offered)
@@ -283,49 +324,61 @@ public partial class ProxyServer
     }
 
     /// <summary>
-    ///     Dials and handshakes an origin over TLS off the shard thread, detaches the managed traffic keys, and hands
-    ///     the origin descriptor back to the shard. A failure is signalled with a null handoff so the shard can return
-    ///     the untouched client to the session path.
+    ///     Dialled and detached origin-TLS result shared by the H1 and H2 inline shard paths. A null
+    ///     <see cref="Handoff" /> with a negative descriptor is the failure signal.
     /// </summary>
-    internal async Task DialOriginTlsForInlineAsync(
-        H1InlineConnection connection,
-        IH1InlineKernel kernel,
+    internal readonly struct InlineOriginTlsDialResult
+    {
+        internal InlineOriginTlsDialResult(int descriptor, H1InlineOriginTlsHandoff? handoff)
+        {
+            Descriptor = descriptor;
+            Handoff = handoff;
+        }
+
+        internal int Descriptor { get; }
+
+        internal H1InlineOriginTlsHandoff? Handoff { get; }
+    }
+
+    /// <summary>
+    ///     Dials and handshakes an origin over TLS off the shard thread, detaches the managed traffic keys, and returns
+    ///     the origin descriptor with the detached traffic state. Ownership of the descriptor and keys transfers to the
+    ///     caller on success; on failure the descriptor and keys are released here.
+    /// </summary>
+    internal async Task<InlineOriginTlsDialResult> DialOriginTlsDetachedAsync(
         string host,
         int port,
         ProxyEndPoint endPoint,
-        CancellationTokenSource cancellationTokenSource)
+        CancellationToken cancellationToken)
     {
-        var cancellationToken = cancellationTokenSource.Token;
         TcpServerConnection? serverConnection = null;
         TlsStream? managed = null;
         TlsStreamDetach? detach = null;
         var keysTransferred = false;
+        var fd = -1;
         try
         {
             serverConnection = await TcpConnectionFactory.GetServerConnectionForInlineOriginTls(
                 this, host, port, endPoint, cancellationToken).ConfigureAwait(false);
             if (serverConnection is null)
             {
-                kernel.OfferOriginTls(connection, -1, null);
-                return;
+                return default;
             }
 
             managed = serverConnection.Stream.Transport as TlsStream;
             if (managed is null)
             {
-                kernel.OfferOriginTls(connection, -1, null);
-                return;
+                return default;
             }
 
             detach = managed.TryDetach();
             if (detach is null)
             {
-                kernel.OfferOriginTls(connection, -1, null);
-                return;
+                return default;
             }
 
             var socket = serverConnection.TcpSocket;
-            var fd = (int)socket.Handle;
+            fd = (int)socket.Handle;
             var cipher = new byte[detach.CiphertextTail.Length];
             detach.CiphertextTail.Span.CopyTo(cipher);
             var plain = new byte[detach.PlaintextTail.Length];
@@ -351,8 +404,7 @@ public partial class ProxyServer
 
             if (!canOffer)
             {
-                kernel.OfferOriginTls(connection, -1, null);
-                return;
+                return default;
             }
 
             var handoff = new H1InlineOriginTlsHandoff(detach.Keys, cipher, plain, detach.Protocol,
@@ -372,16 +424,11 @@ public partial class ProxyServer
             detach.ReleaseTransportOwnership();
             detach.Dispose();
             await managed.DisposeAsync().ConfigureAwait(false);
-
-            if (!kernel.OfferOriginTls(connection, fd, handoff))
-            {
-                handoff.DisposeKeys();
-                LinuxEpollNative.Close(fd);
-            }
+            return new InlineOriginTlsDialResult(fd, handoff);
         }
         catch (Exception)
         {
-            kernel.OfferOriginTls(connection, -1, null);
+            return default;
         }
         finally
         {
@@ -391,6 +438,44 @@ public partial class ProxyServer
             }
 
             serverConnection?.Dispose();
+        }
+    }
+
+    /// <summary>
+    ///     Dials and handshakes an origin over TLS off the shard thread, detaches the managed traffic keys, and hands
+    ///     the origin descriptor back to the shard. A failure is signalled with a null handoff so the shard can return
+    ///     the untouched client to the session path.
+    /// </summary>
+    internal async Task DialOriginTlsForInlineAsync(
+        H1InlineConnection connection,
+        IH1InlineKernel kernel,
+        string host,
+        int port,
+        ProxyEndPoint endPoint,
+        CancellationTokenSource cancellationTokenSource)
+    {
+        try
+        {
+            var result = await DialOriginTlsDetachedAsync(host, port, endPoint, cancellationTokenSource.Token)
+                .ConfigureAwait(false);
+            if (result.Handoff is null || result.Descriptor < 0)
+            {
+                kernel.OfferOriginTls(connection, -1, null);
+                return;
+            }
+
+            if (!kernel.OfferOriginTls(connection, result.Descriptor, result.Handoff))
+            {
+                result.Handoff.DisposeKeys();
+                LinuxEpollNative.Close(result.Descriptor);
+            }
+        }
+        catch (Exception)
+        {
+            kernel.OfferOriginTls(connection, -1, null);
+        }
+        finally
+        {
             cancellationTokenSource.Dispose();
         }
     }

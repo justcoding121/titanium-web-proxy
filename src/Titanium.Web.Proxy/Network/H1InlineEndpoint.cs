@@ -19,10 +19,11 @@ internal sealed class H1InlineEndpoint
     private readonly byte[] _originAddress = new byte[H1InlineNative.SockAddrInBytes];
 
     internal H1InlineEndpoint(ProxyServer owner, TransparentBaseProxyEndPoint endPoint, IPAddress originAddress,
-        int originPort, H1FlatWireRelay.InlineRelayLane lane)
+        int originPort, H1FlatWireRelay.InlineRelayLane lane, bool allowH2OriginTlsAuthenticate = false)
     {
         _endPoint = endPoint;
         Owner = owner;
+        AllowH2OriginTlsAuthenticate = allowH2OriginTlsAuthenticate;
         Lane = lane;
         RouteTable = InlineRouteTable.For(owner, endPoint);
         H1InlineNative.WriteAddress(_originAddress, originAddress, originPort);
@@ -66,6 +67,8 @@ internal sealed class H1InlineEndpoint
 
     internal TransparentBaseProxyEndPoint EndPoint => _endPoint;
 
+    internal bool AllowH2OriginTlsAuthenticate { get; }
+
     internal int Port => _endPoint.Port;
 
     /// <summary>True when this listener terminates TLS and the reactor decrypts the client leg inline.</summary>
@@ -85,7 +88,8 @@ internal sealed class H1InlineEndpoint
         IsEligible(server, endPoint, out originHost, out originPort, out lane, out _);
 
     internal static bool IsEligible(ProxyServer server, ProxyEndPoint endPoint, out string originHost,
-        out int originPort, out H1FlatWireRelay.InlineRelayLane lane, out bool originTls)
+        out int originPort, out H1FlatWireRelay.InlineRelayLane lane, out bool originTls,
+        bool allowH2OriginTlsAuthenticate = false)
     {
         originHost = string.Empty;
         originPort = 0;
@@ -109,7 +113,7 @@ internal sealed class H1InlineEndpoint
             return false;
         }
 
-        if (!IsServerFeatureEligible(server, transparent))
+        if (!IsServerFeatureEligible(server, transparent, allowH2OriginTlsAuthenticate))
         {
             return false;
         }
@@ -157,13 +161,15 @@ internal sealed class H1InlineEndpoint
         return (!transparent.DecryptSsl && !reEncrypt) || server.UseManagedTlsStack;
     }
 
-    private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent)
+    private static bool IsServerFeatureEligible(ProxyServer server, TransparentBaseProxyEndPoint transparent,
+        bool allowH2OriginTlsAuthenticate)
     {
         // A per-request authenticate callback needs a seam this path does not have, so it keeps the session path.
         // HTTP/2 is decided per connection by the ALPN gate on TLS handoff and by the cleartext upgrade/preface
-        // checks, so a server with EnableHttp2 enabled still admits its HTTP/1-origin lanes here.
-        if (transparent.HasBeforeSslAuthenticateHandlers
-            || transparent.HasBeforeHttpAuthenticateHandlers)
+        // checks, so a server with EnableHttp2 enabled still admits its HTTP/1-origin lanes here. A re-encrypting
+        // HTTP/2 lane may carry a BeforeSslAuthenticate callback when the caller resolved HTTP/1.1 + translation.
+        if (transparent.HasBeforeHttpAuthenticateHandlers
+            || (!allowH2OriginTlsAuthenticate && transparent.HasBeforeSslAuthenticateHandlers))
         {
             return false;
         }
@@ -192,7 +198,10 @@ internal sealed class H1InlineEndpoint
     /// </returns>
     internal bool LaneStillApplies()
     {
-        if (Owner.HasInlineBlockingFeature || Owner.InlineListenerBlocked(_endPoint))
+        var blocked = AllowH2OriginTlsAuthenticate
+            ? Owner.HasInlineBlockingFeature || Owner.InlineListenerBlockedForH2OriginTls(_endPoint)
+            : Owner.HasInlineBlockingFeature || Owner.InlineListenerBlocked(_endPoint);
+        if (blocked)
         {
             return false;
         }

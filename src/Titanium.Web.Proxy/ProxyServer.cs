@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Titanium.Quic.UdpOffload;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.EventArguments;
@@ -2524,6 +2525,14 @@ public partial class ProxyServer : IDisposable
         // Kestrel SocketConnection.Start(): arm a zero-byte WaitForData on the accept thread
         // before the ThreadPool hop so ClientHello can arrive during queue/setup. Await it
         // before new SslStream (overlapping receives on the same socket are unsafe).
+        // A listener that can hand the descriptor to the inline reactor must not use the
+        // runtime socket engine: its epoll registration outlives the handoff.
+        if (IsLinuxInlineHandoffListener(endPoint))
+        {
+            clientHelloWait = ArmEpollClientHelloWait(tcpClient, cancellationToken);
+            return true;
+        }
+
         try
         {
             clientHelloWait = tcpClient.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, cancellationToken).AsTask();
@@ -2544,6 +2553,55 @@ public partial class ProxyServer : IDisposable
             ReleaseClientConnection(endPoint);
             clientHelloWait = Task.FromResult(0);
             return false;
+        }
+    }
+
+    /// <summary>
+    ///     True when this accepted client belongs to a Linux listener the inline reactors can serve.
+    ///     Such a descriptor is waited on with the process epoll engine instead of a runtime socket
+    ///     receive, because a runtime epoll registration survives the inline handoff.
+    /// </summary>
+    internal bool IsLinuxInlineHandoffListener(ProxyEndPoint endPoint) =>
+        OperatingSystem.IsLinux()
+        && endPoint is TransparentBaseProxyEndPoint
+        && H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _,
+            allowH2OriginTlsAuthenticate: IsH2OriginTlsListenerCandidate(endPoint));
+
+    /// <summary>
+    ///     Arms the first-client-bytes wait on the process epoll engine. A failed registration falls
+    ///     back to an already-completed wait, never to a runtime socket operation, so the handoff
+    ///     descriptor stays free of the runtime engine.
+    /// </summary>
+    private Task<int> ArmEpollClientHelloWait(Socket tcpClient, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!LinuxEpollEngine.TryRegister(tcpClient, out LinuxEpollEngine.Registration? registration)
+                || registration is null)
+            {
+                return Task.FromResult(0);
+            }
+
+            return WaitForReadableAndReleaseAsync(registration, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            OnException(null, ex);
+            return Task.FromResult(0);
+        }
+    }
+
+    private static async Task<int> WaitForReadableAndReleaseAsync(LinuxEpollEngine.Registration registration,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await registration.WaitReadableAsync(cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+        finally
+        {
+            registration.Dispose();
         }
     }
 

@@ -725,10 +725,18 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             Thread.SpinWait(8);
     }
 
+    internal Action<long>? WriteLatencyObserver { get; set; }
+
     private ValueTask WriteLockedAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken)
     {
         if (writeLock == null)
-            return output.WriteAsync(memory, cancellationToken);
+        {
+            var unlockedStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+            var unlockedVt = output.WriteAsync(memory, cancellationToken);
+            if (unlockedVt.IsCompletedSuccessfully)
+                return default;
+            return WriteMeasuredAsync(unlockedVt, unlockedStarted);
+        }
 
         var waitTask = writeLock.WaitAsync(cancellationToken);
         if (!waitTask.IsCompletedSuccessfully)
@@ -736,6 +744,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         try
         {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var writeVt = output.WriteAsync(memory, cancellationToken);
             if (writeVt.IsCompletedSuccessfully)
             {
@@ -743,7 +752,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
                 return default;
             }
 
-            return WriteLockedAwaitWriteAsync(writeVt);
+            return WriteLockedAwaitWriteAsync(writeVt, started);
         }
         catch
         {
@@ -752,13 +761,21 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         }
     }
 
+    private async ValueTask WriteMeasuredAsync(ValueTask writeVt, long started)
+    {
+        await writeVt.ConfigureAwait(false);
+        WriteLatencyObserver?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
+    }
+
     private async ValueTask WriteLockedSlowAsync(Task waitTask, ReadOnlyMemory<byte> memory,
         CancellationToken cancellationToken)
     {
         await waitTask.ConfigureAwait(false);
         try
         {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             await output.WriteAsync(memory, cancellationToken).ConfigureAwait(false);
+            WriteLatencyObserver?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
         }
         finally
         {
@@ -766,11 +783,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         }
     }
 
-    private async ValueTask WriteLockedAwaitWriteAsync(ValueTask writeVt)
+    private async ValueTask WriteLockedAwaitWriteAsync(ValueTask writeVt, long started)
     {
         try
         {
             await writeVt.ConfigureAwait(false);
+            WriteLatencyObserver?.Invoke(System.Diagnostics.Stopwatch.GetElapsedTime(started).Ticks / 10);
         }
         finally
         {

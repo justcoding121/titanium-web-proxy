@@ -379,6 +379,58 @@ internal static partial class LinuxEpollEngine
         private ValueTask<int> ReadAfterPark(Memory<byte> buffer, int epoch, CancellationToken cancellationToken)
             => _reads.Park(buffer, epoch, ref _readable, ref _readEpoch, ref _disposed, ref _readWaiter, _gate, _rearm, _probe, _cancel, this, cancellationToken);
 
+        /// <summary>
+        ///     Parks until the descriptor becomes readable without consuming any bytes. Completes on an
+        ///     <c>EPOLLIN</c>/<c>EPOLLRDHUP</c>/<c>EPOLLHUP</c>/<c>EPOLLERR</c> edge, matching a zero-byte
+        ///     receive wait, so the caller can arm the first-bytes wait without the runtime socket engine.
+        /// </summary>
+        internal ValueTask WaitReadableAsync(CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled(cancellationToken);
+            }
+
+            WaitOp op = WaitOp.Rent();
+            op.Attach(this, read: true, cancellationToken, resumeAsync: true);
+            try
+            {
+                lock (_gate)
+                {
+                    if (_disposed != 0)
+                    {
+                        op.Recycle();
+                        return ValueTask.FromException(new ObjectDisposedException(EpollStreamName));
+                    }
+
+                    // The initial readable flag is optimistic so a reader tries recv first. An edge seen
+                    // before this call already advanced the epoch, so the wait is immediately satisfied.
+                    if (Volatile.Read(ref _readEpoch) != 0)
+                    {
+                        op.Recycle();
+                        return default;
+                    }
+
+                    if (_readWaiter != null || _reads.IsDirect)
+                    {
+                        op.Recycle();
+                        return ValueTask.FromException(new InvalidOperationException("Overlapping reads are not supported."));
+                    }
+
+                    Volatile.Write(ref _readable, false);
+                    EnsureWatched();
+                    _readWaiter = op;
+                }
+            }
+            catch
+            {
+                op.Recycle();
+                throw;
+            }
+
+            return ParkAwaited(op, cancellationToken);
+        }
+
         internal int Read(Span<byte> buffer, int timeoutMilliseconds)
         {
             if (buffer.Length == 0)

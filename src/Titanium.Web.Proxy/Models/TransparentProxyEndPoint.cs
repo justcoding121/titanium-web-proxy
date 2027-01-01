@@ -50,6 +50,45 @@ public class TransparentProxyEndPoint : TransparentBaseProxyEndPoint, IQuicInbou
     /// </summary>
     public override string GenericCertificateName { get; set; }
 
+    private UpstreamHttpProtocol upstreamHttpProtocol = UpstreamHttpProtocol.Auto;
+
+    /// <summary>
+    ///     Static connection-level default for the origin HTTP version on this listener. Used as the value of
+    ///     <see cref="BeforeSslAuthenticateEventArgs.UpstreamHttpProtocol" /> /
+    ///     <see cref="BeforeHttpAuthenticateEventArgs.UpstreamHttpProtocol" /> before any authenticate handler runs,
+    ///     so a listener can configure origin protocol without subscribing an authenticate callback. Defaults to
+    ///     <see cref="UpstreamHttpProtocol.Auto" />, which preserves the coupled client/origin protocol behavior.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is not a defined <see cref="UpstreamHttpProtocol" /> member.</exception>
+    public UpstreamHttpProtocol UpstreamHttpProtocol
+    {
+        get => upstreamHttpProtocol;
+        set => upstreamHttpProtocol = Enum.IsDefined(value)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value,
+                "Unknown UpstreamHttpProtocol value.");
+    }
+
+    /// <summary>
+    ///     Static connection-level default for <see cref="BeforeSslAuthenticateEventArgs.AllowHttpProtocolTranslation" /> /
+    ///     <see cref="BeforeHttpAuthenticateEventArgs.AllowHttpProtocolTranslation" />. Defaults to <see langword="false" />.
+    ///     Setting <see cref="UpstreamHttpProtocol" /> to <see cref="UpstreamHttpProtocol.Http11" /> with this
+    ///     <see langword="true" /> allows an HTTP/2 client while the origin stays HTTP/1.1.
+    /// </summary>
+    public bool AllowHttpProtocolTranslation { get; set; }
+
+    internal void ApplyProtocolDefaults(BeforeSslAuthenticateEventArgs args)
+    {
+        args.UpstreamHttpProtocol = UpstreamHttpProtocol;
+        args.AllowHttpProtocolTranslation = AllowHttpProtocolTranslation;
+    }
+
+    internal void ApplyProtocolDefaults(BeforeHttpAuthenticateEventArgs args)
+    {
+        args.UpstreamHttpProtocol = UpstreamHttpProtocol;
+        args.AllowHttpProtocolTranslation = AllowHttpProtocolTranslation;
+    }
+
     /// <summary>
     ///     When <see langword="true" />, also accept inbound HTTP/3 (QUIC) on the same IP:port as the
     ///     TCP listener and advertise it via <c>Alt-Svc</c> on H1/H2 responses. Requires

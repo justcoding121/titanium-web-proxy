@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
@@ -1845,10 +1846,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -1909,10 +1911,11 @@ public class H1InlineOriginTlsCoverageTests
             try
             {
                 using var accepted = await listener.AcceptTcpClientAsync();
-                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
                     ApplicationProtocols = [SslApplicationProtocol.Http11],
                 });
                 var buffer = new byte[1];
@@ -2337,6 +2340,9 @@ public class H1InlineOriginTlsCoverageTests
         internal bool LastOriginWriteWanted;
         internal bool FailRegisterReadForOrigin;
         internal bool OfferOriginTlsResult = true;
+        internal bool ThrowOnNextOffer;
+        internal int ThrownOfferDescriptor = -1;
+        internal H1InlineOriginTlsHandoff? ThrownOfferHandoff;
         internal readonly TaskCompletionSource<(int Origin, H1InlineOriginTlsHandoff? Handoff)> OriginOffer =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -2404,6 +2410,14 @@ public class H1InlineOriginTlsCoverageTests
 
         public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
         {
+            if (ThrowOnNextOffer)
+            {
+                ThrowOnNextOffer = false;
+                ThrownOfferDescriptor = originFd;
+                ThrownOfferHandoff = handoff;
+                throw new InvalidOperationException("test offer failure");
+            }
+
             OriginOffer.TrySetResult((originFd, handoff));
             return OfferOriginTlsResult;
         }
@@ -2524,6 +2538,538 @@ public class H1InlineOriginTlsCoverageTests
         {
             internal int Error;
             internal int PartialCount = -1;
+        }
+    }
+
+    [TestMethod]
+    public void H1InlineEndpoint_H2AuthenticateFlag_And_LaneStillApplies_BlockedBranches()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        server.BeforeRequest += static (_, _) => Task.CompletedTask;
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var h2Endpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 443, lane,
+            allowH2OriginTlsAuthenticate: true);
+        var plainEndpoint = new H1InlineEndpoint(server, endPoint, IPAddress.Loopback, 443, lane,
+            allowH2OriginTlsAuthenticate: false);
+
+        Assert.IsTrue(h2Endpoint.AllowH2OriginTlsAuthenticate,
+            "the H2 origin-TLS flag must round-trip on the endpoint");
+        Assert.IsFalse(plainEndpoint.AllowH2OriginTlsAuthenticate,
+            "the plain inline endpoint must not advertise H2 origin-TLS authenticate");
+        Assert.IsFalse(h2Endpoint.LaneStillApplies(),
+            "a blocking feature must drop the H2 origin-TLS lane even with the flag set");
+        Assert.IsFalse(plainEndpoint.LaneStillApplies(),
+            "a blocking feature must drop the plain inline lane");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsForInlineAsync_FailedDialOffersNull_OnCurrentPlatform()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 1,
+            ForwardCleartext = false,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 1, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+        var kernel = new OriginTlsKernel();
+        var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", 1, endpoint, cts);
+
+        var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(-1, offer.Origin, "the failed dial reports no origin descriptor");
+        Assert.IsNull(offer.Handoff, "the failed dial reports no handoff");
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsDetachedAsync_PlatformTlsTransport_ReturnsDefault()
+    {
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new SslStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = false };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            var result = await proxy.DialOriginTlsDetachedAsync("127.0.0.1", port, endpoint, cts.Token);
+
+            Assert.IsNull(result.Handoff, "a platform TLS transport cannot detach traffic keys");
+            Assert.AreEqual(0, result.Descriptor, "the platform TLS transport fails with the default result");
+        }
+        finally
+        {
+            listener.Stop();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsForInlineAsync_SuccessOnCurrentPlatform_OffersAndDisposesDeclined()
+    {
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, port, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+
+            var kernel = new OriginTlsKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", port, endpoint, cts);
+            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(offer.Origin >= 0, "the successful dial offers the origin descriptor");
+            Assert.IsNotNull(offer.Handoff, "the successful dial offers detached origin TLS keys");
+            Assert.IsTrue(H1InlineConnection.IsSupportedOriginTlsHandoff(offer.Handoff!, out _),
+                "the detached handoff is a supported TLS 1.3 AES-GCM session");
+            offer.Handoff!.DisposeKeys();
+            CloseOriginDescriptor(offer.Origin);
+            Assert.ThrowsExactly<ObjectDisposedException>(() =>
+                offer.Handoff.Keys.Read!.Protect(23, "x"u8.ToArray(), new byte[64]));
+        }
+        finally
+        {
+            listener.Stop();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsForInlineAsync_DeclinedOffer_DisposesDetachedKeys()
+    {
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, port, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+            var kernel = new OriginTlsKernel { OfferOriginTlsResult = false };
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", port, endpoint, cts);
+
+            var declined = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(declined.Origin >= 0, "the declined offer still reports the dialed descriptor");
+            Assert.IsNotNull(declined.Handoff, "the declined offer still reports the detached keys");
+            Assert.ThrowsExactly<ObjectDisposedException>(() =>
+                declined.Handoff!.Keys.Read!.Protect(23, "x"u8.ToArray(), new byte[64]));
+            if (OperatingSystem.IsWindows())
+            {
+                CloseOriginDescriptor(declined.Origin);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task DialOriginTlsForInlineAsync_OfferThrows_OffersNull()
+    {
+        using var cert = CreateOriginCert();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                using var accepted = await listener.AcceptTcpClientAsync();
+                await using var ssl = new TlsStream(accepted.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = cert,
+                    EnabledSslProtocols = SslProtocols.Tls13,
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                });
+                var buffer = new byte[1];
+                _ = await ssl.ReadAsync(buffer);
+            }
+            catch (Exception ex) when (ex is IOException or AuthenticationException or ObjectDisposedException
+                                           or SocketException)
+            {
+            }
+        });
+
+        try
+        {
+            using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+            proxy.ServerCertificateValidationCallback += (_, args) =>
+            {
+                args.IsValid = true;
+                return Task.CompletedTask;
+            };
+            var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+            {
+                ForwardHost = "127.0.0.1",
+                ForwardPort = port,
+                ForwardCleartext = false,
+            };
+            var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null, OriginHttps: true);
+            var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, port, lane);
+            var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+            var kernel = new OriginTlsKernel { ThrowOnNextOffer = true };
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            await proxy.DialOriginTlsForInlineAsync(connection, kernel, "127.0.0.1", port, endpoint, cts);
+
+            var offer = await kernel.OriginOffer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.AreEqual(-1, offer.Origin, "an offer exception falls back to the null origin signal");
+            Assert.IsNull(offer.Handoff, "an offer exception falls back to the null handoff signal");
+            Assert.IsTrue(kernel.ThrownOfferDescriptor >= 0, "the throwing offer received the descriptor");
+            Assert.IsNotNull(kernel.ThrownOfferHandoff, "the throwing offer received the handoff");
+            kernel.ThrownOfferHandoff!.DisposeKeys();
+            CloseOriginDescriptor(kernel.ThrownOfferDescriptor);
+        }
+        finally
+        {
+            listener.Stop();
+            try
+            {
+                await serverTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
+    }
+
+    [TestMethod]
+    [Timeout(30_000)]
+    public async Task TransparentClientHandler_ManagedTlsTranslationFlags_InlineHandoffFallsBack()
+    {
+        using var origin = new TcpListener(IPAddress.Loopback, 0);
+        origin.Start();
+        int originPort = ((IPEndPoint)origin.LocalEndpoint).Port;
+        using var originCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var originTask = Task.Run(async () =>
+        {
+            using var accepted = await origin.AcceptTcpClientAsync(originCts.Token);
+            var stream = accepted.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
+            string? line;
+            do
+            {
+                line = await reader.ReadLineAsync(originCts.Token);
+            }
+            while (!string.IsNullOrEmpty(line));
+
+            byte[] response = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            await stream.WriteAsync(response, originCts.Token);
+            await stream.FlushAsync(originCts.Token);
+        });
+
+        using var proxy = new ProxyServer(false, false, false)
+        {
+            EnableHttp2 = false,
+            UseManagedTlsStack = true,
+        };
+        proxy.CertificateManager.RootCertificateName = IsolatedTestCa.NewRootName();
+        proxy.CertificateManager.CreateRootCertificate(false);
+        proxy.CertificateManager.SaveFakeCertificates = false;
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: true)
+        {
+            GenericCertificateName = "127.0.0.1",
+            ForwardHost = "127.0.0.1",
+            ForwardPort = originPort,
+            ForwardCleartext = true,
+            UpstreamHttpProtocol = UpstreamHttpProtocol.Http11,
+            AllowHttpProtocolTranslation = true,
+        };
+        proxy.AddEndPoint(endpoint);
+        proxy.Start();
+        try
+        {
+            using var handler = new HttpClientHandler
+            {
+                UseProxy = false,
+                ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+            };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            using var response = await client.GetAsync($"https://127.0.0.1:{endpoint.Port}/");
+            Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+            Assert.AreEqual("ok", await response.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            proxy.Stop();
+            origin.Stop();
+            originCts.Cancel();
+            try
+            {
+                await originTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException
+                                           or SocketException or TimeoutException)
+            {
+            }
+        }
+    }
+
+    private static void CloseOriginDescriptor(int descriptor)
+    {
+        if (descriptor < 0)
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var handle = new SafeSocketHandle((IntPtr)descriptor, ownsHandle: true);
+            return;
+        }
+
+        LinuxEpollNative.Close(descriptor);
+    }
+
+    private static byte[] BuildServerKeyUpdate(TlsStream serverTls)
+    {
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        object engine = typeof(TlsStream).GetField("_engine", flags)!.GetValue(serverTls)!;
+        Type engineType = engine.GetType();
+        object secret = engineType.GetField("_serverApplication", flags)!.GetValue(engine)!;
+        Type secretType = secret.GetType();
+        var secretBytes = (byte[])secretType.GetField("_bytes", flags)!.GetValue(secret)!;
+        int secretLength = (int)secretType.GetField("_length", flags)!.GetValue(secret)!;
+        ushort cipher = (ushort)engineType.GetField("_selectedCipher", flags)!.GetValue(engine)!;
+
+        HashAlgorithmName hash;
+        int keyLength;
+        TlsAeadSuite suite;
+        if (cipher == 0x1302)
+        {
+            hash = HashAlgorithmName.SHA384;
+            keyLength = 32;
+            suite = TlsAeadSuite.Aes256Gcm;
+        }
+        else
+        {
+            Assert.AreEqual((ushort)0x1301, cipher, "test server must negotiate an AES-GCM TLS 1.3 suite");
+            hash = HashAlgorithmName.SHA256;
+            keyLength = 16;
+            suite = TlsAeadSuite.Aes128Gcm;
+        }
+
+        byte[] key = new byte[keyLength];
+        byte[] iv = new byte[12];
+        TlsKeySchedule.DeriveTrafficKeys(hash, secretBytes.AsSpan(0, secretLength), key, iv);
+        using var protector = new TlsRecordProtector(suite, key, iv);
+        byte[] update = { 24, 0, 0, 1, 1 };
+        byte[] output = new byte[TlsRecordProtector.HeaderLength + TlsRecordProtector.MaxCiphertext];
+        int written = protector.Protect(22, update, output);
+        return output.AsSpan(0, written).ToArray();
+    }
+
+    private sealed class KeyUpdateInjectingStream : Stream
+    {
+        private readonly Stream inner;
+        private bool injected;
+
+        internal KeyUpdateInjectingStream(Stream inner) => this.inner = inner;
+
+        internal TlsStream? ServerTls { get; set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanWrite => true;
+
+        public override bool CanSeek => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.ReadAsync(buffer, cancellationToken);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            byte[] payload = BuildPayload(buffer.AsSpan(offset, count));
+            inner.Write(payload, 0, payload.Length);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            byte[] payload = BuildPayload(buffer.Span);
+            return inner.WriteAsync(payload, cancellationToken);
+        }
+
+        private byte[] BuildPayload(ReadOnlySpan<byte> data)
+        {
+            if (injected || ServerTls is null)
+            {
+                return data.ToArray();
+            }
+
+            injected = true;
+            byte[] extra = BuildServerKeyUpdate(ServerTls);
+            var combined = new byte[data.Length + extra.Length];
+            data.CopyTo(combined);
+            extra.CopyTo(combined, data.Length);
+            return combined;
         }
     }
 }

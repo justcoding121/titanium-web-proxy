@@ -57,6 +57,7 @@ public partial class ProxyServer
 
         HttpClientStream? clientStream = null;
         UpstreamHttpProtocol? transparentUpstreamProtocol = null;
+        var transparentAllowHttpProtocolTranslation = false;
 
         try
         {
@@ -83,6 +84,7 @@ public partial class ProxyServer
                 var originalDestination = await TryResolveOriginalDestinationAsync(endPoint, clientConnection,
                     httpsHostName, cancellationToken).ConfigureAwait(false);
 
+                var staticEndpoint = endPoint as TransparentProxyEndPoint;
                 if (endPoint.HasBeforeSslAuthenticateHandlers)
                 {
                     var args = new BeforeSslAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
@@ -93,12 +95,17 @@ public partial class ProxyServer
                         args.ForwardHttpsHostName = forwardHost;
                     if ((originalDestination?.Port ?? endPoint.ForwardPort) is int forwardPort)
                         args.ForwardHttpsPort = forwardPort;
+                    staticEndpoint?.ApplyProtocolDefaults(args);
 
                     await endPoint.InvokeBeforeSslAuthenticate(this, args, logger);
                     hookUpstreamProtocol = args.UpstreamHttpProtocol;
                     decryptSsl = args.DecryptSsl;
                     if (decryptSsl && ShouldBypassDecryptForLearnedHost(httpsHostName))
                         decryptSsl = false;
+                }
+                else if (staticEndpoint is not null && staticEndpoint.UpstreamHttpProtocol != UpstreamHttpProtocol.Auto)
+                {
+                    hookUpstreamProtocol = staticEndpoint.UpstreamHttpProtocol;
                 }
 
                 transparentUpstreamProtocol = hookUpstreamProtocol;
@@ -294,6 +301,7 @@ public partial class ProxyServer
 
                 var args = new BeforeSslAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
                     httpsHostName);
+                (endPoint as TransparentProxyEndPoint)?.ApplyProtocolDefaults(args);
 
                 // A NAT-redirect listener has no fixed forward target; the original destination decides
                 // where this connection actually goes. A resolver failure falls back to the configured
@@ -310,6 +318,7 @@ public partial class ProxyServer
 
                 await endPoint.InvokeBeforeSslAuthenticate(this, args, logger);
                 transparentUpstreamProtocol = args.UpstreamHttpProtocol;
+                transparentAllowHttpProtocolTranslation = args.AllowHttpProtocolTranslation;
 
                 if (cancellationTokenSource.IsCancellationRequested)
                     return;
@@ -475,7 +484,9 @@ public partial class ProxyServer
                                 clientStream.Connection.SslProtocol = managed.SslProtocol;
                                 var managedConnection = clientStream.Connection;
                                 if (TryHandOffManagedTlsToInline(endPoint, managedConnection, managed,
-                                        out var peekInlineFallback))
+                                        out var peekInlineFallback,
+                                        transparentUpstreamProtocol ?? UpstreamHttpProtocol.Auto,
+                                        transparentAllowHttpProtocolTranslation))
                                 {
                                     await managed.DisposeAsync();
                                     return;
@@ -884,6 +895,7 @@ public partial class ProxyServer
                 var seededPort = originalDestination?.Port ?? endPoint.ForwardPort ?? port;
                 var httpArgs = new BeforeHttpAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
                     seededHost, seededPort);
+                (endPoint as TransparentProxyEndPoint)?.ApplyProtocolDefaults(httpArgs);
                 await endPoint.InvokeBeforeHttpAuthenticate(this, httpArgs, logger);
                 if (cancellationTokenSource.IsCancellationRequested)
                     return;
@@ -1001,6 +1013,7 @@ public partial class ProxyServer
 
         var httpArgs = new BeforeHttpAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
             seededHost, seededPort);
+        (endPoint as TransparentProxyEndPoint)?.ApplyProtocolDefaults(httpArgs);
         await endPoint.InvokeBeforeHttpAuthenticate(this, httpArgs, logger);
         if (cancellationTokenSource.IsCancellationRequested)
             return;
