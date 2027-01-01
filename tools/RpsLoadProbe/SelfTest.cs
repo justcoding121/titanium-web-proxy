@@ -4,6 +4,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Titanium.Net.Http;
 using Titanium.Tls;
 
@@ -42,6 +43,7 @@ internal static class SelfTest
             CheckPeerTlsPinAndLsassFields(failures);
             CheckPeerTls12PinAndProtocolDefaults(failures);
             CheckCompareHandlerHonorsClientTls(failures);
+            CheckOriginAndPeerTls13Aes128Pin(failures);
         }
         catch (Exception ex)
         {
@@ -417,6 +419,97 @@ internal static class SelfTest
                 EmbeddedLoadGenerator.DotNetGeneratorName, EmbeddedLoadGenerator.DotNetGeneratorName) is not null
             && RampOrchestrator.ClientGeneratorMismatch(false,
                 EmbeddedLoadGenerator.DotNetGeneratorName, "quic-http3") is null, failures);
+    }
+
+    /// <summary>
+    /// The origin listener and the peer client offer must pin AES-128-GCM on non-Windows so a Handler
+    /// H2 measurement does not compare a managed AES-128 handshake against a peer AES-256 handshake.
+    /// </summary>
+    private static void CheckOriginAndPeerTls13Aes128Pin(List<string> failures)
+    {
+        var originProtocols = OriginServer.OriginSslProtocols;
+        var originSuites = OriginServer.PinnedCipherSuites;
+        Check("origin listener pins AES-128-GCM for every enabled TLS version",
+            ((originProtocols & SslProtocols.Tls13) == 0
+             || originSuites.Contains(TlsCipherSuite.TLS_AES_128_GCM_SHA256))
+            && ((originProtocols & SslProtocols.Tls12) == 0
+                || originSuites.Contains(TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)),
+            failures);
+        Check("origin listener cipher pin follows the non-Windows peer-proxy path",
+            OriginServer.PinsCipherSuitesOnServer == YarpProxyHost.PinsCipherSuitesOnServer, failures);
+
+        var https = new HttpsConnectionAdapterOptions();
+        OriginServer.ApplyCipherPolicy(https);
+        if (OperatingSystem.IsWindows())
+        {
+            Check("origin listener leaves cipher policy to Schannel on Windows",
+                https.OnAuthenticate is null, failures);
+        }
+        else
+        {
+            var ssl = new SslServerAuthenticationOptions();
+            https.OnAuthenticate?.Invoke(null!, ssl);
+            Check("origin listener carries the AES-128-GCM cipher policy on non-Windows",
+                ssl.CipherSuitesPolicy is { } originPolicy
+                && originPolicy.AllowedCipherSuites.SequenceEqual(originSuites), failures);
+        }
+
+        Check("TLS 1.3 peer client offer pins TLS_AES_128_GCM_SHA256",
+            EmbeddedLoadGenerator.ClientPinnedCipherSuites(SslProtocols.Tls13)
+                .SequenceEqual([TlsCipherSuite.TLS_AES_128_GCM_SHA256]), failures);
+        Check("TLS 1.2 peer client offer pins ECDHE-RSA-AES128-GCM-SHA256",
+            EmbeddedLoadGenerator.ClientPinnedCipherSuites(SslProtocols.Tls12)
+                .SequenceEqual([TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]), failures);
+
+        string? previous = Environment.GetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, null);
+            using var tls13Handler = (SocketsHttpHandler)EmbeddedLoadGenerator.CreateHandler(
+                explicitProxyUrl: null, keepAlive: true, workload: WorkloadOptions.TinyGet);
+            var expected = EmbeddedLoadGenerator.ClientPinnedCipherSuites(WorkloadOptions.TinyGet);
+            if (OperatingSystem.IsWindows())
+            {
+                Check("dotnet-httpclient TLS 1.3 cipher policy stays platform-gated on Windows",
+                    tls13Handler.SslOptions.CipherSuitesPolicy is null, failures);
+            }
+            else
+            {
+                Check("dotnet-httpclient TLS 1.3 handler pins TLS_AES_128_GCM_SHA256",
+                    expected.Contains(TlsCipherSuite.TLS_AES_128_GCM_SHA256)
+                    && tls13Handler.SslOptions.CipherSuitesPolicy is { } policy
+                    && policy.AllowedCipherSuites.SequenceEqual(expected), failures);
+                var parity = TlsParityProbe.PinnedClientCipherSuites(tls12: false);
+                Check("TLS parity probe uses the same TLS 1.3 AES-128-GCM pin",
+                    parity is not null
+                    && parity.AllowedCipherSuites.SequenceEqual(
+                        EmbeddedLoadGenerator.ClientPinnedCipherSuites(SslProtocols.Tls13)), failures);
+            }
+
+            using var tls12Handler = (SocketsHttpHandler)EmbeddedLoadGenerator.CreateHandler(
+                explicitProxyUrl: null, keepAlive: true, workload: WorkloadOptions.ForTls12KeepAlive());
+            if (OperatingSystem.IsWindows())
+            {
+                Check("dotnet-httpclient TLS 1.2 cipher policy stays platform-gated on Windows",
+                    tls12Handler.SslOptions.CipherSuitesPolicy is null, failures);
+            }
+            else
+            {
+                Check("dotnet-httpclient TLS 1.2 handler still pins ECDHE-RSA-AES128-GCM-SHA256",
+                    tls12Handler.SslOptions.CipherSuitesPolicy is { } tls12Policy
+                    && tls12Policy.AllowedCipherSuites.SequenceEqual(
+                        [TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]), failures);
+                var parity12 = TlsParityProbe.PinnedClientCipherSuites(tls12: true);
+                Check("TLS parity probe keeps the TLS 1.2 AES-128-GCM pin",
+                    parity12 is not null
+                    && parity12.AllowedCipherSuites.SequenceEqual(
+                        [TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]), failures);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, previous);
+        }
     }
 
     /// <summary>

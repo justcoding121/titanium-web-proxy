@@ -72,16 +72,40 @@ internal static class EmbeddedLoadGenerator
 
     internal const TlsCipherSuite ClientTls12CipherSuite = TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
 
+    internal const TlsCipherSuite ClientTls13CipherSuite = TlsCipherSuite.TLS_AES_128_GCM_SHA256;
+
+    /// <summary>
+    ///     Windows Schannel has no per-client cipher suite policy in .NET; non-Windows pins its offer
+    ///     to the same AES-128-GCM suites the managed client uses.
+    /// </summary>
+    internal static bool PinsClientCipherSuites => !OperatingSystem.IsWindows();
+
     /// <summary>
     /// TLS 1.2 client legs offer only <c>ECDHE-RSA-AES128-GCM-SHA256</c> so every peer negotiates
     /// the same AES-128-GCM suite as Titanium, including Windows Schannel listeners that have no
-    /// per-listener cipher policy. TLS 1.3 arms keep the engine defaults.
+    /// per-listener cipher policy. TLS 1.3 legs pin <c>TLS_AES_128_GCM_SHA256</c> on non-Windows to
+    /// match the managed client's TLS 1.3 offer.
     /// </summary>
     internal static bool UsesTls12(WorkloadOptions workload) =>
         ResolveSslProtocols(workload) == SslProtocols.Tls12;
 
+    /// <summary>Suites offered by the managed <c>TitaniumHttpHandler</c>; TLS 1.3 already defaults to AES-128.</summary>
     internal static ushort[]? ClientCipherSuitesFor(WorkloadOptions workload) =>
         UsesTls12(workload) ? [(ushort)ClientTls12CipherSuite] : null;
+
+    /// <summary>AES-128-GCM suite(s) matching the TLS version(s) enabled on the client offer.</summary>
+    internal static IReadOnlyList<TlsCipherSuite> ClientPinnedCipherSuites(SslProtocols protocols)
+    {
+        var suites = new List<TlsCipherSuite>(2);
+        if ((protocols & SslProtocols.Tls13) != 0)
+            suites.Add(ClientTls13CipherSuite);
+        if ((protocols & SslProtocols.Tls12) != 0)
+            suites.Add(ClientTls12CipherSuite);
+        return suites;
+    }
+
+    internal static IReadOnlyList<TlsCipherSuite> ClientPinnedCipherSuites(WorkloadOptions workload) =>
+        ClientPinnedCipherSuites(ResolveSslProtocols(workload));
 
     public static Task WarmupAsync(LoadRequestOptions options, int concurrency, TimeSpan duration,
         CancellationToken cancellationToken) =>
@@ -461,8 +485,8 @@ internal static class EmbeddedLoadGenerator
                 AllowTlsResume = allowTlsResume,
                 ClientCertificates = clientCertificates,
                 EnabledSslProtocols = ResolveSslProtocols(workload),
-                CipherSuitesPolicy = !OperatingSystem.IsWindows() && UsesTls12(workload)
-                    ? new CipherSuitesPolicy([ClientTls12CipherSuite])
+                CipherSuitesPolicy = PinsClientCipherSuites
+                    ? new CipherSuitesPolicy(ClientPinnedCipherSuites(workload))
                     : null
             }
         };

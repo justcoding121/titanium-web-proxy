@@ -29,6 +29,12 @@ internal static class TlsParityProbe
         }
     }
 
+    internal static CipherSuitesPolicy? PinnedClientCipherSuites(bool tls12) =>
+        EmbeddedLoadGenerator.PinsClientCipherSuites
+            ? new CipherSuitesPolicy(EmbeddedLoadGenerator.ClientPinnedCipherSuites(
+                tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13))
+            : null;
+
     public static async Task ProbeAsync(string armName, Uri target, Version httpVersion, HttpVersionPolicy policy,
         string? explicitProxyUrl, bool measuredWithBombardier, bool tls12, CancellationToken cancellationToken)
     {
@@ -68,9 +74,7 @@ internal static class TlsParityProbe
                 EnabledSslProtocols = tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                CipherSuitesPolicy = tls12 && !OperatingSystem.IsWindows()
-                    ? new CipherSuitesPolicy([EmbeddedLoadGenerator.ClientTls12CipherSuite])
-                    : null
+                CipherSuitesPolicy = PinnedClientCipherSuites(tls12)
             };
             var note = measuredWithBombardier
                 ? "arm is measured with bombardier (Go TLS); this is the .NET client view"
