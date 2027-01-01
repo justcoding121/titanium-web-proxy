@@ -164,6 +164,12 @@ internal static class EmbeddedLoadGenerator
         {
         var ok = 0L;
         var errors = 0L;
+        var logHandlerH2 = UseManagedClientTls && options.HttpVersion.Major == 2;
+        long h2WritesBefore = 0;
+        long h2FlushesBefore = 0;
+        long h2BytesBefore = 0;
+        if (logHandlerH2)
+            Http2Connection.ObserveHandlerWriteCounts(out h2WritesBefore, out h2FlushesBefore, out h2BytesBefore);
         var versionHits = new ConcurrentDictionary<string, long>();
         var latencies = collectLatency ? new ConcurrentBag<double>() : null;
         string? firstError = null;
@@ -290,6 +296,23 @@ internal static class EmbeddedLoadGenerator
 
         await Task.WhenAll(workers);
         sw.Stop();
+
+        if (logHandlerH2)
+        {
+            Http2Connection.ObserveHandlerWriteCounts(out long h2Writes, out long h2Flushes, out long h2Bytes);
+            long writeDelta = h2Writes - h2WritesBefore;
+            long flushDelta = h2Flushes - h2FlushesBefore;
+            long byteDelta = h2Bytes - h2BytesBefore;
+            long totalRequests = ok + errors;
+            double bytesPerCall = writeDelta == 0 ? 0 : (double)byteDelta / writeDelta;
+            double writesPerRequest = totalRequests == 0 ? 0 : (double)writeDelta / totalRequests;
+            double flushesPerRequest = totalRequests == 0 ? 0 : (double)flushDelta / totalRequests;
+            ProbeLog.Info(
+                $"handler_h2_write.count={writeDelta} handler_h2_flush.count={flushDelta} " +
+                $"handler_h2_write.bytes={byteDelta} handler_h2_write.bytes_per_call={bytesPerCall:F1} " +
+                $"handler_h2_write.per_request={writesPerRequest:F3} handler_h2_flush.per_request={flushesPerRequest:F3} " +
+                $"requests={totalRequests} concurrency={concurrency}");
+        }
 
         var elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
         var total = ok + errors;

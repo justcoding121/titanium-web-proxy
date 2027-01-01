@@ -42,6 +42,9 @@ internal sealed class Http2Connection : IDisposable
     private const int CancelError = 0x8;
 
     private static readonly byte[] Preface = Encoding.ASCII.GetBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    private static long handlerWriteCount;
+    private static long handlerFlushCount;
+    private static long handlerWriteBytes;
 
     private readonly Stream _tls;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -92,6 +95,13 @@ internal sealed class Http2Connection : IDisposable
     internal bool IsRetired => Volatile.Read(ref _retired) != 0;
 
     internal int ActiveStreams => Volatile.Read(ref _activeStreams);
+
+    internal static void ObserveHandlerWriteCounts(out long writes, out long flushes, out long bytes)
+    {
+        writes = Volatile.Read(ref handlerWriteCount);
+        flushes = Volatile.Read(ref handlerFlushCount);
+        bytes = Volatile.Read(ref handlerWriteBytes);
+    }
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -205,13 +215,19 @@ internal sealed class Http2Connection : IDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            Interlocked.Increment(ref handlerWriteCount);
+            Interlocked.Add(ref handlerWriteBytes, Preface.Length);
             await _tls.WriteAsync(Preface, cancellationToken).ConfigureAwait(false);
             byte[] frame = ArrayPool<byte>.Shared.Rent(FrameHeaderBytes + settings.Length);
             try
             {
                 WriteHeader(frame, SettingsFrame, 0, 0, settings.Length);
                 settings.CopyTo(frame.AsSpan(FrameHeaderBytes));
-                await _tls.WriteAsync(frame.AsMemory(0, FrameHeaderBytes + settings.Length), cancellationToken).ConfigureAwait(false);
+                int frameLength = FrameHeaderBytes + settings.Length;
+                Interlocked.Increment(ref handlerWriteCount);
+                Interlocked.Add(ref handlerWriteBytes, frameLength);
+                await _tls.WriteAsync(frame.AsMemory(0, frameLength), cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref handlerFlushCount);
                 await _tls.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
             finally
@@ -748,6 +764,8 @@ internal sealed class Http2Connection : IDisposable
                     continue;
                 }
 
+                Interlocked.Increment(ref handlerWriteCount);
+                Interlocked.Add(ref handlerWriteBytes, chunkLength);
                 await _tls.WriteAsync(_outboundChunk.AsMemory(0, chunkLength), token).ConfigureAwait(false);
                 batch += chunkLength;
                 bool flush;
@@ -763,6 +781,7 @@ internal sealed class Http2Connection : IDisposable
                 signal.TrySetResult();
                 if (flush)
                 {
+                    Interlocked.Increment(ref handlerFlushCount);
                     await _tls.FlushAsync(token).ConfigureAwait(false);
                     batch = 0;
                 }

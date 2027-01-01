@@ -50,6 +50,28 @@ public sealed class Http2OutboundCoalescingTests
 
     [TestMethod]
     [Timeout(30000)]
+    [DoNotParallelize]
+    public async Task HandlerWriteCountersIncrementOnRealWriteAndFlush()
+    {
+        RecordingDuplexStream stream = new();
+        using Http2Connection connection = new(stream, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        Http2Connection.ObserveHandlerWriteCounts(out long writesBefore, out long flushesBefore, out long bytesBefore);
+        byte[] payload = [1, 2, 3, 4];
+
+        await connection.WriteFrameAsync(DataFrame, 0, 1, payload, cancel.Token);
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
+
+        Http2Connection.ObserveHandlerWriteCounts(out long writesAfter, out long flushesAfter, out long bytesAfter);
+        Assert.AreEqual(1, writesAfter - writesBefore, "one drain write per frame");
+        Assert.AreEqual(1, flushesAfter - flushesBefore, "one drain flush per drained frame");
+        Assert.AreEqual(9 + payload.Length, bytesAfter - bytesBefore, "written bytes include the frame header and payload");
+        Assert.AreEqual(1, stream.Writes.Length);
+        Assert.AreEqual(1, stream.FlushCount);
+    }
+
+    [TestMethod]
+    [Timeout(30000)]
     public async Task Http2OutboundSplitsBatchesAt16384Bytes()
     {
         RecordingDuplexStream stream = new();
