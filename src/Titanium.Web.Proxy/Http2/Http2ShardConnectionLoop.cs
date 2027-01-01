@@ -622,7 +622,16 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
 
         public override void Post(SendOrPostCallback d, object? state)
         {
-            loop.Post(() => d(state));
+            if (loop.TryPost(new PostedWork(() => d(state), null)))
+                return;
+
+            // The shard has stopped: let the continuation finish off-shard so a parked relay task
+            // still reaches its finally block instead of being abandoned incomplete.
+            ThreadPool.QueueUserWorkItem(static work =>
+            {
+                var (callback, workState) = ((SendOrPostCallback, object?))work!;
+                callback(workState);
+            }, (d, state));
         }
 
         public override void Send(SendOrPostCallback d, object? state)

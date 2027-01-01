@@ -252,7 +252,8 @@ namespace Titanium.Web.Proxy.Http2
             bool forceStaticHpackForMitmUnchangedRelay = false,
             bool advertisesConnectProtocol = false,
             bool advertiseWebTransport = false,
-            H2H1BridgeContext? sessionlessH2H1 = null)
+            H2H1BridgeContext? sessionlessH2H1 = null,
+            Action<Http2ConnectionState>? onConnectionStateCreated = null)
         {
             resourceLimits ??= ProxyResourceLimits.Default;
             // enableRfc8441 keeps its historical name. Together with advertisesConnectProtocol it
@@ -267,6 +268,7 @@ namespace Titanium.Web.Proxy.Http2
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;
             connectionState.SessionlessH2H1 = sessionlessH2H1;
+            onConnectionStateCreated?.Invoke(connectionState);
 
             try
             {
@@ -308,6 +310,8 @@ namespace Titanium.Web.Proxy.Http2
                     shardTransport.Dispose();
                 }
             }
+
+            connectionState.ClientShardLoop = shardLoop;
 
             // Dedicated writers (share the direction locks so control-frame paths cannot interleave).
             connectionState.ClientFrameWriter =
@@ -354,12 +358,20 @@ namespace Titanium.Web.Proxy.Http2
             // PROTOCOL_ERROR — the same failure mode as InitialOriginWindowUpdateSent toward origins.
             // Client connection credit is sent immediately after ServerSettingsRelayed below.
 
-            var sendRelay =
+            // The client relay's HPACK decode, stream state, and flow control run on the shard loop
+            // thread when a shard loop owns this connection, so those connection-level steps never
+            // hop to the thread pool. Origin I/O and user handlers still complete elsewhere.
+            Task StartClientRelay() =>
                 CopyHttp2FrameAsync(clientStream, serverStream, connectionState,
                     sessionFactory, onBeforeRequest, onAfterResponse, prepareRequestHeaders, true,
                     cancellationTokenSource.Token, logger, maxDecodedHeaderListBytes, connectionAdvertisesConnect,
                     resourceLimits, originConnection, httpInterceptionEnabled, shouldInterceptHttp,
-                    forceStaticHpackForMitmUnchangedRelay: forceStaticHpackForMitmUnchangedRelay);
+                    forceStaticHpackForMitmUnchangedRelay: forceStaticHpackForMitmUnchangedRelay,
+                    shardAffine: shardLoop != null);
+
+            var sendRelay = shardLoop != null
+                ? shardLoop.RunOnShard(StartClientRelay)
+                : StartClientRelay();
 
             Task receiveRelay;
             if (originPool != null)

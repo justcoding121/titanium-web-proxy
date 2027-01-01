@@ -127,6 +127,7 @@ namespace Titanium.Web.Proxy.Http2
                 else
                     hpack.Decoder.Decode(compressed.AsSpan(0, compressed.Length), headerListener);
                 var truncated = hpack.Decoder.EndHeaderBlock();
+                connectionState.ObserveConnectionStep("hpack-decode");
                 if (truncated)
                 {
                     // The decoded header list exceeded the local policy limit. The HPACK hpack.Decoder

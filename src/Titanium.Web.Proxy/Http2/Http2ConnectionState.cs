@@ -102,6 +102,17 @@ internal sealed class Http2ConnectionState
     /// <summary>Set for an H2→H1 reverse bridge that may serve eligible streams without a session.</summary>
     internal H2H1BridgeContext? SessionlessH2H1 { get; set; }
 
+    /// <summary>The shard loop that owns this connection's client leg, when shard-affine.</summary>
+    internal Http2ShardConnectionLoop? ClientShardLoop { get; set; }
+
+    /// <summary>
+    ///     Optional diagnostic observer for connection-level client steps (HPACK decode, stream state,
+    ///     flow control). Null in production; tests use it to assert the step runs on the shard thread.
+    /// </summary>
+    internal Action<string>? ConnectionStepObserver { get; set; }
+
+    internal void ObserveConnectionStep(string step) => ConnectionStepObserver?.Invoke(step);
+
     /// <summary>
     ///     Optional multi-origin pool for gate-off same-protocol H2↔H2. When set, compressed-relay
     ///     streams are distributed across origin legs with stream-id remapping.

@@ -346,7 +346,7 @@ internal sealed class Http2ShardDuplexStream : Stream
                 waitTask = pendingRead.Task;
             }
 
-            await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await waitTask.WaitAsync(cancellationToken);
         }
     }
 

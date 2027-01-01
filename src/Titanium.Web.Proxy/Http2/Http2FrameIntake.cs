@@ -25,13 +25,15 @@ internal sealed class Http2FrameIntake
 
     private const int DefaultCapacity = 32 * 1024;
     private readonly Stream input;
+    private readonly bool captureContext;
     private readonly byte[] buf;
     private int start;
     private int end;
 
-    public Http2FrameIntake(Stream input, int capacity = DefaultCapacity)
+    public Http2FrameIntake(Stream input, int capacity = DefaultCapacity, bool captureContext = false)
     {
         this.input = input;
+        this.captureContext = captureContext;
         buf = GC.AllocateUninitializedArray<byte>(capacity);
     }
 
@@ -63,7 +65,7 @@ internal sealed class Http2FrameIntake
 
         while (Available < count)
         {
-            if (!await FillAsync(cancellationToken).ConfigureAwait(false))
+            if (!await FillAsync(cancellationToken).ConfigureAwait(captureContext))
                 return false;
         }
 
@@ -93,7 +95,7 @@ internal sealed class Http2FrameIntake
         var copied = 0;
         while (copied < count)
         {
-            if (Available == 0 && !await FillAsync(cancellationToken).ConfigureAwait(false))
+            if (Available == 0 && !await FillAsync(cancellationToken).ConfigureAwait(captureContext))
                 return false;
 
             var n = Math.Min(count - copied, Available);
@@ -135,7 +137,7 @@ internal sealed class Http2FrameIntake
         var remaining = length;
         while (remaining > 0)
         {
-            if (Available == 0 && !await FillAsync(cancellationToken).ConfigureAwait(false))
+            if (Available == 0 && !await FillAsync(cancellationToken).ConfigureAwait(captureContext))
                 return;
 
             var n = Math.Min(remaining, Available);
@@ -182,7 +184,7 @@ internal sealed class Http2FrameIntake
         }
 
         var read = await input.ReadAsync(buf.AsMemory(end, buf.Length - end), cancellationToken)
-            .ConfigureAwait(false);
+            .ConfigureAwait(captureContext);
         if (read == 0)
             return false;
 

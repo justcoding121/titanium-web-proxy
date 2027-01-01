@@ -56,7 +56,8 @@ namespace Titanium.Web.Proxy.Http2
             bool httpInterceptionEnabled = true,
             Func<HttpInterceptionContext, bool>? shouldInterceptHttp = null,
             Http2OriginRelayPool.OriginLeg? originReceiveLeg = null,
-            bool forceStaticHpackForMitmUnchangedRelay = false)
+            bool forceStaticHpackForMitmUnchangedRelay = false,
+            bool shardAffine = false)
         {
             resourceLimits ??= ProxyResourceLimits.Default;
             var maxHeaderBlockBytes = resourceLimits.MaxHttp2CompressedHeaderBlockBytes;
@@ -275,18 +276,35 @@ namespace Titanium.Web.Proxy.Http2
                     return;
 
                 _ = connectionState.ServerSettingsRelayed.Task.ContinueWith(
-                    static async (t, state) =>
+                    static (t, state) =>
                     {
                         if (!t.IsCompletedSuccessfully)
                             return;
-                        var flush = (Func<ValueTask>)state!;
-                        try { await flush().ConfigureAwait(false); }
-                        catch { /* connection tearing down */ }
+                        var (flush, loop) = ((Func<ValueTask>, Http2ShardConnectionLoop?))state!;
+                        if (loop != null)
+                        {
+                            loop.Post(() => { _ = RunFlushOnShardAsync(flush); });
+                            return;
+                        }
+
+                        _ = RunFlushAsync(flush);
                     },
-                    (Func<ValueTask>)FlushAllPendingReceiveCreditAsync,
+                    ((Func<ValueTask>)FlushAllPendingReceiveCreditAsync, connectionState.ClientShardLoop),
                     CancellationToken.None,
                     TaskContinuationOptions.RunContinuationsAsynchronously,
                     TaskScheduler.Default);
+
+                static async Task RunFlushAsync(Func<ValueTask> flush)
+                {
+                    try { await flush().ConfigureAwait(false); }
+                    catch { /* connection tearing down */ }
+                }
+
+                static async Task RunFlushOnShardAsync(Func<ValueTask> flush)
+                {
+                    try { await flush(); }
+                    catch { /* connection tearing down */ }
+                }
             }
 
             async ValueTask GrantReceiveCreditLockedAsync(int streamId, int connectionBytes, int streamBytes)
@@ -425,7 +443,7 @@ namespace Titanium.Web.Proxy.Http2
             // Typical HTTP/2 server stacks read a large Pipe buffer then peel frames with
             // Http2FrameReader.TryReadFrame. Mirror that without a ReadOnlySequence retrofit:
             // one socket ReadAsync fills up to 64 KiB; subsequent frames reuse leftover bytes.
-            var intake = new Http2FrameIntake(input);
+            var intake = new Http2FrameIntake(input, captureContext: shardAffine);
 
             // Metadata for a HEADERS/PUSH_PROMISE block that has not yet been terminated by END_HEADERS and
             // is being assembled from subsequent CONTINUATION frames (RFC 7540 ?6.10). Only one such block
@@ -1344,6 +1362,7 @@ namespace Titanium.Web.Proxy.Http2
                         else if (!isClient && existingStreamState == null && (streamId & 1) == 1)
                             args.IsFastPath = true;
                         connectionState.RegisterStream(streamId, args);
+                        connectionState.ObserveConnectionStep("stream-open");
                     }
 
                     rr = isClient ? (RequestResponseBase)args.HttpClient.Request : args.HttpClient.Response;
@@ -2152,6 +2171,7 @@ namespace Titanium.Web.Proxy.Http2
                             flow = connectionState.ServerSendFlow;
                         var flowStreamId = originReceiveLeg != null ? peerStreamId : streamId;
                         bool overflow = flow.OnWindowUpdate(flowStreamId, increment);
+                        connectionState.ObserveConnectionStep("flow-window-update");
                         if (overflow)
                         {
                             // RFC 7540 ?6.9.1: a WINDOW_UPDATE that drives a flow-control window above
