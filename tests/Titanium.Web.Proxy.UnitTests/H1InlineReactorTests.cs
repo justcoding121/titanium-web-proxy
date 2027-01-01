@@ -4547,6 +4547,19 @@ public class H1InlineReactorTests
             },
             out _, out _, out _));
 
+        // A passthrough listener relays raw bytes; the HTTP/1 relay must never own its port in any configuration.
+        var passthrough = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            Passthrough = true,
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server, passthrough, out _, out _, out _),
+            "a passthrough listener must keep the session path.");
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(server, passthrough, null, null),
+            "the flat HTTP relay must never serve a passthrough listener.");
+
         // A TLS listener on the platform stack has no detachable traffic keys.
         using var platformServer = new ProxyServer(false, false, false)
         {

@@ -1399,6 +1399,24 @@ public class H1FlatWireRelayTests
     }
 
     [TestMethod]
+    public void TryGetInlineRelayLane_RefusesAPassthroughListener()
+    {
+        using var server = new ProxyServer(false, false, false) { EnableHttp2 = false };
+
+        var passthrough = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            Passthrough = true,
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+
+        Assert.IsFalse(H1FlatWireRelay.TryGetInlineRelayLane(server, passthrough, out var lane),
+            "a passthrough listener relays raw bytes and must never get an inline lane.");
+        Assert.IsFalse(lane.OriginHttps, "a refused passthrough lane must stay at its default.");
+    }
+
+    [TestMethod]
     public void InlineRelayLane_SameBytesAsComparesTheOriginSchemeAndTheCloseEdit()
     {
         var host = "127.0.0.1:8080"u8.ToArray();
