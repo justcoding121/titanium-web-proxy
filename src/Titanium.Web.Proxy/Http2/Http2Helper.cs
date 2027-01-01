@@ -279,6 +279,35 @@ namespace Titanium.Web.Proxy.Http2
                 connectionState.Http2RelayValidation = PolicyMode.Disabled;
             }
 
+            // Admit the connection-level shard-affine loop for the client leg. Socket readiness, record
+            // reads, HTTP/2 frame parsing and writes then run on the pinned shard thread; the relay reads
+            // complete frames from the shard and posts its writes back to the shard's own queue.
+            Http2ShardConnectionLoop? shardLoop = null;
+            if (clientStream is not NullOriginStream)
+            {
+                var shardTransport = new Http2ShardStreamTransport(clientStream);
+                var shardStream = new Http2ShardDuplexStream();
+                var descriptor = clientStream is Helpers.HttpClientStream httpClientStream
+                    ? (int)(httpClientStream.Connection.Id & 0x7fffffff)
+                    : 0;
+                var shardHooks = new Http2ShardLoopHooks
+                {
+                    OnFrame = shardStream.OnFrame,
+                    OnClosed = _ => shardStream.MarkClosed()
+                };
+                shardLoop = Http2ShardConnectionLoop.TryStart(shardTransport, shardHooks, descriptor,
+                    Math.Max(1, Environment.ProcessorCount));
+                if (shardLoop != null)
+                {
+                    shardStream.Attach(shardLoop);
+                    clientStream = shardStream;
+                }
+                else
+                {
+                    shardTransport.Dispose();
+                }
+            }
+
             // Dedicated writers (share the direction locks so control-frame paths cannot interleave).
             connectionState.ClientFrameWriter =
                 new Http2FrameWriter(clientStream, connectionState.ClientWriteLock);
@@ -389,6 +418,13 @@ namespace Titanium.Web.Proxy.Http2
                 {
                     try { await originPool.DisposeAsync(); }
                     catch { /* ignore */ }
+                }
+
+                if (shardLoop != null)
+                {
+                    if (clientStream is Http2ShardDuplexStream shardStream)
+                        shardStream.MarkClosed();
+                    shardLoop.Dispose();
                 }
             }
 
