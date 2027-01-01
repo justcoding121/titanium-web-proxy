@@ -190,7 +190,7 @@ internal sealed class TlsServerHandshake : IDisposable
         X509Certificate2 certificate = CertificateOf(options)
             ?? throw new InvalidOperationException("A server certificate is required.");
         string[]? protocols = ProtocolNames(options.ApplicationProtocols);
-        ushort[]? ciphers = _options.CipherSuites ?? CipherIds(options.CipherSuitesPolicy);
+        ushort[]? ciphers = _options.CipherSuites ?? TlsStream.CipherIds(options.CipherSuitesPolicy);
         return new TlsServerSelection
         {
             Certificate = certificate,
@@ -231,35 +231,6 @@ internal sealed class TlsServerHandshake : IDisposable
         }
 
         return names;
-    }
-
-    private static ushort[]? CipherIds(System.Net.Security.CipherSuitesPolicy? policy)
-    {
-        if (policy is null)
-        {
-            return null;
-        }
-
-        var ids = new List<ushort>();
-        try
-        {
-#pragma warning disable CA1416
-            foreach (TlsCipherSuite suite in policy.AllowedCipherSuites)
-            {
-                ushort id = (ushort)suite;
-                if (id is 0x1301 or 0x1302 or 0x1303 or 0xC02B or 0xC02F or 0xC02C or 0xC030 or 0xCCA9 or 0xCCA8)
-                {
-                    ids.Add(id);
-                }
-            }
-#pragma warning restore CA1416
-        }
-        catch (PlatformNotSupportedException)
-        {
-            return null;
-        }
-
-        return ids.ToArray();
     }
 
     public void Dispose()

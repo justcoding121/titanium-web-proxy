@@ -2037,7 +2037,7 @@ public sealed class TlsStream : Stream
         return names;
     }
 
-    private static ushort[]? CipherIds(CipherSuitesPolicy? policy)
+    internal static ushort[]? CipherIds(CipherSuitesPolicy? policy)
     {
         if (policy is null)
         {

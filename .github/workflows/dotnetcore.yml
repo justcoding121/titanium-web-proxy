@@ -1101,7 +1101,7 @@ jobs:
       run: |
         # The class is named with its namespace prefix so this matches only the Linux suite: a bare
         # `~H1InlineReactorTests` also matches `MacH1InlineReactorTests`, which would run Darwin-only tests on Linux.
-        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~UnitTests.H1InlineReactorTests|FullyQualifiedName~UnitTests.H1InlineOriginTlsCoverageTests|FullyQualifiedName~UnitTests.H1InlineConnectionTlsTests"
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~UnitTests.H1InlineReactorTests|FullyQualifiedName~UnitTests.H1InlineOriginTlsCoverageTests|FullyQualifiedName~UnitTests.H1InlineConnectionTlsTests|FullyQualifiedName~UnitTests.H1InlineShardHandshakeTests"
     # The HTTP/3 one-thread loop only starts on Linux, and the integration shards run on Windows, so
     # H3OneThreadHttpDriver and the loop hand-off paths would otherwise stay at 0% on the changed-line gate.
     - name: HTTP/3 one-thread loop tests with coverage
@@ -1124,7 +1124,7 @@ jobs:
     - name: Inline H1 reactor tests with coverage (macOS)
       if: runner.os == 'macOS'
       run: |
-        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/macos-inline --filter "FullyQualifiedName~MacH1InlineReactorTests|FullyQualifiedName~H1InlineReactorTests|FullyQualifiedName~H1InlineOriginTlsCoverageTests|FullyQualifiedName~H1InlineConnectionTlsTests"
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/macos-inline --filter "FullyQualifiedName~MacH1InlineReactorTests|FullyQualifiedName~H1InlineReactorTests|FullyQualifiedName~H1InlineOriginTlsCoverageTests|FullyQualifiedName~H1InlineConnectionTlsTests|FullyQualifiedName~H1InlineShardHandshakeTests"
     - name: Upload inline H1 coverage (macOS)
       if: runner.os == 'macOS'
       uses: actions/upload-artifact@v7
