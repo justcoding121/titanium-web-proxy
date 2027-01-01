@@ -1,4 +1,4 @@
-name: managed-stack-proxy
+name: spike-1608-stack
 
 on:
   workflow_dispatch:
@@ -6,39 +6,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: managed-stack-proxy-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  alone:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: bbb15e6f2bb0689018c4fdb293c7c7f13eaf6b18
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: |
-            10.0.x
-
-      - name: OriginConnectionClosesWithoutFin alone
-        env:
-          TWP_MANAGED_TLS: "1"
-        run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --logger "console;verbosity=normal" \
-            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.Http11Client_OriginConnectionClosesWithoutFin_AbortsResponse"
-
-  class-repeat:
+  repeat:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2, 3, 4, 5]
+        repeat: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -52,11 +25,70 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Http3ManagedOriginFailureStatusTests class repeat ${{ matrix.repeat }}
+      - name: Build test project
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
-            --settings tests/test.runsettings \
-            --logger "console;verbosity=normal" \
-            --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests."
+          dotnet build tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+            --configuration Release --nologo
+
+      - name: Repeat class and dump managed stacks on hang
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          set -u
+          dotnet tool install --global dotnet-stack || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          DUMPDIR="$RUNNER_TEMP/dump-${{ matrix.repeat }}"
+          mkdir -p "$DUMPDIR"
+          for iter in 1 2 3 4; do
+            LOG="$DUMPDIR/iter-$iter.log"
+            : > "$LOG"
+            dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+              --configuration Release --no-build --nologo \
+              --settings tests/test.runsettings \
+              --logger "console;verbosity=normal" \
+              --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests." \
+              > "$LOG" 2>&1 &
+            TEST_PID=$!
+            START=$(date +%s)
+            LAST_SIZE=0
+            STALE=0
+            DUMPED=0
+            while kill -0 "$TEST_PID" 2>/dev/null; do
+              sleep 5
+              SIZE=$(wc -c < "$LOG")
+              NOW=$(date +%s)
+              ELAPSED=$((NOW - START))
+              if [ "$SIZE" = "$LAST_SIZE" ]; then STALE=$((STALE + 1)); else STALE=0; fi
+              LAST_SIZE=$SIZE
+              if [ "$DUMPED" = "0" ] && { grep -Eq 'Failed .*\[([3-9][0-9]|[1-9][0-9]{2,}) (s|m)\]' "$LOG" || { [ "$ELAPSED" -ge 25 ] && [ "$STALE" -ge 3 ]; }; }; then
+                OUT="$DUMPDIR/stacks-iter-$iter-$(date -u +%s).txt"
+                echo "=== dump at $(date -u +%FT%TZ) elapsed=${ELAPSED}s ===" >> "$OUT"
+                ps -eo pid=,args= >> "$OUT" 2>&1 || true
+                for pid in $(ps -eo pid=,comm= | awk '$2 ~ /testhost/ {print $1}'); do
+                  echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$OUT"
+                  dotnet-stack report -p "$pid" >> "$OUT" 2>&1 || true
+                done
+                DUMPED=1
+                echo "HANG_DETECTED iter=$iter" | tee "$DUMPDIR/HANG"
+              fi
+              if [ "$ELAPSED" -ge 100 ]; then
+                kill -9 "$TEST_PID" 2>/dev/null || true
+                break
+              fi
+            done
+            wait "$TEST_PID" || true
+            cp "$LOG" "$DUMPDIR/iter-$iter.copy.log"
+            if [ "$DUMPED" = "1" ]; then
+              break
+            fi
+          done
+
+      - name: Upload dump
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: spike-1608-stack-${{ matrix.repeat }}
+          path: ${{ runner.temp }}/dump-${{ matrix.repeat }}
+          if-no-files-found: warn
