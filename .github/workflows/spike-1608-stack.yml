@@ -2,6 +2,9 @@ name: spike-1608-stack
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - spike/1608-origin-hang-loop-1a76079c
 
 permissions:
   contents: read
