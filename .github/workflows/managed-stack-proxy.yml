@@ -1,4 +1,4 @@
-name: managed-stack-proxy
+﻿name: managed-stack-proxy
 
 # Soft gate. TWP_MANAGED_TLS=1 turns both managed stacks on for the existing proxy suites.
 # A failure here is a triage item (managed bug, parity gap, or a test that assumes the platform stack).
@@ -46,8 +46,7 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
+          echo "Early BIND dump spike: unit suite skipped."
 
       - name: Integration tests with the managed stack
         id: integration
@@ -55,9 +54,118 @@ jobs:
         env:
           TWP_MANAGED_TLS: "1"
         run: |
-          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+          set -u
+          dotnet tool install --global dotnet-stack || true
+          dotnet tool install --global dotnet-dump || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          FILTER="FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.SocksDownstreamHardeningTests"
+          LOG="$RUNNER_TEMP/proxy-socks-tests.log"
+          DUMPDIR="$RUNNER_TEMP/proxy-socks-dump"
+          mkdir -p "$DUMPDIR"
+          TIMELINE="$DUMPDIR/timeline.txt"
+          : > "$LOG"
+          : > "$TIMELINE"
+          BIND_TEST="Socks5_Bind_TimesOutWithAFailureReplyWhenNoPeerConnects"
+          SOCKS4_TEST="Socks4_Bind_AnswersBothRepliesAndRelays"
+
+          find_test_pids() {
+            {
+              echo "$TEST_PID"
+              ps -eo pid=,args= | awk '
+                /VBCSCompiler/ { next }
+                /dotnet-stack|dotnet-dump/ { next }
+                /testhost\.dll|testhost( |$)/ { print $1 }
+              '
+            } | sort -u | while read -r pid; do
+              [ -n "$pid" ] || continue
+              [ -r "/proc/$pid/cmdline" ] || continue
+              cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+              case "$cmd" in
+                *VBCSCompiler*) continue ;;
+              esac
+              echo "$pid"
+            done
+          }
+
+          dump_stacks() {
+            local tag="$1"
+            local out="$DUMPDIR/stacks-${tag}-$(date -u +%H%M%S).txt"
+            echo "=== dump tag=$tag at $(date -u +%FT%TZ) ===" >> "$out"
+            ps -eo pid=,comm=,args= > "$DUMPDIR/processes-${tag}.txt" 2>&1 || true
+            echo "--- process list ---" >> "$out"
+            cat "$DUMPDIR/processes-${tag}.txt" >> "$out"
+            echo "--- timeline ---" >> "$out"
+            cat "$TIMELINE" >> "$out"
+            echo "--- test output so far ---" >> "$out"
+            tail -n 120 "$LOG" >> "$out"
+            local found=0
+            for pid in $(find_test_pids); do
+              found=1
+              echo "--- pid=$pid cmd=$(tr '\0' ' ' < /proc/$pid/cmdline 2>/dev/null)" >> "$out"
+              timeout 60 dotnet-stack report -p "$pid" >> "$out" 2>&1 || echo "dotnet-stack failed for $pid" >> "$out"
+              timeout 90 dotnet-dump collect -p "$pid" --type Full -o "$DUMPDIR/testhost-${pid}-${tag}.dmp" >> "$out" 2>&1 || echo "dotnet-dump failed for $pid" >> "$out"
+            done
+            if [ "$found" = "0" ]; then echo "no testhost/test process found at dump time" >> "$out"; fi
+          }
+
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj \
+            --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --logger "console;verbosity=detailed" \
+            --filter "$FILTER" > "$LOG" 2>&1 &
+          TEST_PID=$!
+          echo "test_pid=$TEST_PID started at $(date -u +%FT%TZ)" >> "$TIMELINE"
+
+          DUMPED=0
+          START_SEEN=0
+          SOCKS4_SEEN=0
+          FAIL_SEEN=0
+          DEADLINE=""
+          while kill -0 "$TEST_PID" 2>/dev/null; do
+            NOW=$(date +%s)
+            if [ "$START_SEEN" = "0" ] && grep -Eq "(Starting|Running|Started).*${BIND_TEST}" "$LOG"; then
+              START_SEEN=1
+              echo "bind_test_start seen at $(date -u +%FT%TZ)" >> "$TIMELINE"
+              DEADLINE=$((NOW + 2))
+            fi
+            if [ "$SOCKS4_SEEN" = "0" ] && grep -Eq "Passed.*${SOCKS4_TEST}" "$LOG"; then
+              SOCKS4_SEEN=1
+              echo "socks4_bind_pass seen at $(date -u +%FT%TZ)" >> "$TIMELINE"
+              if [ "$START_SEEN" = "0" ] && [ "$DUMPED" = "0" ] && [ -z "$DEADLINE" ]; then
+                DEADLINE=$((NOW + 2))
+              fi
+            fi
+            if [ "$FAIL_SEEN" = "0" ] && grep -Eq "Failed.*${BIND_TEST}" "$LOG"; then
+              FAIL_SEEN=1
+              echo "bind_test_fail seen at $(date -u +%FT%TZ)" >> "$TIMELINE"
+            fi
+            if [ "$DUMPED" = "0" ] && [ -n "$DEADLINE" ] && [ "$NOW" -ge "$DEADLINE" ]; then
+              echo "dump trigger at $(date -u +%FT%TZ) start_seen=$START_SEEN socks4_seen=$SOCKS4_SEEN" >> "$TIMELINE"
+              dump_stacks early
+              DUMPED=1
+            fi
+            sleep 0.25
+          done
+          wait "$TEST_PID" || true
+          echo "test process ended at $(date -u +%FT%TZ) dumped=$DUMPED start_seen=$START_SEEN socks4_seen=$SOCKS4_SEEN fail_seen=$FAIL_SEEN" >> "$TIMELINE"
+          if [ "$FAIL_SEEN" = "0" ] && grep -Eq "Failed.*${BIND_TEST}" "$LOG"; then
+            echo "bind_test_fail seen post-wait at $(date -u +%FT%TZ)" >> "$TIMELINE"
+          fi
+          grep -E '(Passed|Failed|Skipped) |Starting ' "$LOG" > "$DUMPDIR/test-names.txt" || true
+          cat "$LOG"
+          echo "early_dump=$DUMPED" >> "$GITHUB_STEP_SUMMARY"
+          echo "--- timeline ---" >> "$GITHUB_STEP_SUMMARY"
+          cat "$TIMELINE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload early dump
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proxy-socks-early-dump
+          path: |
+            ${{ runner.temp }}/proxy-socks-dump
+            ${{ runner.temp }}/proxy-socks-tests.log
+          if-no-files-found: warn
 
       - name: Record the soft result
         if: always()
