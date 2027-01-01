@@ -39,6 +39,8 @@ internal static class SelfTest
             CheckWindowCpuDelta(failures);
             CheckLossyTeardownKeepsTheResponse(failures);
             CheckFipsModeParsingAndPolicy(failures);
+            CheckPeerTlsPinAndLsassFields(failures);
+            CheckPeerTls12PinAndProtocolDefaults(failures);
         }
         catch (Exception ex)
         {
@@ -261,6 +263,129 @@ internal static class SelfTest
             !(FipsModeOption.ForcesManagedStack(FipsMode.Fips) && FipsModeOption.ForcesPlatformStack(FipsMode.Fips))
             && !(FipsModeOption.ForcesManagedStack(FipsMode.StrictFips) && FipsModeOption.ForcesPlatformStack(FipsMode.StrictFips)),
             failures);
+    }
+
+    /// <summary>
+    /// Peers must pin TLS 1.3 to <c>TLS_AES_128_GCM_SHA256</c> like Titanium, and the CSV must carry
+    /// the Windows net lsass CPU fields (proxy CPU, net lsass CPU, and their sum) on every run.
+    /// </summary>
+    private static void CheckPeerTlsPinAndLsassFields(List<string> failures)
+    {
+        Check("HAProxy defaults pin TLS 1.3 AES-128-GCM on bind and server",
+            HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256")
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphersuites TLS_AES_128_GCM_SHA256"),
+            failures);
+        Check("HAProxy defaults pin TLS 1.2 AES-128-GCM on bind and server",
+            HaproxyHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphers ECDHE-RSA-AES128-GCM-SHA256")
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphers ECDHE-RSA-AES128-GCM-SHA256"),
+            failures);
+        Check("Envoy TLS params pin AES-128-GCM for TLS 1.3 and TLS 1.2",
+            EnvoyHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && EnvoyHost.Tls13CipherList.Contains("TLS_AES_128_GCM_SHA256")
+            && EnvoyHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && EnvoyHost.Tls13CipherList.Contains("ECDHE-RSA-AES128-GCM-SHA256"), failures);
+        Check("nginx TLS pin directives name AES-128-GCM for TLS 1.3 and TLS 1.2",
+            NginxHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && NginxHost.Tls12CipherSuite == "ECDHE-RSA-AES128-GCM-SHA256"
+            && NginxHost.TlsPins.Contains("Ciphersuites TLS_AES_128_GCM_SHA256")
+            && NginxHost.TlsPins.Contains("ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256")
+            && NginxHost.TlsPins.Contains("proxy_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256"), failures);
+        Check("managed .NET peer pins TLS 1.2 AES-128-GCM and the TLS 1.2 client offers it",
+            YarpProxyHost.Tls12CipherSuite == TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            && YarpProxyHost.PinnedCipherSuites(tls12: true).SequenceEqual([TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256])
+            && EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.ForTls12NewConnection())
+                ?.SequenceEqual([(ushort)TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]) == true,
+            failures);
+
+        Check("CSV header carries proxy, net lsass and sum CPU columns",
+            CsvWriter.Header.Contains("proxy_cpu_us")
+            && CsvWriter.Header.Contains("net_lsass_cpu_us")
+            && CsvWriter.Header.Contains("proxy_plus_net_lsass_cpu_us"), failures);
+
+        var before = new LsassRawSample(CpuTime100ns: 10_000_000, Timestamp100ns: 1_000_000_000);
+        var after = new LsassRawSample(CpuTime100ns: 2_010_000_000, Timestamp100ns: 3_000_000_000);
+        var net = LsassCpuSampler.FromWindow(before, after, baselineBusyCores: 0.1);
+        Check("net lsass CPU subtracts the idle baseline",
+            net is { } sample && Math.Abs(sample.NetBusyCores - 0.9) < 0.0001, failures);
+        Check("net lsass CPU clamps at zero when below baseline",
+            LsassCpuSampler.FromWindow(before, after, baselineBusyCores: 2.0) is { } clamped
+            && clamped.NetBusyCores == 0, failures);
+        Check("lsass sampler is Windows-only",
+            (LsassCpuSampler.TryCreate() is null) != OperatingSystem.IsWindows(), failures);
+        Check("peer comparison mode detection covers native peer wires",
+            RampOrchestrator.IsPeerComparisonMode(ProbeMode.CompareProduct)
+            && RampOrchestrator.IsPeerComparisonMode(ProbeMode.HaproxyReverseHttp1Tls)
+            && !RampOrchestrator.IsPeerComparisonMode(ProbeMode.ReverseHttp1), failures);
+    }
+
+    /// <summary>
+    /// Every peer host must pin both TLS versions to AES-128-GCM, keep TLS 1.3 by default, and switch
+    /// to TLS 1.2 everywhere (server and client offer) only when the run asks for it.
+    /// </summary>
+    private static void CheckPeerTls12PinAndProtocolDefaults(List<string> failures)
+    {
+        const string tls12 = "ECDHE-RSA-AES128-GCM-SHA256";
+
+        Check("HAProxy bind and server options pin both TLS versions to AES-128-GCM",
+            HaproxyHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && HaproxyHost.Tls12CipherSuite == tls12
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256")
+            && HaproxyHost.GlobalDefaults().Contains("ssl-default-server-ciphersuites TLS_AES_128_GCM_SHA256")
+            && HaproxyHost.GlobalDefaults().Contains($"ssl-default-bind-ciphers {tls12}")
+            && HaproxyHost.GlobalDefaults().Contains($"ssl-default-server-ciphers {tls12}"), failures);
+        Check("backend and frontend TLS pin directives cover both AES-128-GCM suites",
+            NginxHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && NginxHost.Tls12CipherSuite == tls12
+            && NginxHost.TlsPins.Contains("ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256")
+            && NginxHost.TlsPins.Contains("proxy_ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256")
+            && NginxHost.TlsPins.Contains($"ssl_ciphers {tls12}")
+            && NginxHost.TlsPins.Contains($"proxy_ssl_ciphers {tls12}"), failures);
+        Check("envoy TLS params pin both AES-128-GCM suites",
+            EnvoyHost.Tls13CipherSuite == "TLS_AES_128_GCM_SHA256"
+            && EnvoyHost.Tls12CipherSuite == tls12
+            && EnvoyHost.Tls13CipherList.Contains("TLS_AES_128_GCM_SHA256")
+            && EnvoyHost.Tls13CipherList.Contains(tls12), failures);
+        Check("managed .NET peer pins both versions and pins only where the platform allows",
+            YarpProxyHost.Tls13CipherSuite == TlsCipherSuite.TLS_AES_128_GCM_SHA256
+            && YarpProxyHost.Tls12CipherSuite == TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+            && YarpProxyHost.PinnedCipherSuites(tls12: true).SequenceEqual(
+                [TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256])
+            && YarpProxyHost.PinnedCipherSuites(tls12: false).SequenceEqual(
+                [TlsCipherSuite.TLS_AES_128_GCM_SHA256])
+            && YarpProxyHost.PinsCipherSuitesOnServer == !OperatingSystem.IsWindows(), failures);
+        Check("TLS 1.2 client offer is pinned for new and keep-alive connections only",
+            EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.ForTls12NewConnection())
+                ?.SequenceEqual([(ushort)TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]) == true
+            && EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.ForTls12KeepAlive())
+                ?.SequenceEqual([(ushort)TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]) == true
+            && EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.ForTlsNewConnection()) is null,
+            failures);
+
+        string? previous = Environment.GetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, "1");
+            Check("TLS 1.2 requested pins every native peer host and the client offer",
+                NginxHost.ServerTlsProtocols == "TLSv1.2"
+                && HaproxyHost.BindTlsOptions.Contains("ssl-min-ver TLSv1.2")
+                && HaproxyHost.BindTlsOptions.Contains("ssl-max-ver TLSv1.2")
+                && EnvoyHost.DownstreamTlsVersion == "TLSv1_2"
+                && YarpProxyHost.PinnedCipherSuites(tls12: TitaniumCliHost.Tls12Requested).SequenceEqual(
+                    [TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256])
+                && EmbeddedLoadGenerator.UsesTls12(WorkloadOptions.TinyGet), failures);
+
+            Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, null);
+            Check("default run keeps TLS 1.3 on every native peer host and the client offer",
+                NginxHost.ServerTlsProtocols == "TLSv1.3"
+                && HaproxyHost.BindTlsOptions == "ssl-min-ver TLSv1.3"
+                && EnvoyHost.DownstreamTlsVersion == "TLSv1_3"
+                && EmbeddedLoadGenerator.ClientCipherSuitesFor(WorkloadOptions.TinyGet) is null, failures);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, previous);
+        }
     }
 
     /// <summary>

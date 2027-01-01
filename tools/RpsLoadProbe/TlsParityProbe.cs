@@ -3,13 +3,15 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Titanium.Tls;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
 /// <summary>
 /// One throw-away TLS handshake per arm, made with the same client defaults as the
-/// <see cref="EmbeddedLoadGenerator"/> SocketsHttpHandler (TLS 1.3 and cipher policy,
-/// ALPN from the arm's request version). Logs the negotiated protocol, cipher suite and ALPN so a
+/// <see cref="EmbeddedLoadGenerator"/> handler (TLS 1.3 and cipher policy, ALPN from the arm's
+/// request version). Uses <see cref="TlsStream"/> when managed client TLS is selected and
+/// <see cref="SslStream"/> otherwise. Logs the negotiated protocol, cipher suite and ALPN so a
 /// peer that negotiated a different (cheaper/dearer) suite than Titanium shows up in the artifact
 /// instead of hiding inside an RPS delta. Observation only: it never changes any arm configuration.
 /// </summary>
@@ -28,7 +30,7 @@ internal static class TlsParityProbe
     }
 
     public static async Task ProbeAsync(string armName, Uri target, Version httpVersion, HttpVersionPolicy policy,
-        string? explicitProxyUrl, bool measuredWithBombardier, CancellationToken cancellationToken)
+        string? explicitProxyUrl, bool measuredWithBombardier, bool tls12, CancellationToken cancellationToken)
     {
         if (!target.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
         {
@@ -54,37 +56,46 @@ internal static class TlsParityProbe
             linked.CancelAfter(TimeSpan.FromSeconds(10));
             using var tcp = new TcpClient();
             await tcp.ConnectAsync(target.Host, target.Port, linked.Token);
-            await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
             var alpn = new List<SslApplicationProtocol>();
             if (httpVersion.Major >= 2)
                 alpn.Add(SslApplicationProtocol.Http2);
             if (policy != HttpVersionPolicy.RequestVersionExact || httpVersion.Major < 2)
                 alpn.Add(SslApplicationProtocol.Http11);
-            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            var clientOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = target.Host,
                 ApplicationProtocols = alpn,
-                EnabledSslProtocols = SslProtocols.Tls13,
+                EnabledSslProtocols = tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-            }, linked.Token);
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                CipherSuitesPolicy = tls12 && !OperatingSystem.IsWindows()
+                    ? new CipherSuitesPolicy([EmbeddedLoadGenerator.ClientTls12CipherSuite])
+                    : null
+            };
+            var note = measuredWithBombardier
+                ? "arm is measured with bombardier (Go TLS); this is the .NET client view"
+                : string.Empty;
 
-            var certKey = "-";
-            if (ssl.RemoteCertificate is { } remote)
+            if (EmbeddedLoadGenerator.UseManagedClientTls)
             {
-                using var cert = new X509Certificate2(remote);
-                var name = cert.PublicKey.Oid.FriendlyName ?? cert.PublicKey.Oid.Value ?? "?";
-                var bits = cert.PublicKey.GetRSAPublicKey()?.KeySize
-                           ?? cert.PublicKey.GetECDsaPublicKey()?.KeySize ?? 0;
-                certKey = bits > 0 ? $"{name}-{bits}" : name;
+                var fipsMode = FipsModeOption.FromEnvironment();
+                await using var tls = new TlsStream(tcp.GetStream(), new TlsStreamOptions
+                {
+                    AllowManagedStackUnderFips = FipsModeOption.IsFips(fipsMode),
+                    AlgorithmPolicy = FipsModeOption.AlgorithmPolicyFor(fipsMode),
+                    CipherSuites = tls12 ? [(ushort)EmbeddedLoadGenerator.ClientTls12CipherSuite] : null
+                });
+                await tls.AuthenticateAsClientAsync(clientOptions, linked.Token);
+                Record(armName, tls.SslProtocol.ToString(), tls.NegotiatedCipherSuite.ToString(),
+                    ProtocolName(tls.NegotiatedApplicationProtocol), CertKey(tls.RemoteCertificate), note);
             }
-
-            var negotiated = ssl.NegotiatedApplicationProtocol.Protocol.IsEmpty
-                ? "none"
-                : Encoding.ASCII.GetString(ssl.NegotiatedApplicationProtocol.Protocol.Span);
-            Record(armName, ssl.SslProtocol.ToString(),
-                ssl.NegotiatedCipherSuite.ToString(), negotiated, certKey,
-                measuredWithBombardier ? "arm is measured with bombardier (Go TLS); this is the .NET client view" : string.Empty);
+            else
+            {
+                await using var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
+                await ssl.AuthenticateAsClientAsync(clientOptions, linked.Token);
+                Record(armName, ssl.SslProtocol.ToString(), ssl.NegotiatedCipherSuite.ToString(),
+                    ProtocolName(ssl.NegotiatedApplicationProtocol), CertKey(ssl.RemoteCertificate), note);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -94,6 +105,20 @@ internal static class TlsParityProbe
         {
             Record(armName, "-", "-", "-", "-", $"probe failed: {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    private static string ProtocolName(SslApplicationProtocol protocol) =>
+        protocol.Protocol.IsEmpty ? "none" : Encoding.ASCII.GetString(protocol.Protocol.Span);
+
+    private static string CertKey(X509Certificate? remote)
+    {
+        if (remote == null)
+            return "-";
+        using var cert = new X509Certificate2(remote);
+        var name = cert.PublicKey.Oid.FriendlyName ?? cert.PublicKey.Oid.Value ?? "?";
+        var bits = cert.PublicKey.GetRSAPublicKey()?.KeySize
+                   ?? cert.PublicKey.GetECDsaPublicKey()?.KeySize ?? 0;
+        return bits > 0 ? $"{name}-{bits}" : name;
     }
 
     private static void Record(string arm, string tls, string cipher, string alpn, string certKey, string note)
