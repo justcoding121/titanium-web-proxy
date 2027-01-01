@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.WebSockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
@@ -7,6 +8,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -46,6 +48,42 @@ internal sealed class OriginServer : IAsyncDisposable
     ///     TLS 1.3-only listener there is a process that cannot complete a handshake at all.
     /// </summary>
     internal static SslProtocols OriginSslProtocols => TitaniumCliHost.OriginSslProtocol;
+
+    /// <summary>
+    ///     Windows Schannel has no per-listener cipher suite policy in .NET; non-Windows pins the same
+    ///     AES-128-GCM suites the peer-proxy hosts pin so the origin leg matches the managed peer.
+    /// </summary>
+    internal static bool PinsCipherSuitesOnServer => !OperatingSystem.IsWindows();
+
+    /// <summary>AES-128-GCM suite(s) for the TLS version(s) the origin listener serves.</summary>
+    internal static IReadOnlyList<TlsCipherSuite> PinnedCipherSuites
+    {
+        get
+        {
+            var protocols = OriginSslProtocols;
+            var suites = new List<TlsCipherSuite>(2);
+            if ((protocols & SslProtocols.Tls13) != 0)
+                suites.Add(YarpProxyHost.Tls13CipherSuite);
+            if ((protocols & SslProtocols.Tls12) != 0)
+                suites.Add(YarpProxyHost.Tls12CipherSuite);
+            return suites;
+        }
+    }
+
+    internal static void ConfigureHttps(HttpsConnectionAdapterOptions https, X509Certificate2? certificate)
+    {
+        https.ServerCertificate = certificate;
+        https.SslProtocols = OriginSslProtocols;
+        ApplyCipherPolicy(https);
+    }
+
+    internal static void ApplyCipherPolicy(HttpsConnectionAdapterOptions https)
+    {
+        if (!PinsCipherSuitesOnServer)
+            return;
+        https.OnAuthenticate = (_, ssl) =>
+            ssl.CipherSuitesPolicy = new CipherSuitesPolicy(PinnedCipherSuites);
+    }
 
     private OriginServer(IHost host, int httpPort, int httpsPort, IReadOnlyList<int> extraHttpsPorts,
         X509Certificate2? serverCertificate)
@@ -147,11 +185,7 @@ internal sealed class OriginServer : IAsyncDisposable
                         kestrel.Listen(IPAddress.Loopback, httpsPort, listenOptions =>
                         {
                             listenOptions.Protocols = protocols;
-                            listenOptions.UseHttps(https =>
-                            {
-                                https.ServerCertificate = cert;
-                                https.SslProtocols = OriginSslProtocols;
-                            });
+                            listenOptions.UseHttps(https => ConfigureHttps(https, cert));
                         });
                     }
 
@@ -160,11 +194,7 @@ internal sealed class OriginServer : IAsyncDisposable
                         kestrel.Listen(IPAddress.Loopback, port, listenOptions =>
                         {
                             listenOptions.Protocols = protocols;
-                            listenOptions.UseHttps(https =>
-                            {
-                                https.ServerCertificate = cert!;
-                                https.SslProtocols = OriginSslProtocols;
-                            });
+                            listenOptions.UseHttps(https => ConfigureHttps(https, cert!));
                         });
                     }
                 });
