@@ -253,8 +253,9 @@ internal sealed class ChildProcessStack : IAsyncDisposable
                         ProbeLog.Info(line);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                ProbeLog.Warn($"proxy stdout pump failed: {ex.GetType().Name}: {ex.Message}");
             }
         });
     }

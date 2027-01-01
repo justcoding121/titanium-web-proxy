@@ -48,6 +48,12 @@ internal static class ProbeLog
         StatusChannel.Writer.TryWrite(message);
     }
 
+    public static void Warn(string message)
+    {
+        EnsureStarted();
+        StatusChannel.Writer.TryWrite($"WARN: {message}");
+    }
+
     /// <summary>
     /// Process-split IPC line that the parent must observe on stdout. Uses async write + flush
     /// rather than synchronous Console.WriteLine.

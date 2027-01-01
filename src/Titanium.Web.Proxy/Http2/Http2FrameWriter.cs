@@ -58,6 +58,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private long inlineBatchWrites;
     private long queuedBatchWrites;
     private static readonly ConditionalWeakTable<Http2FrameWriter, object?> LiveWriters = new();
+    private static readonly object BatchWriteCountLock = new();
     private static long retiredInlineBatchWrites;
     private static long retiredQueuedBatchWrites;
     private TaskCompletionSource? spaceWaiter;
@@ -100,16 +101,19 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     internal static void ObserveBatchWriteCounts(out long inlineBatchWrites, out long queuedBatchWrites)
     {
-        long inline = 0;
-        long queued = 0;
-        foreach (var pair in LiveWriters)
+        lock (BatchWriteCountLock)
         {
-            inline += pair.Key.InlineBatchWrites;
-            queued += pair.Key.QueuedBatchWrites;
-        }
+            long inline = 0;
+            long queued = 0;
+            foreach (var pair in LiveWriters)
+            {
+                inline += pair.Key.InlineBatchWrites;
+                queued += pair.Key.QueuedBatchWrites;
+            }
 
-        inlineBatchWrites = inline + Volatile.Read(ref retiredInlineBatchWrites);
-        queuedBatchWrites = queued + Volatile.Read(ref retiredQueuedBatchWrites);
+            inlineBatchWrites = inline + Volatile.Read(ref retiredInlineBatchWrites);
+            queuedBatchWrites = queued + Volatile.Read(ref retiredQueuedBatchWrites);
+        }
     }
 
     /// <summary>The fault that aborted this writer, if any (queue limit breach).</summary>
@@ -839,9 +843,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         try { await cts.CancelAsync(); }
         catch { /* ignore */ }
 
-        Interlocked.Add(ref retiredInlineBatchWrites, InlineBatchWrites);
-        Interlocked.Add(ref retiredQueuedBatchWrites, QueuedBatchWrites);
-        LiveWriters.Remove(this);
+        lock (BatchWriteCountLock)
+        {
+            LiveWriters.Remove(this);
+            Interlocked.Add(ref retiredInlineBatchWrites, InlineBatchWrites);
+            Interlocked.Add(ref retiredQueuedBatchWrites, QueuedBatchWrites);
+        }
         cts.Dispose();
     }
 

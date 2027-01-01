@@ -192,6 +192,7 @@ public class Http2FrameWriterInlineBatchTests
     }
 
     [TestMethod]
+    [DoNotParallelize]
     public async Task ObservedBatchWriteCounts_ReportSameValuesAsWriterCounters()
     {
         await using var output = new HoldingStream();
@@ -221,6 +222,33 @@ public class Http2FrameWriterInlineBatchTests
             output.Release();
             await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public async Task ObservedBatchWriteCounts_AfterWriterDisposed_CountsRetiredEntriesOnce()
+    {
+        await using var output = new HoldingStream();
+        Http2FrameWriter.ObserveBatchWriteCounts(out var inlineBefore, out var queuedBefore);
+
+        var writer = new Http2FrameWriter(output);
+        var inline = ArrayPool<byte>.Shared.Rent(16);
+        writer.EnqueueRentedSlice(inline, 0, 16, completeBatch: true);
+        await output.WaitForWriteStartedAsync();
+
+        var queued = ArrayPool<byte>.Shared.Rent(16);
+        writer.EnqueueRentedSlice(queued, 0, 16, completeBatch: true);
+
+        var expectedInline = writer.InlineBatchWrites;
+        var expectedQueued = writer.QueuedBatchWrites;
+        output.Release();
+        await writer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Http2FrameWriter.ObserveBatchWriteCounts(out var inlineAfter, out var queuedAfter);
+        Assert.AreEqual(expectedInline, inlineAfter - inlineBefore,
+            "retired inline batch writes must be counted exactly once");
+        Assert.AreEqual(expectedQueued, queuedAfter - queuedBefore,
+            "retired queued batch writes must be counted exactly once");
     }
 
     private sealed class CountingCompletion : Http2FrameWriter.IBatchWriteCompletion
