@@ -90,6 +90,7 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private readonly ConcurrentQueue<Action> posted = new();
     private readonly ConcurrentQueue<WriteBatch> writes = new();
     private readonly AutoResetEvent threadWake = new(false);
+    private readonly object cleanupGate = new();
     private readonly Thread thread;
     private byte[] inbound = new byte[64 * 1024];
     private int inboundStart;
@@ -99,6 +100,8 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private int pendingWriteLength;
     private int pendingWriteOffset;
     private int stopping;
+    private int cleanupRequested;
+    private int threadExited;
     private int disposed;
     private int framesRead;
     private long bytesWritten;
@@ -185,14 +188,14 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         WakeShard();
     }
 
-    internal bool Stop()
-    {
-        if (Interlocked.Exchange(ref stopping, 1) != 0)
-            return !thread.IsAlive;
+    internal bool Stop() => Stop(TimeSpan.FromSeconds(5));
 
+    internal bool Stop(TimeSpan joinTimeout)
+    {
+        Interlocked.Exchange(ref stopping, 1);
         WakeShard();
         if (thread.IsAlive && thread.ManagedThreadId != Environment.CurrentManagedThreadId)
-            thread.Join(TimeSpan.FromSeconds(5));
+            thread.Join(joinTimeout);
 
         return !thread.IsAlive;
     }
@@ -250,6 +253,9 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
             {
                 // Closing observer failures must not take down the shard thread silently.
             }
+
+            Volatile.Write(ref threadExited, 1);
+            TryCleanup();
         }
     }
 
@@ -415,22 +421,31 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
             ArrayPool<byte>.Shared.Return(batch.Buffer);
     }
 
-    public void Dispose()
+    public void Dispose() => Dispose(TimeSpan.FromSeconds(5));
+
+    internal void Dispose(TimeSpan joinTimeout)
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        Volatile.Write(ref cleanupRequested, 1);
+        Stop(joinTimeout);
+        TryCleanup();
+    }
+
+    private void TryCleanup()
+    {
+        if (Volatile.Read(ref threadExited) == 0)
             return;
 
-        var exited = Stop();
-        if (!exited)
+        lock (cleanupGate)
         {
-            // The shard thread is still running (or is the current thread); disposing the wake handle
-            // or the transport now would race its next TurnForEvents/TryRead/TryWrite call.
-            return;
-        }
+            if (Volatile.Read(ref cleanupRequested) == 0)
+                return;
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
 
-        ReleaseWrites();
-        transport.Dispose();
-        threadWake.Dispose();
+            ReleaseWrites();
+            transport.Dispose();
+            threadWake.Dispose();
+        }
     }
 
     private readonly struct WriteBatch

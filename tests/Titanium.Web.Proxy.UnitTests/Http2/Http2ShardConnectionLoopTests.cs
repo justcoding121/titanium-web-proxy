@@ -156,6 +156,52 @@ public sealed class Http2ShardConnectionLoopTests
         }
     }
 
+    [TestMethod]
+    public void DisposeAfterShortJoinTimeoutStillReleasesTransport()
+    {
+        using var transport = new BlockingTransport();
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        try
+        {
+            Assert.IsTrue(transport.EnteredWait.Wait(TimeSpan.FromSeconds(5)), "shard did not park");
+            Assert.IsFalse(loop.Stop(TimeSpan.FromMilliseconds(10)), "short join must report thread alive");
+            Assert.AreEqual(0, transport.DisposeCount);
+            transport.Release.Set();
+            loop.Dispose();
+            Assert.AreEqual(1, transport.DisposeCount);
+        }
+        finally
+        {
+            transport.Release.Set();
+            loop.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void DisposeThatTimesOutReleasesWhenShardThreadExits()
+    {
+        using var transport = new BlockingTransport();
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        try
+        {
+            Assert.IsTrue(transport.EnteredWait.Wait(TimeSpan.FromSeconds(5)), "shard did not park");
+            loop.Dispose(TimeSpan.FromMilliseconds(10));
+            Assert.AreEqual(0, transport.DisposeCount);
+            transport.Release.Set();
+            Assert.IsTrue(transport.Disposed.Wait(TimeSpan.FromSeconds(5)), "transport was never released");
+            Assert.AreEqual(1, transport.DisposeCount);
+        }
+        finally
+        {
+            transport.Release.Set();
+            loop.Dispose();
+        }
+    }
+
     private static byte[] Frame(Http2FrameType type, byte flags, int streamId, int payloadLength)
     {
         var frame = new byte[9 + payloadLength];
@@ -243,5 +289,38 @@ public sealed class Http2ShardConnectionLoopTests
         public void Wake() => ready.Set();
 
         public void Dispose() => ready.Dispose();
+    }
+
+    private sealed class BlockingTransport : IHttp2ShardTransport
+    {
+        private int disposeCount;
+
+        internal ManualResetEventSlim Release { get; } = new(false);
+
+        internal ManualResetEventSlim EnteredWait { get; } = new(false);
+
+        internal ManualResetEventSlim Disposed { get; } = new(false);
+
+        internal int DisposeCount => Volatile.Read(ref disposeCount);
+
+        public int TryRead(Span<byte> destination) => 0;
+
+        public int TryWrite(ReadOnlySpan<byte> source) => 0;
+
+        public bool WaitForEvents(int timeoutMilliseconds)
+        {
+            EnteredWait.Set();
+            return Release.Wait(TimeSpan.FromSeconds(30));
+        }
+
+        public void Wake()
+        {
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Increment(ref disposeCount);
+            Disposed.Set();
+        }
     }
 }
