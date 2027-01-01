@@ -40,24 +40,82 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
+      - name: H3Client alone repeat 1
+        id: h3_alone_1
         continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
-        run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
-
-      - name: Integration tests with the managed stack
-        id: integration
-        continue-on-error: true
+        timeout-minutes: 8
         env:
           TWP_MANAGED_TLS: "1"
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.H3Client_OriginConnectionClosesWithoutFin_AbortsResponse"
+
+      - name: H3Client alone repeat 2
+        id: h3_alone_2
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.H3Client_OriginConnectionClosesWithoutFin_AbortsResponse"
+
+      - name: H3Client alone repeat 3
+        id: h3_alone_3
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.H3Client_OriginConnectionClosesWithoutFin_AbortsResponse"
+
+      - name: LargeResponse alone repeat 1
+        id: large_alone_1
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.Large_Response_Streams_Incrementally_Without_Full_Buffering"
+
+      - name: LargeResponse alone repeat 2
+        id: large_alone_2
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.Large_Response_Streams_Incrementally_Without_Full_Buffering"
+
+      - name: LargeResponse alone repeat 3
+        id: large_alone_3
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.Large_Response_Streams_Incrementally_Without_Full_Buffering"
+
+      - name: Both tests together
+        id: both_together
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.H3Client_OriginConnectionClosesWithoutFin_AbortsResponse|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.StreamingBodyTests.Large_Response_Streams_Incrementally_Without_Full_Buffering"
 
       - name: Record the soft result
         if: always()
@@ -65,8 +123,13 @@ jobs:
           {
             echo "### Managed stack proxy suites"
             echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
+            echo "H3Client alone repeat 1: ${{ steps.h3_alone_1.outcome }}"
+            echo "H3Client alone repeat 2: ${{ steps.h3_alone_2.outcome }}"
+            echo "H3Client alone repeat 3: ${{ steps.h3_alone_3.outcome }}"
+            echo "LargeResponse alone repeat 1: ${{ steps.large_alone_1.outcome }}"
+            echo "LargeResponse alone repeat 2: ${{ steps.large_alone_2.outcome }}"
+            echo "LargeResponse alone repeat 3: ${{ steps.large_alone_3.outcome }}"
+            echo "Both together: ${{ steps.both_together.outcome }}"
             echo
             echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
