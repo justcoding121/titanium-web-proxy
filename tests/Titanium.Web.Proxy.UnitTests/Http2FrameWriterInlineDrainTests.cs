@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -135,6 +136,48 @@ public class Http2FrameWriterInlineDrainTests
         Assert.AreEqual(0, writer.PendingFrameCount);
     }
 
+    [TestMethod]
+    public async Task SubmitAsync_IdleInlineWriterWritesDirectlyWithoutRenting()
+    {
+        await using var output = new GatedStream();
+        await using var writer = new Http2FrameWriter(output, null, inlineDrain: true);
+        byte[] framed = [1, 2, 3, 4, 5, 6, 7, 8];
+
+        await writer.SubmitAsync(framed, flush: true, CancellationToken.None);
+
+        Assert.AreEqual(1, output.Writes.Count, "idle inline submit must write straight to the socket");
+        CollectionAssert.AreEqual(framed, output.Writes[0]);
+        Assert.AreEqual(1, output.FlushCount);
+        Assert.AreEqual(0, writer.RentReturns, "idle inline submit must not rent a copy");
+        Assert.AreSame(framed, output.WriteArrays[0],
+            "idle inline submit must hand the caller's buffer to the socket without copying");
+        Assert.AreEqual(0, writer.PendingFrameCount);
+    }
+
+    [TestMethod]
+    public async Task SubmitAsync_BusyInlineWriterFallsBackToRentAndEnqueue()
+    {
+        await using var output = new GatedStream { StallFirst = true };
+        await using var writer = new Http2FrameWriter(output, null, inlineDrain: true);
+        byte[] first = [1, 2, 3, 4];
+        byte[] second = [5, 6, 7, 8];
+
+        var primer = writer.SubmitAsync(first, flush: false, CancellationToken.None).AsTask();
+        Assert.IsTrue(output.FirstWritePending != null, "primer write must park on the stalled stream");
+
+        await writer.SubmitAsync(second, flush: false, CancellationToken.None);
+
+        Assert.AreEqual(2, output.Writes.Count, "queued fallback must write once the drain runs");
+        CollectionAssert.AreEqual(second, output.Writes[1]);
+        Assert.AreEqual(1, writer.RentReturns, "busy inline submit must return its copied rent");
+        Assert.IsFalse(ReferenceEquals(second, output.WriteArrays[1]),
+            "busy inline submit must write a rent, not the caller's buffer");
+
+        output.FirstWritePending!.TrySetResult();
+        await primer;
+        await WaitUntilAsync(() => writer.PendingFrameCount == 0);
+    }
+
     private static void Enqueue(Http2FrameWriter writer, int producer, int seq)
     {
         var rented = Http2WireBufferPool.Shared.Rent(FrameLength);
@@ -167,10 +210,30 @@ public class Http2FrameWriterInlineDrainTests
         private readonly object gate = new();
         private readonly List<byte[]> writes = new();
         private readonly List<int> writeThreads = new();
+        private readonly List<byte[]?> writeArrays = new();
+        private int flushCount;
 
         public bool StallFirst { get; init; }
 
         public TaskCompletionSource? FirstWritePending { get; private set; }
+
+        public int FlushCount
+        {
+            get
+            {
+                lock (gate)
+                    return flushCount;
+            }
+        }
+
+        public IReadOnlyList<byte[]?> WriteArrays
+        {
+            get
+            {
+                lock (gate)
+                    return writeArrays.ToArray();
+            }
+        }
 
         public IReadOnlyList<byte[]> Writes
         {
@@ -206,6 +269,8 @@ public class Http2FrameWriterInlineDrainTests
 
         public override void Flush()
         {
+            lock (gate)
+                flushCount++;
         }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
@@ -223,6 +288,7 @@ public class Http2FrameWriterInlineDrainTests
             {
                 writes.Add(buffer.ToArray());
                 writeThreads.Add(Environment.CurrentManagedThreadId);
+                writeArrays.Add(MemoryMarshal.TryGetArray(buffer, out var segment) ? segment.Array : null);
                 if (StallFirst && FirstWritePending == null)
                 {
                     pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

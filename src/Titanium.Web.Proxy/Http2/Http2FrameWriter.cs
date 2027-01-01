@@ -685,14 +685,6 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (framed.Length == 0)
             return;
 
-        if (inlineDrain)
-        {
-            var inlineCopy = Http2WireBufferPool.Shared.Rent(framed.Length);
-            framed.Span.CopyTo(inlineCopy);
-            EnqueueInline(new FrameItem(inlineCopy, 0, framed.Length, flush), flush: true);
-            return;
-        }
-
         if (TryOwnSocket())
         {
             try
@@ -706,6 +698,14 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             {
                 ReleaseSocket();
             }
+        }
+
+        if (inlineDrain)
+        {
+            var inlineCopy = Http2WireBufferPool.Shared.Rent(framed.Length);
+            framed.Span.CopyTo(inlineCopy);
+            EnqueueInline(new FrameItem(inlineCopy, 0, framed.Length, flush), flush: true);
+            return;
         }
 
         await EnqueueCopyAsync(framed, flush, cancellationToken).ConfigureAwait(false);
