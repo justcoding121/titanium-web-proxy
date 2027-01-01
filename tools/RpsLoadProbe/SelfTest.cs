@@ -41,6 +41,7 @@ internal static class SelfTest
             CheckFipsModeParsingAndPolicy(failures);
             CheckPeerTlsPinAndLsassFields(failures);
             CheckPeerTls12PinAndProtocolDefaults(failures);
+            CheckCompareHandlerHonorsClientTls(failures);
         }
         catch (Exception ex)
         {
@@ -386,6 +387,36 @@ internal static class SelfTest
         {
             Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, previous);
         }
+    }
+
+    /// <summary>
+    /// <c>compare-handler</c> is the one compare mode that selects its client stack with
+    /// <c>--client-tls</c>, so the Windows peer-proxy force must leave it alone while still covering the
+    /// peer comparison modes that need the managed client to keep lsass CPU near zero.
+    /// </summary>
+    private static void CheckCompareHandlerHonorsClientTls(List<string> failures)
+    {
+        Check("Windows peer comparisons still force managed client TLS",
+            RampOrchestrator.ForcesManagedClientTls(isWindows: true, ProbeMode.CompareProduct)
+            && RampOrchestrator.ForcesManagedClientTls(isWindows: true, ProbeMode.HaproxyReverseHttp1Tls),
+            failures);
+        Check("CompareHandler never forces managed client TLS on Windows",
+            !RampOrchestrator.ForcesManagedClientTls(isWindows: true, ProbeMode.CompareHandler)
+            && !RampOrchestrator.IsPeerComparisonMode(ProbeMode.CompareHandler), failures);
+        Check("the managed client TLS force is Windows-only",
+            !RampOrchestrator.ForcesManagedClientTls(isWindows: false, ProbeMode.CompareProduct), failures);
+
+        Check("a CSV generator that differs from the requested --client-tls fails the run",
+            RampOrchestrator.ClientGeneratorMismatch(true,
+                EmbeddedLoadGenerator.ManagedGeneratorName, EmbeddedLoadGenerator.ManagedGeneratorName) is null
+            && RampOrchestrator.ClientGeneratorMismatch(false,
+                EmbeddedLoadGenerator.DotNetGeneratorName, EmbeddedLoadGenerator.DotNetGeneratorName) is null
+            && RampOrchestrator.ClientGeneratorMismatch(false,
+                EmbeddedLoadGenerator.ManagedGeneratorName, EmbeddedLoadGenerator.ManagedGeneratorName) is not null
+            && RampOrchestrator.ClientGeneratorMismatch(true,
+                EmbeddedLoadGenerator.DotNetGeneratorName, EmbeddedLoadGenerator.DotNetGeneratorName) is not null
+            && RampOrchestrator.ClientGeneratorMismatch(false,
+                EmbeddedLoadGenerator.DotNetGeneratorName, "quic-http3") is null, failures);
     }
 
     /// <summary>
