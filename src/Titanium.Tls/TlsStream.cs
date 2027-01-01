@@ -212,6 +212,71 @@ public sealed class TlsStream : Stream
         }
     }
 
+    /// <summary>
+    ///     Prepares a client handshake without running it, so a caller that owns a non-blocking transport can
+    ///     step the handshake from readiness events on its own thread.
+    /// </summary>
+    internal void BeginClientHandshakeNonBlocking(SslClientAuthenticationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        PrepareClient(options);
+    }
+
+    /// <summary>
+    ///     Advances a prepared client handshake until it completes or its transport has no more input. The
+    ///     transport writes into an <see cref="ITlsHandshakeReadSource" /> when it has one, so a non-blocking
+    ///     caller never blocks a thread in a socket read.
+    /// </summary>
+    internal bool AdvanceClientHandshakeNonBlocking()
+    {
+        while (_engine!.State != TlsEngineState.Connected)
+        {
+            int consumed = Pump(WriteSync);
+            if (_engine.State == TlsEngineState.Connected)
+            {
+                return true;
+            }
+
+            if (consumed == 0 || _inboundUsed >= _inboundCount)
+            {
+                if (!TryFillNonBlocking())
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private bool TryFillNonBlocking()
+    {
+        CompactInbound();
+        if (_inboundCount == _inbound.Length)
+        {
+            throw new IOException(RecordTooLargeMessage);
+        }
+
+        if (_inner is not ITlsHandshakeReadSource source)
+        {
+            FillSync();
+            return true;
+        }
+
+        if (!source.TryReadHandshakeInput(_inbound.AsSpan(_inboundCount), out int read))
+        {
+            return false;
+        }
+
+        if (read == 0)
+        {
+            NoteTransportEof();
+            return true;
+        }
+
+        _inboundCount += read;
+        return true;
+    }
     /// <summary>Authenticates as the client.</summary>
     /// <param name="options">The client authentication options.</param>
     /// <param name="cancellationToken">Cancels the transport reads and writes.</param>

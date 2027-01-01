@@ -324,8 +324,16 @@ public partial class ProxyServer
     }
 
     /// <summary>
+<<<<<<< HEAD
     ///     Dialled and detached origin-TLS result shared by the H1 and H2 inline shard paths. A null
     ///     <see cref="Handoff" /> with a negative descriptor is the failure signal.
+=======
+    ///     Off-shard origin TLS dial kept for the handoff contract: connects and handshakes the origin through the
+    ///     session transport, detaches the managed traffic keys, and offers the origin descriptor to the shard. A
+    ///     failure is signalled with a null handoff so the shard can return the untouched client to the session path.
+    ///     Production inline lanes instead start the connect and handshake on the shard through
+    ///     <see cref="H1InlineOriginTlsClient" />.
+>>>>>>> origin/perf/shard-origin-tls-inline
     /// </summary>
     internal readonly struct InlineOriginTlsDialResult
     {

@@ -400,6 +400,7 @@ internal sealed class H1InlineReactor
             return true;
         }
 
+<<<<<<< HEAD
         /// <summary>Queues an accepted client socket whose server TLS handshake runs on this shard.</summary>
         internal bool OfferHandshake(int client)
         {
@@ -414,6 +415,9 @@ internal sealed class H1InlineReactor
         }
 
         /// <summary>Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it.</summary>
+=======
+        /// <summary>Queues an origin-TLS handoff for this shard to attach and wakes it; the origin connect and handshake run non-blockingly on the shard.</summary>
+>>>>>>> origin/perf/shard-origin-tls-inline
         public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
         {
             if (_wake < 0)
@@ -610,7 +614,7 @@ internal sealed class H1InlineReactor
             {
                 while (Volatile.Read(ref _reactor._stop) == 0)
                 {
-                    var timeout = H1InlineCounters.TunnelDrains > 0
+                    var timeout = H1InlineCounters.TunnelDrains > 0 || H1InlineCounters.OriginHandshakes > 0
                         ? TunnelDrainPollMilliseconds
                         : -1;
                     var count = H1InlineNative.EpollWait(_epoll, _events, LinuxEpollNative.WaitSlots, timeout);
@@ -621,6 +625,7 @@ internal sealed class H1InlineReactor
                         if (count == 0)
                         {
                             SweepTunnelDrains();
+                            SweepOriginHandshakeDeadlines();
                         }
 
                         continue;
@@ -628,6 +633,7 @@ internal sealed class H1InlineReactor
 
                     DispatchAll(count);
                     SweepTunnelDrains();
+                    SweepOriginHandshakeDeadlines();
                 }
             }
             catch (Exception)
@@ -668,6 +674,19 @@ internal sealed class H1InlineReactor
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
                 connection.CheckTunnelDrainDeadline();
+            }
+        }
+
+        private void SweepOriginHandshakeDeadlines()
+        {
+            if (H1InlineCounters.OriginHandshakes == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckOriginHandshakeDeadline();
             }
         }
 
@@ -813,8 +832,8 @@ internal sealed class H1InlineReactor
         }
 
         /// <summary>
-        ///     Attaches origin-TLS handoffs produced off the shard thread. A null handoff is a failed dial, so the
-        ///     connection hands its untouched client back to the session path.
+        ///     Attaches origin-TLS handoffs queued for this shard; the origin connect and handshake run non-blockingly on
+        ///     the shard thread. A null handoff is a failed dial, so the connection hands its untouched client back to the session path.
         /// </summary>
         private void DrainOriginIntake()
         {

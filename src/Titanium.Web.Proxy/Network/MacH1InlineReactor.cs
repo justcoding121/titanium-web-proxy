@@ -408,7 +408,7 @@ internal sealed class MacH1InlineReactor
         /// </summary>
         private readonly ConcurrentQueue<H1InlineIntake> _intake = new();
 
-        /// <summary>Origin-TLS handoffs produced off the shard thread, drained on this shard's own thread.</summary>
+        /// <summary>Origin-TLS handoffs queued for this shard, drained on this shard's own thread; the origin connect and handshake run non-blockingly on the shard.</summary>
         private readonly ConcurrentQueue<H1InlineOriginTlsIntake> _originIntake = new();
 
         private int _pendingChanges;
@@ -547,7 +547,7 @@ internal sealed class MacH1InlineReactor
             return true;
         }
 
-        /// <summary>Queues an origin-TLS handoff produced off the shard thread and triggers the shard to attach it.</summary>
+        /// <summary>Queues an origin-TLS handoff for this shard to attach and triggers it; the origin connect and handshake run non-blockingly on the shard.</summary>
         public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
         {
             var queue = _queue;
@@ -624,6 +624,7 @@ internal sealed class MacH1InlineReactor
                     // call rather than one per transition.
                     FlushChanges();
                     SweepTunnelDrains();
+                    SweepOriginHandshakeDeadlines();
                 }
             }
             catch (Exception)
@@ -655,9 +656,11 @@ internal sealed class MacH1InlineReactor
             // shard sleeps in the kernel instead of waking on a timer to re-read server state that has not changed.
             // Overload protection is the one state change that flips without a wake — a sampler decides it on another
             // thread — so while it is enabled the wait is bounded, which is the only case a poll is still needed for.
-            // A tunnel drain deadline is the other: it must fire even when neither peer sends another byte.
+            // A tunnel drain deadline and an origin TLS handshake deadline are the others: both must fire even when
+            // neither peer sends another byte.
             var poll = _reactor.Server.OverloadProtectionEnabled
-                       || H1InlineCounters.TunnelDrains > 0;
+                       || H1InlineCounters.TunnelDrains > 0
+                       || H1InlineCounters.OriginHandshakes > 0;
             var ready = poll
                 ? MacKqueueInterop.WaitForEvents(_queue, ref MemoryMarshal.GetArrayDataReference(_events),
                     _events.Length, OverloadPollMilliseconds)
@@ -683,6 +686,19 @@ internal sealed class MacH1InlineReactor
             foreach (var connection in new List<H1InlineConnection>(_connections.Values))
             {
                 connection.CheckTunnelDrainDeadline();
+            }
+        }
+
+        private void SweepOriginHandshakeDeadlines()
+        {
+            if (H1InlineCounters.OriginHandshakes == 0)
+            {
+                return;
+            }
+
+            foreach (var connection in new List<H1InlineConnection>(_connections.Values))
+            {
+                connection.CheckOriginHandshakeDeadline();
             }
         }
 
@@ -842,8 +858,8 @@ internal sealed class MacH1InlineReactor
         }
 
         /// <summary>
-        ///     Attaches origin-TLS handoffs produced off the shard thread. A null handoff is a failed dial, so the
-        ///     connection hands its untouched client back to the session path.
+        ///     Attaches origin-TLS handoffs queued for this shard; the origin connect and handshake run non-blockingly on
+        ///     the shard thread. A null handoff is a failed dial, so the connection hands its untouched client back to the session path.
         /// </summary>
         private void DrainOriginIntake()
         {
