@@ -106,29 +106,38 @@ internal sealed class H1InlineConnection
     private readonly ProxyServer _server;
     private readonly H1InlineRelayTarget _target;
 
-    private readonly byte[] _clientRead;
-    private readonly byte[] _originRead;
+    private byte[]? _clientReadStorage;
+    private byte[]? _originReadStorage;
 
     /// <summary>
     ///     Staging for a request whose Host value has to be replaced. Only used when the listener carries a Host
     ///     override and the request's Host differs from it; the steady-state path sends straight from
     ///     <see cref="_clientRead" />.
     /// </summary>
-    private readonly byte[] _originWrite;
+    private byte[]? _originWriteStorage;
 
     /// <summary>
     ///     Staging buffer for bytes queued to the client. Separate from <see cref="_originRead" /> because the
     ///     response bytes are read *from* that buffer; staging into it would overlap the very range being copied.
     /// </summary>
-    private readonly byte[] _clientWrite;
+    private byte[]? _clientWriteStorage;
+
+    /// <summary>Rented on first touch so a connection that never reads pays for no slab.</summary>
+    private byte[] _clientRead => _clientReadStorage ??= ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+
+    private byte[] _originRead => _originReadStorage ??= ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+
+    private byte[] _originWrite => _originWriteStorage ??= ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
+
+    private byte[] _clientWrite => _clientWriteStorage ??= ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
 
     private int _buffersReleased;
 
     // TLS mode: the detached traffic protectors and the ciphertext buffers. Null on the cleartext path.
     private readonly TlsRecordProtector? _tlsRead;
     private readonly TlsRecordProtector? _tlsWrite;
-    private readonly byte[]? _clientCipher;
-    private readonly byte[]? _tlsCipherOut;
+    private byte[]? _clientCipherStorage;
+    private byte[]? _tlsCipherOutStorage;
     private readonly SslProtocols _tlsProtocol;
     private readonly TlsCipherSuite _tlsCipherSuite;
     private int _cipherLength;
@@ -137,10 +146,27 @@ internal sealed class H1InlineConnection
     private bool _decryptGuardStalled;
     private int _tlsPendingCipherLength;
     private int _tlsPendingCipherOffset;
-    private byte[] _tlsPlainBuffer;
+    private byte[]? _tlsPlainBuffer;
     private int _tlsPlainOffset;
     private int _tlsPlainEnd;
-    private readonly bool _clientCipherPooled;
+    private bool _clientCipherPooled;
+
+    private byte[] _clientCipher
+    {
+        get
+        {
+            if (_clientCipherStorage is null)
+            {
+                _clientCipherStorage = ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
+                _clientCipherPooled = true;
+            }
+
+            return _clientCipherStorage;
+        }
+    }
+
+    private byte[] _tlsCipherOut => _tlsCipherOutStorage ??= ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
+
     private int _tlsDisposed;
     private bool _tlsKeysTransferred;
 
@@ -163,6 +189,19 @@ internal sealed class H1InlineConnection
     /// <summary>The reason the last handoff returned the client to the session path, for diagnostics and tests.</summary>
     internal H1InlineHandoffReason LastHandoffReason { get; private set; }
 
+    /// <summary>Whether the slab has been rented yet, so tests can assert the lazy-rent contract.</summary>
+    internal bool ClientReadRented => _clientReadStorage is not null;
+
+    internal bool OriginReadRented => _originReadStorage is not null;
+
+    internal bool OriginWriteRented => _originWriteStorage is not null;
+
+    internal bool ClientWriteRented => _clientWriteStorage is not null;
+
+    internal bool ClientCipherRented => _clientCipherStorage is not null;
+
+    internal bool TlsCipherOutRented => _tlsCipherOutStorage is not null;
+
     /// <summary>Cancels the in-flight origin-TLS dial when the connection closes.</summary>
     private CancellationTokenSource? _originDialCts;
 
@@ -170,7 +209,7 @@ internal sealed class H1InlineConnection
     private int _origin;
     private int _toOriginLength;
     private int _toOriginOffset;
-    private byte[] _toOriginBuffer;
+    private byte[] _toOriginBuffer = Array.Empty<byte>();
     private int _toClientLength;
     private int _toClientOffset;
     private bool _clientCloseAfter;
@@ -333,17 +372,11 @@ internal sealed class H1InlineConnection
     internal H1InlineConnection(IH1InlineKernel kernel, ProxyServer server, H1InlineRelayTarget target, int client,
         H1InlineTlsHandoff? handoff)
     {
-        _clientRead = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
-        _originRead = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
-        _originWrite = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
-        _clientWrite = ArrayPool<byte>.Shared.Rent(ReadBufferBytes);
         _kernel = kernel;
         _server = server;
         _target = target;
         _client = client;
         _origin = -1;
-        _toOriginBuffer = _clientRead;
-        _tlsPlainBuffer = _clientWrite;
         if (handoff is null)
         {
             return;
@@ -353,19 +386,18 @@ internal sealed class H1InlineConnection
         _tlsWrite = handoff.Keys.Write;
         _tlsProtocol = handoff.Protocol;
         _tlsCipherSuite = handoff.CipherSuite;
-        _clientCipher = ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
-        _clientCipherPooled = true;
-        if (handoff.Ciphertext.Length > _clientCipher.Length)
-        {
-            ArrayPool<byte>.Shared.Return(_clientCipher);
-            _clientCipher = new byte[handoff.Ciphertext.Length];
-            _clientCipherPooled = false;
-        }
-
-        _tlsCipherOut = ArrayPool<byte>.Shared.Rent(TlsCipherBufferBytes);
         if (handoff.Ciphertext.Length > 0)
         {
-            handoff.Ciphertext.CopyTo(_clientCipher, 0);
+            var cipher = _clientCipher;
+            if (handoff.Ciphertext.Length > cipher.Length)
+            {
+                ArrayPool<byte>.Shared.Return(cipher);
+                _clientCipherStorage = new byte[handoff.Ciphertext.Length];
+                _clientCipherPooled = false;
+                cipher = _clientCipherStorage;
+            }
+
+            handoff.Ciphertext.CopyTo(cipher, 0);
             _cipherLength = handoff.Ciphertext.Length;
         }
 
@@ -484,18 +516,45 @@ internal sealed class H1InlineConnection
             return;
         }
 
-        ArrayPool<byte>.Shared.Return(_clientRead);
-        ArrayPool<byte>.Shared.Return(_originRead);
-        ArrayPool<byte>.Shared.Return(_originWrite);
-        ArrayPool<byte>.Shared.Return(_clientWrite);
-        if (_clientCipher is not null && _clientCipherPooled)
+        if (_clientReadStorage is not null)
         {
-            ArrayPool<byte>.Shared.Return(_clientCipher);
+            ArrayPool<byte>.Shared.Return(_clientReadStorage);
+            _clientReadStorage = null;
         }
 
-        if (_tlsCipherOut is not null)
+        if (_originReadStorage is not null)
         {
-            ArrayPool<byte>.Shared.Return(_tlsCipherOut);
+            ArrayPool<byte>.Shared.Return(_originReadStorage);
+            _originReadStorage = null;
+        }
+
+        if (_originWriteStorage is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_originWriteStorage);
+            _originWriteStorage = null;
+        }
+
+        if (_clientWriteStorage is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_clientWriteStorage);
+            _clientWriteStorage = null;
+        }
+
+        if (_clientCipherStorage is not null)
+        {
+            if (_clientCipherPooled)
+            {
+                ArrayPool<byte>.Shared.Return(_clientCipherStorage);
+            }
+
+            _clientCipherStorage = null;
+            _clientCipherPooled = false;
+        }
+
+        if (_tlsCipherOutStorage is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_tlsCipherOutStorage);
+            _tlsCipherOutStorage = null;
         }
     }
     private static void ClearLinger(int descriptor)
@@ -4434,7 +4493,7 @@ internal sealed class H1InlineConnection
                 }
 
                 var chunk = Math.Min(_tlsPlainEnd - _tlsPlainOffset, TlsRecordProtector.MaxPlaintext);
-                var written = _tlsWrite!.Protect(23, _tlsPlainBuffer.AsSpan(_tlsPlainOffset, chunk),
+                var written = _tlsWrite!.Protect(23, _tlsPlainBuffer!.AsSpan(_tlsPlainOffset, chunk),
                     _tlsCipherOut.AsSpan(cipherLength));
                 _tlsPlainOffset += chunk;
                 cipherLength += written;
@@ -4452,13 +4511,20 @@ internal sealed class H1InlineConnection
     private void StageRemainingTlsPlaintext()
     {
         var remaining = _tlsPlainEnd - _tlsPlainOffset;
-        if (remaining <= 0 || ReferenceEquals(_tlsPlainBuffer, _clientWrite))
+        if (remaining <= 0)
         {
             return;
         }
 
-        Buffer.BlockCopy(_tlsPlainBuffer, _tlsPlainOffset, _clientWrite, 0, remaining);
-        _tlsPlainBuffer = _clientWrite;
+        // Rent the staging slab before comparing: while it is still null no plaintext can already live in it.
+        var clientWrite = _clientWrite;
+        if (ReferenceEquals(_tlsPlainBuffer, clientWrite))
+        {
+            return;
+        }
+
+        Buffer.BlockCopy(_tlsPlainBuffer!, _tlsPlainOffset, clientWrite, 0, remaining);
+        _tlsPlainBuffer = clientWrite;
         _tlsPlainOffset = 0;
         _tlsPlainEnd = remaining;
     }
