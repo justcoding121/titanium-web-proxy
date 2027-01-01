@@ -169,6 +169,7 @@ internal sealed class TwpProxyHost : IDisposable
             args.UpstreamHttpProtocol = UpstreamHttpProtocol.Http2;
             return Task.CompletedTask;
         };
+        endPoint.GenericCertificate = LoopbackCertificateAuthority.ServerCertificate;
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
@@ -291,6 +292,7 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             GenericCertificateName = "localhost"
         };
+        endPoint.GenericCertificate = LoopbackCertificateAuthority.ServerCertificate;
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
@@ -533,6 +535,7 @@ internal sealed class TwpProxyHost : IDisposable
             args.AllowHttpProtocolTranslation = true;
             return Task.CompletedTask;
         };
+        endPoint.GenericCertificate = LoopbackCertificateAuthority.ServerCertificate;
         proxy.AddEndPoint(endPoint);
         proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
