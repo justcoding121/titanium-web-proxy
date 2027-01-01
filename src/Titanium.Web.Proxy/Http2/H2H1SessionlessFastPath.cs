@@ -1829,7 +1829,7 @@ internal static partial class H2H1SessionlessFastPath
 
         origin.Stream.ConsumeUnread(head.Consumed + bodyLen);
         var writer = Writer(connectionState);
-        writer.EnqueueRentedSlice(buf, 0, total, flushImmediately: true, completeBatch: true);
+        writer.EnqueueRented(buf, total, flushImmediately: true);
         AbortOnWriterFault(connectionState, writer);
         status = head.StatusCode;
         bytesOut = bodyLen;
@@ -1882,7 +1882,7 @@ internal static partial class H2H1SessionlessFastPath
         if (framed != null)
         {
             var writer = Writer(connectionState);
-            writer.EnqueueRentedSlice(framed, 0, framedLength, flushImmediately: true, completeBatch: true);
+            writer.EnqueueRented(framed, framedLength, flushImmediately: true);
             ThrowIfWriterFaulted(connectionState, writer);
             return;
         }
@@ -2046,7 +2046,7 @@ internal static partial class H2H1SessionlessFastPath
     {
         var framed = FrameBlock(streamId, block, endStream, MaxFrame(connectionState), out var length);
         var writer = Writer(connectionState);
-        writer.EnqueueRentedSlice(framed, 0, length, completeBatch: endStream);
+        writer.EnqueueRented(framed, length);
         AbortOnWriterFault(connectionState, writer);
     }
 
