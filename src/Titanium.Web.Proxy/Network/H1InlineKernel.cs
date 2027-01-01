@@ -263,6 +263,9 @@ internal static class H1InlineCounters
     /// <summary>Connections the inline path refused and returned to the session path.</summary>
     internal static long Handoffs;
 
+    /// <summary>Client TLS handshakes started on a shard thread.</summary>
+    internal static long HandshakesStarted;
+
     /// <summary>Shard threads currently running, so a stop can be shown to have joined them.</summary>
     internal static int RunningThreads;
 
@@ -292,6 +295,7 @@ internal static class H1InlineCounters
     {
         Interlocked.Exchange(ref Exchanges, 0);
         Interlocked.Exchange(ref Handoffs, 0);
+        Interlocked.Exchange(ref HandshakesStarted, 0);
     }
 }
 

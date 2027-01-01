@@ -4,6 +4,8 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Tls;
+using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network;
 
@@ -140,6 +142,109 @@ public partial class ProxyServer
     /// </summary>
     internal static void TransferInlineAdmissionToSessionPath(ProxyServer server) =>
         Interlocked.Decrement(ref server.inlineAdmittedConnections);
+
+    /// <summary>
+    ///     Marks an already-admitted accepted socket as owned by the inline side. Used when the accept loop hands a
+    ///     raw client descriptor straight to a shard for the server TLS handshake instead of dispatching a session handler.
+    /// </summary>
+    internal void AdoptInlineAdmission() => Interlocked.Increment(ref inlineAdmittedConnections);
+
+    /// <summary>
+    ///     True when a listener's client TLS handshake can run on an inline shard loop: managed stack, fixed
+    ///     HTTP/1.1 certificate, no SNI/client-cert/authenticate callback, and an inline relay lane that still applies.
+    /// </summary>
+    internal bool CanRunShardClientHandshake(TransparentBaseProxyEndPoint endPoint)
+    {
+        if (!OperatingSystem.IsLinux()
+            || !endPoint.DecryptSsl
+            || !UseManagedTlsStack
+            || EnableHttp2
+            || endPoint.Passthrough
+            || endPoint.AcceptProxyProtocol
+            || endPoint.OriginalDestinationResolver is not null)
+        {
+            return false;
+        }
+
+        if (!endPoint.ForwardCleartext && !IsOriginTlsInlineEligible(endPoint))
+        {
+            return false;
+        }
+
+        if (endPoint.GenericCertificate is null && endPoint.CachedServerAuthOptions is null)
+        {
+            return false;
+        }
+
+        if (endPoint.SniCertificates is { Count: > 0 }
+            || endPoint.ClientCertificateMode != ClientCertificateMode.None
+            || endPoint.HasBeforeSslAuthenticateHandlers
+            || endPoint.HasBeforeHttpAuthenticateHandlers
+            || HasInlineBlockingFeature
+            || InlineListenerBlocked(endPoint))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal TlsServerHandshake CreateShardClientHandshake(TransparentBaseProxyEndPoint endPoint) =>
+        new(ManagedTlsOptions() ?? new TlsStreamOptions(), GetOrBuildShardServerAuthOptions(endPoint));
+
+    private SslServerAuthenticationOptions GetOrBuildShardServerAuthOptions(TransparentBaseProxyEndPoint endPoint)
+    {
+        var options = endPoint.CachedServerAuthOptions;
+        if (options is not null)
+        {
+            return options;
+        }
+
+        var built = new SslServerAuthenticationOptions
+        {
+            CertificateRevocationCheckMode =
+                System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+            ApplicationProtocols = SslExtensions.Http11ProtocolAsList,
+            AllowRenegotiation = false,
+        };
+        ApplyListenerTlsPolicy(built);
+        CertificateManager.ConfigureServerCertificate(built, endPoint.GenericCertificate!);
+        endPoint.CachedServerAuthOptions = built;
+        return built;
+    }
+
+    /// <summary>
+    ///     Offers an accepted socket to the endpoint's shard reactor so the server TLS handshake runs on the shard
+    ///     loop. This is the single explicit enqueue from the accept path; it returns false when the session path must
+    ///     keep the socket.
+    /// </summary>
+    internal bool TryEnqueueShardClientHandshake(Socket tcpClient, ProxyEndPoint endPoint)
+    {
+        if (endPoint is not TransparentBaseProxyEndPoint transparent
+            || !CanRunShardClientHandshake(transparent)
+            || !inlineReactors.TryGetValue(endPoint, out var reactor))
+        {
+            return false;
+        }
+
+        try
+        {
+            tcpClient.NoDelay = EffectiveClientNoDelay;
+        }
+        catch (Exception ex)
+        {
+            OnException(null, ex);
+        }
+
+        var descriptor = (int)tcpClient.Handle;
+        if (!reactor.TryOfferClientHandshake(descriptor))
+        {
+            return false;
+        }
+
+        tcpClient.SafeHandle.SetHandleAsInvalid();
+        return true;
+    }
 
 
     /// <summary>
