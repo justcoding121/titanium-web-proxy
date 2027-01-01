@@ -638,9 +638,16 @@ internal static class RampOrchestrator
     /// TCP TLS 1.3 arms. The same predicate gates <c>--print-groups --for-os macos</c> in
     /// <c>Cli.cs</c>, so the listed rows and the ramp always agree.
     /// </summary>
-    /// <summary>Peer comparison modes whose load generator runs against a non-Titanium TLS peer.</summary>
+    /// <summary>
+    ///     Peer comparison modes whose load generator runs against a non-Titanium TLS peer and therefore
+    ///     forces the managed client on Windows. <c>CompareHandler</c> is excluded: it selects the client
+    ///     stack with <c>--client-tls managed|dotnet</c>, so forcing managed would make the two values
+    ///     measure the same generator.
+    /// </summary>
     internal static bool IsPeerComparisonMode(ProbeMode mode)
     {
+        if (mode == ProbeMode.CompareHandler)
+            return false;
         var name = mode.ToString();
         return name.StartsWith("Compare", StringComparison.Ordinal)
             || name.StartsWith("NginxReverse", StringComparison.Ordinal)
@@ -649,6 +656,32 @@ internal static class RampOrchestrator
             || name.StartsWith("YarpReverse", StringComparison.Ordinal)
             || PeerWire.TryGet(mode, out _);
     }
+
+    internal static bool ForcesManagedClientTls(bool isWindows, ProbeMode mode) =>
+        isWindows && IsPeerComparisonMode(mode);
+
+    /// <summary>
+    ///     Returns an error when a row reports an HttpClient generator that does not match the requested
+    ///     <c>--client-tls</c> value. Non-HttpClient generators (QUIC, raw, tunnel, bombardier) do not use
+    ///     the client TLS setting and are left alone.
+    /// </summary>
+    internal static string? ClientGeneratorMismatch(bool expectedManaged, string generatorLabel,
+        string reportedGenerator)
+    {
+        var expected = EmbeddedLoadGenerator.ClientGeneratorName(expectedManaged);
+        var reportedIsHttpClient =
+            string.Equals(reportedGenerator, EmbeddedLoadGenerator.ManagedGeneratorName, StringComparison.Ordinal)
+            || string.Equals(reportedGenerator, EmbeddedLoadGenerator.DotNetGeneratorName, StringComparison.Ordinal);
+        if (!reportedIsHttpClient)
+            return null;
+        if (string.Equals(reportedGenerator, expected, StringComparison.Ordinal)
+            && string.Equals(generatorLabel, expected, StringComparison.Ordinal))
+            return null;
+        return $"Requested --client-tls {(expectedManaged ? "managed" : "dotnet")} requires CSV generator " +
+               $"'{expected}', but the row reported '{reportedGenerator}' (label '{generatorLabel}').";
+    }
+
+    internal sealed class GeneratorMismatchException(string message) : Exception(message);
 
     internal static bool IsMacOsTcpTlsBlocked(RampOptions options) =>
         !options.UseManagedStack
@@ -805,11 +838,15 @@ internal static class RampOrchestrator
         await using var csv = new StreamWriter(csvPath);
         await CsvWriter.WriteHeaderAsync(csv);
 
-        if (OperatingSystem.IsWindows() && IsPeerComparisonMode(options.Mode))
+        var requestedManagedClientTls = EmbeddedLoadGenerator.UseManagedClientTls;
+        var forcesManagedClientTls = ForcesManagedClientTls(OperatingSystem.IsWindows(), options.Mode);
+        if (forcesManagedClientTls)
         {
             Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, "managed");
             ProbeLog.Info("Windows peer comparison: forcing --client-tls managed so the load generator adds ~0 lsass CPU.");
         }
+
+        var expectedManagedClientTls = requestedManagedClientTls || forcesManagedClientTls;
 
         using var lsass = LsassCpuSampler.TryCreate();
         var lsassBaselineBusyCores = lsass?.MeasureIdleBaselineBusyCores(TimeSpan.FromSeconds(1)) ?? 0;
@@ -1042,7 +1079,7 @@ internal static class RampOrchestrator
                     try
                     {
                         peak = await RunArmAsync(arm, options, csv, nginxVersion, haproxyVersion, envoyVersion,
-                            lsass, lsassBaselineBusyCores, armCts.Token)
+                            lsass, lsassBaselineBusyCores, expectedManagedClientTls, armCts.Token)
                             .WaitAsync(armTimeout + TimeSpan.FromSeconds(30), cancellationToken);
                     }
                     catch (Exception ex) when (ex is TimeoutException
@@ -1053,6 +1090,12 @@ internal static class RampOrchestrator
                         ProbeLog.Error(
                             $"Arm {arm.Name} timed out after {armTimeout.TotalMinutes:F1}m — skipping remaining steps for this arm.");
                         peak = new ArmPeakResult(0, null, null);
+                    }
+                    catch (GeneratorMismatchException ex)
+                    {
+                        ProbeLog.Error($"Arm {arm.Name} failed: {ex.Message}");
+                        ProbeLog.Error("Run failed: CSV generator does not match the requested --client-tls value.");
+                        return 1;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException
                                               || !cancellationToken.IsCancellationRequested)
@@ -3299,7 +3342,7 @@ internal static class RampOrchestrator
 
     private static async Task<ArmPeakResult> RunArmAsync(ArmSpec arm, RampOptions options, StreamWriter csv,
         string? nginxVersionHint, string? haproxyVersionHint, string? envoyVersionHint,
-        LsassCpuSampler? lsass, double lsassBaselineBusyCores,
+        LsassCpuSampler? lsass, double lsassBaselineBusyCores, bool expectedManagedClientTls,
         CancellationToken cancellationToken)
     {
         var workload = arm.Workload ?? options.Workload;
@@ -3617,6 +3660,9 @@ internal static class RampOrchestrator
                         MaxMs: 0,
                         NegotiatedVersionHint: stack.RequestHttpVersion.ToString());
                 }
+
+                if (ClientGeneratorMismatch(expectedManagedClientTls, generatorLabel, result.Generator) is { } mismatch)
+                    throw new GeneratorMismatchException(mismatch);
 
                 if (clientProcessMetrics)
                 {

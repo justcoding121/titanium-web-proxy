@@ -67,6 +67,9 @@ internal static class EmbeddedLoadGenerator
     internal static bool UseManagedClientTls =>
         string.Equals(Environment.GetEnvironmentVariable(ClientTlsEnvironmentVariable), "managed", StringComparison.OrdinalIgnoreCase);
 
+    internal static string ClientGeneratorName(bool managed) =>
+        managed ? ManagedGeneratorName : DotNetGeneratorName;
+
     internal const TlsCipherSuite ClientTls12CipherSuite = TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
 
     /// <summary>
@@ -295,7 +298,7 @@ internal static class EmbeddedLoadGenerator
         var versionHint = string.Join(',', versionHits.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}:{kv.Value}"));
 
         return new LoadResult(
-            Generator: UseManagedClientTls ? ManagedGeneratorName : DotNetGeneratorName,
+            Generator: ClientGeneratorName(UseManagedClientTls),
             Concurrency: concurrency,
             DurationSeconds: elapsed,
             Ok: ok,
