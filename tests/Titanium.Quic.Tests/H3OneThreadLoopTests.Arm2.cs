@@ -227,11 +227,7 @@ public sealed partial class H3OneThreadLoopTests
         ManagedQuicListener.OneThreadLoop loop = ManagedQuicListener.LoopForTest(pair.Server)!;
         QuicConnectionSession session = pair.Server.SessionForTest;
         await EchoOnce(pair);
-        DateTime settle = DateTime.UtcNow.AddSeconds(5);
-        while ((loop.PendingSendCountForTest > 0 || (loop.LastWaitTimeoutMsForTest >= 0 && loop.LastWaitTimeoutMsForTest < 200)) && DateTime.UtcNow < settle)
-        {
-            await Task.Delay(10);
-        }
+        await WaitUntilNoTimeoutsArmed(pair, loop);
 
         for (int cycle = 0; cycle < 2; cycle++)
         {
@@ -247,7 +243,7 @@ public sealed partial class H3OneThreadLoopTests
             Assert.IsTrue(session.HasLoopPausedWriters, "a paused writer is visible on the session");
             await EchoOnce(pair);
             Assert.IsTrue(ran.Wait(TimeSpan.FromSeconds(5)), "send progress resumes the paused writer");
-            settle = DateTime.UtcNow.AddSeconds(5);
+            DateTime settle = DateTime.UtcNow.AddSeconds(5);
             while (session.HasLoopPausedWriters && DateTime.UtcNow < settle)
             {
                 await Task.Delay(10);
