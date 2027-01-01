@@ -118,6 +118,219 @@ public class H1InlineShardHandshakeTests
         }
     }
 
+    private const int HandshakeClientDescriptor = 10;
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandshakeAdmission_ReleasedAfterSuccessfulHandoffAndRelayClose()
+    {
+        using var cert = CreateCert();
+        using var tickets = new MemoryTicketProtector();
+        using var cache = new MemoryTlsSessionCache();
+        TlsServerHandshake handshake =
+            await CreateCompletedHandshakeAsync(CreateServerOptions(cert), tickets, cache);
+        var kernel = new HandshakeKernel();
+        var sink = new RecordingHandshakeSink();
+        using var proxy = CreateProxy();
+        var target = CreateTarget(proxy);
+        try
+        {
+            Assert.IsTrue(proxy.TryAdmitInlineClient(target.EndPoint));
+            AssertAdmission(proxy, target, 1);
+            var connection = new H1InlineHandshakeConnection(kernel, proxy, target, sink,
+                HandshakeClientDescriptor, handshake);
+            Assert.IsTrue(connection.Register());
+
+            connection.OnEvent(HandshakeClientDescriptor, H1InlineReady.Read);
+
+            Assert.AreEqual(1, sink.CompletedCount);
+            Assert.IsNotNull(sink.Handoff);
+            Assert.AreEqual(1, kernel.ReleaseCalls);
+            Assert.AreEqual(0, kernel.CloseCalls, "a successful handoff leaves the descriptor to its new owner");
+            AssertAdmission(proxy, target, 1);
+
+            sink.Handoff!.DisposeKeys();
+            proxy.ReleaseInlineClient(target.EndPoint);
+            AssertAdmission(proxy, target, 0);
+        }
+        finally
+        {
+            handshake.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public void HandshakeAdmission_ReleasedWhenClosedBeforeCompletion()
+    {
+        using var cert = CreateCert();
+        using var tickets = new MemoryTicketProtector();
+        using var handshake = new TlsServerHandshake(new TlsStreamOptions { Tickets = tickets },
+            CreateServerOptions(cert));
+        var kernel = new HandshakeKernel();
+        var sink = new RecordingHandshakeSink();
+        using var proxy = CreateProxy();
+        var target = CreateTarget(proxy);
+
+        Assert.IsTrue(proxy.TryAdmitInlineClient(target.EndPoint));
+        AssertAdmission(proxy, target, 1);
+        var connection = new H1InlineHandshakeConnection(kernel, proxy, target, sink,
+            HandshakeClientDescriptor, handshake);
+        Assert.IsTrue(connection.Register());
+
+        connection.OnEvent(HandshakeClientDescriptor, H1InlineReady.Closed);
+
+        Assert.AreEqual(1, sink.ClosedCount);
+        Assert.AreEqual(0, sink.CompletedCount);
+        Assert.AreEqual(1, kernel.CloseCalls);
+        Assert.AreEqual(0, kernel.ReleaseCalls);
+        AssertAdmission(proxy, target, 0);
+    }
+
+    [TestMethod]
+    [Timeout(60_000)]
+    public async Task HandshakeAdmission_ReleasedWhenHandoffThrows()
+    {
+        using var cert = CreateCert();
+        using var tickets = new MemoryTicketProtector();
+        using var cache = new MemoryTlsSessionCache();
+        TlsServerHandshake handshake =
+            await CreateCompletedHandshakeAsync(CreateServerOptions(cert), tickets, cache);
+        var kernel = new HandshakeKernel();
+        bool threw = false;
+        var sink = new RecordingHandshakeSink(_ =>
+        {
+            threw = true;
+            throw new InvalidOperationException("forced handoff failure");
+        });
+        using var proxy = CreateProxy();
+        var target = CreateTarget(proxy);
+        try
+        {
+            Assert.IsTrue(proxy.TryAdmitInlineClient(target.EndPoint));
+            AssertAdmission(proxy, target, 1);
+            var connection = new H1InlineHandshakeConnection(kernel, proxy, target, sink,
+                HandshakeClientDescriptor, handshake);
+            Assert.IsTrue(connection.Register());
+
+            connection.OnEvent(HandshakeClientDescriptor, H1InlineReady.Read);
+
+            Assert.IsTrue(threw, "the completed handshake must reach the handoff");
+            Assert.AreEqual(1, sink.CompletedCount);
+            Assert.AreEqual(1, kernel.ReleaseCalls);
+            Assert.AreEqual(1, kernel.CloseCalls, "a failed handoff must close the client descriptor");
+            AssertAdmission(proxy, target, 0);
+        }
+        finally
+        {
+            handshake.Dispose();
+        }
+    }
+
+    private static ProxyServer CreateProxy() =>
+        new(false, false, false) { EnableHttp2 = false, UseManagedTlsStack = true };
+
+    private static H1InlineRelayTarget CreateTarget(ProxyServer proxy)
+    {
+        var endpoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, true)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endpoint, IPAddress.Loopback, 8080, lane);
+        return new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => -1);
+    }
+
+    private static SslServerAuthenticationOptions CreateServerOptions(X509Certificate2 cert) =>
+        new()
+        {
+            ServerCertificate = cert,
+            ApplicationProtocols = [SslApplicationProtocol.Http11],
+            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+            EnabledSslProtocols = SslProtocols.Tls13,
+        };
+
+    private static void AssertAdmission(ProxyServer proxy, H1InlineRelayTarget target, int expected)
+    {
+        Assert.AreEqual(expected, proxy.InlineAdmittedConnectionCount, "inline admission count");
+        Assert.AreEqual(expected, proxy.AdmittedClientConnectionCount, "global admission count");
+        Assert.AreEqual(expected, target.EndPoint.AdmittedClientCount, "endpoint admission count");
+    }
+
+    private static async Task<TlsServerHandshake> CreateCompletedHandshakeAsync(
+        SslServerAuthenticationOptions serverOptions, MemoryTicketProtector tickets, MemoryTlsSessionCache cache)
+    {
+        var streamOptions = new TlsStreamOptions { Tickets = tickets };
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        TcpClient? client = null;
+        TcpClient? server = null;
+        TlsStream? clientTls = null;
+        TlsServerHandshake? handshake = null;
+        bool returned = false;
+        try
+        {
+            client = new TcpClient();
+            Task connect = client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+            server = await listener.AcceptTcpClientAsync();
+            await connect;
+
+            clientTls = new TlsStream(client.GetStream(), new TlsStreamOptions { SessionCache = cache });
+            handshake = new TlsServerHandshake(streamOptions, serverOptions);
+            Task auth = clientTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                ApplicationProtocols = [SslApplicationProtocol.Http11],
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                EnabledSslProtocols = SslProtocols.Tls13,
+            });
+
+            var buffer = new byte[16384];
+            NetworkStream stream = server.GetStream();
+            while (!handshake.IsCompleted)
+            {
+                WriteOutput(handshake, stream);
+                int read = await stream.ReadAsync(buffer);
+                Assert.IsTrue(read > 0, "the client handshake must make progress");
+                handshake.Advance(buffer.AsSpan(0, read));
+                Assert.IsFalse(handshake.IsFailed, $"handshake failed with alert {handshake.LastAlert}");
+            }
+
+            WriteOutput(handshake, stream);
+            handshake.ClearOutput();
+            await auth.WaitAsync(TimeSpan.FromSeconds(10));
+            returned = true;
+            return handshake;
+        }
+        finally
+        {
+            if (!returned)
+            {
+                handshake?.Dispose();
+            }
+
+            if (clientTls is not null)
+            {
+                await clientTls.DisposeAsync();
+            }
+
+            client?.Dispose();
+            server?.Dispose();
+            listener.Stop();
+        }
+    }
+
+    private static void WriteOutput(TlsServerHandshake handshake, NetworkStream stream)
+    {
+        if (handshake.Output.Length > 0)
+        {
+            stream.Write(handshake.Output);
+            stream.Flush();
+        }
+    }
+
     private static async Task<string> SendAndReadAsync(TlsStream tls)
     {
         await tls.WriteAsync(Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
@@ -173,6 +386,100 @@ public class H1InlineShardHandshakeTests
             DateTimeOffset.UtcNow.AddDays(2));
         return X509CertificateLoader.LoadPkcs12(created.Export(X509ContentType.Pfx), null,
             X509KeyStorageFlags.Exportable);
+    }
+
+    private sealed class HandshakeKernel : IH1InlineKernel
+    {
+        private static readonly byte[] Input = [0];
+
+        internal int ReleaseCalls;
+        internal int CloseCalls;
+        internal int SendCalls;
+        internal int RecvCalls;
+
+        public bool WriteInterestIsOneShot => false;
+
+        public int SendFlags => 0;
+
+        public int PeekFlags => 0;
+
+        public int RecvFlags => 0;
+
+        public bool RegisterRead(int descriptor) => true;
+
+        public void PrepareDescriptor(int descriptor)
+        {
+        }
+
+        public bool ApplyInterest(int descriptor, bool readEnabled, bool writeWanted) => true;
+
+        public void Detach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public void Release(int descriptor) => ReleaseCalls++;
+
+        public void ShutdownWrite(int descriptor)
+        {
+        }
+
+        public bool SetLinger(int descriptor, int seconds) => true;
+
+        public void Attach(H1InlineConnection connection, int client, int origin)
+        {
+        }
+
+        public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff) =>
+            true;
+
+        public H1InlineIoResult Recv(int descriptor, Span<byte> buffer, int flags)
+        {
+            RecvCalls++;
+            if (buffer.IsEmpty)
+            {
+                return new H1InlineIoResult(0, 0);
+            }
+
+            Input.AsSpan().CopyTo(buffer);
+            return new H1InlineIoResult(Input.Length, 0);
+        }
+
+        public H1InlineIoResult Send(int descriptor, ReadOnlySpan<byte> buffer, int flags)
+        {
+            SendCalls++;
+            return new H1InlineIoResult(buffer.Length, 0);
+        }
+
+        public int Close(int descriptor)
+        {
+            CloseCalls++;
+            return 0;
+        }
+    }
+
+    private sealed class RecordingHandshakeSink : IH1InlineHandshakeSink
+    {
+        private readonly Action<H1InlineTlsHandoff>? _onCompleted;
+
+        internal RecordingHandshakeSink(Action<H1InlineTlsHandoff>? onCompleted = null)
+        {
+            _onCompleted = onCompleted;
+        }
+
+        internal int CompletedCount { get; private set; }
+
+        internal int ClosedCount { get; private set; }
+
+        internal H1InlineTlsHandoff? Handoff { get; private set; }
+
+        public void HandshakeCompleted(int client, H1InlineTlsHandoff handoff)
+        {
+            CompletedCount++;
+            Handoff = handoff;
+            _onCompleted?.Invoke(handoff);
+        }
+
+        public void HandshakeClosed(int client, H1InlineHandshakeConnection connection) => ClosedCount++;
     }
 
     private sealed class LoopbackExchange : IAsyncDisposable
