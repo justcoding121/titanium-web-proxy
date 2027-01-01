@@ -7,6 +7,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.Threading;
@@ -856,6 +857,121 @@ public sealed class LinuxEpollStreamTests
     }
 
     [TestMethod]
+    [Timeout(15000)]
+    public async Task CloseFromReadContinuation_ReleasesRegistrationAndDisposesSocketOffTheReactor()
+    {
+        RequireLinux();
+        using var proxy = new ProxyServer(false, false, false);
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(4);
+        using var client = new RecordingDisposeSocket();
+        client.Connect((IPEndPoint)listener.LocalEndPoint!);
+        using var server = listener.Accept();
+        var stream = EpollOf(client);
+        var connection = new TcpClientConnection(proxy, client);
+        typeof(TcpClientConnection).GetField("_transport", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(connection, stream);
+
+        bool tornDownDuringDispose = false;
+        client.OnDispose = () => tornDownDuringDispose = !stream.CanRead;
+
+        Task<int> pending = stream.ReadAsync(new byte[8]).AsTask();
+        await Task.Delay(50);
+        Assert.IsFalse(pending.IsCompleted, "the read must park until the peer writes.");
+
+        string? reactorThread = null;
+        Task continuation = pending.ContinueWith(
+            task =>
+            {
+                Assert.AreEqual(1, task.Result);
+                reactorThread = Thread.CurrentThread.Name;
+                var started = Stopwatch.StartNew();
+                connection.CloseGracefully();
+                Assert.IsTrue(started.Elapsed < TimeSpan.FromSeconds(1),
+                    "closing must not wait for the registration on the reactor.");
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        server.Send(new byte[] { 7 });
+        await continuation.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsNotNull(reactorThread);
+        StringAssert.StartsWith(reactorThread, "titanium-epoll-");
+        Assert.IsFalse(stream.CanRead, "the close must tear down the stream registration.");
+        Assert.IsTrue(SpinWait.SpinUntil(() => client.SafeHandle.IsClosed, TimeSpan.FromSeconds(5)),
+            "the deferred socket dispose must complete.");
+        Assert.IsTrue(tornDownDuringDispose, "the registration must be released before socket dispose.");
+        Assert.IsNotNull(client.DisposeThreadName);
+        Assert.IsFalse(client.DisposeThreadName!.StartsWith("titanium-epoll-", StringComparison.Ordinal),
+            "socket dispose must run off the reactor thread.");
+        connection.Dispose();
+        await stream.DisposeAsync();
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void TryTakeSocketClose_WalksTlsAndManagedWrappers()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using (server)
+        {
+            var stream = new LinuxEpollStream(client, ownsSocket: true);
+            using var tls = new SslStream(stream, leaveInnerStreamOpen: true);
+            Assert.IsFalse(LinuxEpollStream.TryTakeSocketClose(new MemoryStream()));
+            Assert.IsTrue(LinuxEpollStream.TryTakeSocketClose(tls));
+            Assert.IsTrue(client.SafeHandle.IsClosed);
+        }
+
+        var (managedClient, managedServer) = Pair();
+        using (managedServer)
+        {
+            var transport = new LinuxEpollStream(managedClient, ownsSocket: true);
+            using var managed = new TlsStream(transport, leaveInnerStreamOpen: true);
+            Assert.IsTrue(LinuxEpollStream.TryTakeSocketClose(managed));
+            Assert.IsTrue(managedClient.SafeHandle.IsClosed);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void LateHandoff_ClosesASocketTheDisposedStreamNeverOwned()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using (server)
+        {
+            var stream = new LinuxEpollStream(client, ownsSocket: false);
+            stream.Dispose();
+            Assert.IsFalse(client.SafeHandle.IsClosed);
+            Assert.IsTrue(stream.TryTakeSocketClose());
+            Assert.IsTrue(client.SafeHandle.IsClosed);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void TrySetLinger_IsIgnoredOnceTheStreamClaimsTheSocket()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using (server)
+        {
+            var stream = new LinuxEpollStream(client, ownsSocket: true);
+            Assert.IsTrue(stream.TrySetLinger(new LingerOption(true, 0)));
+            LingerOption? linger = client.LingerState;
+            Assert.IsNotNull(linger);
+            Assert.IsTrue(linger.Enabled);
+            Assert.AreEqual(0, linger.LingerTime);
+            stream.Dispose();
+            Assert.IsFalse(stream.TrySetLinger(new LingerOption(false, 0)));
+        }
+    }
+
+    [TestMethod]
     [Timeout(20000)]
     public async Task RapidPeerCloseReturnsEof()
     {
@@ -927,6 +1043,31 @@ public sealed class LinuxEpollStreamTests
         client.NoDelay = true;
         server.NoDelay = true;
         return (client, server);
+    }
+
+    private sealed class RecordingDisposeSocket : Socket
+    {
+        private int _recorded;
+
+        internal RecordingDisposeSocket()
+            : base(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+        }
+
+        internal string? DisposeThreadName { get; private set; }
+
+        internal Action? OnDispose { get; set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref _recorded, 1) == 0)
+            {
+                DisposeThreadName = Thread.CurrentThread.Name;
+                OnDispose?.Invoke();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private static int StableFdCount()

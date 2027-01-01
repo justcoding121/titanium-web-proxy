@@ -20,6 +20,8 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
     private LinuxEpollEngine.Registration? _registration;
     private Stream? _fallback;
     private int _mode;
+    private int _handoff;
+    private int _gaveSocket;
 
     internal LinuxEpollStream(Socket socket, bool ownsSocket)
     {
@@ -335,13 +337,27 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
 
     private void DisposeCore()
     {
-        LinuxEpollEngine.Registration? registration;
-        Stream? fallback;
+        if (!TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+                out Socket? claimedSocket))
+        {
+            return;
+        }
+
+        DisposeRegistration(registration, fallback);
+        DisposeClaimedSocket(claimedSocket);
+    }
+
+    private bool TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+        out Socket? claimedSocket)
+    {
         lock (_gate)
         {
             if (_mode == 3)
             {
-                return;
+                registration = null;
+                fallback = null;
+                claimedSocket = null;
+                return false;
             }
 
             registration = _registration;
@@ -349,18 +365,137 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
             _registration = null;
             _fallback = null;
             Volatile.Write(ref _mode, 3);
-        }
+            claimedSocket = null;
+            if ((_ownsSocket || Volatile.Read(ref _handoff) != 0) && _gaveSocket == 0)
+            {
+                _gaveSocket = 1;
+                claimedSocket = _socket;
+            }
 
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Applies the close linger only while the stream still owns the socket. Once the stream has
+    ///     claimed the socket for a deferred close it also decides the linger, so a graceful close stays
+    ///     graceful.
+    /// </summary>
+    internal bool TrySetLinger(LingerOption option)
+    {
+        lock (_gate)
+        {
+            if (_gaveSocket != 0)
+            {
+                return false;
+            }
+
+            _socket.LingerState = option;
+            return true;
+        }
+    }
+
+    private static void DisposeRegistration(LinuxEpollEngine.Registration? registration, Stream? fallback)
+    {
         registration?.Dispose();
         fallback?.Dispose();
-        if (!_ownsSocket)
+    }
+
+    /// <summary>
+    ///     Takes socket disposal away from the connection. Returns <see langword="true" /> when this stream
+    ///     closes the socket after <c>DangerousRelease</c>, so the caller must not call <see cref="Socket.Dispose" />.
+    ///     A caller that gets <see langword="false" /> closes the socket itself.
+    /// </summary>
+    internal bool TryTakeSocketClose()
+    {
+        Volatile.Write(ref _handoff, 1);
+        if (TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback,
+                out Socket? claimedSocket))
+        {
+            DisposeRegistration(registration, fallback);
+            DisposeClaimedSocket(claimedSocket);
+            return true;
+        }
+
+        DisposeClaimedSocket(ClaimSocket());
+        return true;
+    }
+
+    /// <summary>
+    ///     Walks a transport, including a TLS stream wrapped around it. Returns <see langword="false" /> when
+    ///     no epoll stream holds the socket, so the caller closes it immediately.
+    /// </summary>
+    internal static bool TryTakeSocketClose(Stream? stream)
+    {
+        return FindOwner(stream)?.TryTakeSocketClose() ?? false;
+    }
+
+    /// <summary>
+    ///     Walks a transport, including a TLS stream wrapped around it, to the epoll stream that owns the
+    ///     socket. Returns <see langword="null" /> when no epoll stream holds the socket.
+    /// </summary>
+    internal static LinuxEpollStream? FindOwner(Stream? stream)
+    {
+        for (int depth = 0; depth < 4 && stream != null; depth++)
+        {
+            if (stream is LinuxEpollStream epoll)
+            {
+                return epoll;
+            }
+
+            Stream? inner = LinuxIoUringStream.UnwrapTransport(stream);
+            if (inner == null)
+            {
+                return null;
+            }
+
+            stream = inner;
+        }
+
+        return null;
+    }
+
+    private Socket? ClaimSocket()
+    {
+        lock (_gate)
+        {
+            if (_gaveSocket != 0)
+            {
+                return null;
+            }
+
+            _gaveSocket = 1;
+            return _socket;
+        }
+    }
+
+    private static void DisposeClaimedSocket(Socket? socket)
+    {
+        if (socket == null)
         {
             return;
         }
 
+        // Socket.Dispose spins in CloseAsIs while any SafeHandle reference remains, and a close from
+        // an inline epoll continuation would otherwise run on the shard thread. The registration is
+        // torn down before this call; the socket close itself is deferred off the reactor.
+        if (LinuxEpollEngine.ReactorResume.OnReactor)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => CloseSocket((Socket)state!),
+                socket,
+                preferLocal: false);
+            return;
+        }
+
+        CloseSocket(socket);
+    }
+
+    private static void CloseSocket(Socket socket)
+    {
         try
         {
-            _socket.Dispose();
+            socket.Dispose();
         }
         catch (ObjectDisposedException)
         {

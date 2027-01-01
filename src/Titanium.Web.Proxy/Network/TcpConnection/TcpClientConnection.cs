@@ -210,9 +210,20 @@ internal class TcpClientConnection : IDisposable
         if (SocketOwnershipTransferred) return;
         try
         {
-            // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
-            // pay setsockopt; omitting linger falls back to graceful FIN / TIME_WAIT.
-            tcpClientSocket.LingerState = new LingerOption(true, lingerSeconds);
+            var epoll = LinuxEpollStream.FindOwner(_transport);
+            if (epoll != null)
+            {
+                if (!epoll.TrySetLinger(new LingerOption(true, lingerSeconds)))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
+                // pay setsockopt; omitting linger falls back to graceful FIN / TIME_WAIT.
+                tcpClientSocket.LingerState = new LingerOption(true, lingerSeconds);
+            }
         }
         catch (ObjectDisposedException)
         {
@@ -226,6 +237,11 @@ internal class TcpClientConnection : IDisposable
         // An io_uring registration still holds DangerousAddRef until -ECANCELED. Socket.Close
         // would spin in CloseAsIs until that ref drops. The stream closes after DangerousRelease.
         if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+        {
+            return;
+        }
+
+        if (LinuxEpollStream.TryTakeSocketClose(_transport))
         {
             return;
         }
@@ -271,7 +287,19 @@ internal class TcpClientConnection : IDisposable
         if (SocketOwnershipTransferred) return;
         try
         {
-            tcpClientSocket.LingerState = new LingerOption(false, 0);
+            var epoll = LinuxEpollStream.FindOwner(_transport);
+            if (epoll != null)
+            {
+                if (!epoll.TrySetLinger(new LingerOption(false, 0)))
+                {
+                    return;
+                }
+            }
+            else
+            {
+                tcpClientSocket.LingerState = new LingerOption(false, 0);
+            }
+
             try
             {
                 tcpClientSocket.Shutdown(SocketShutdown.Both);
@@ -282,6 +310,11 @@ internal class TcpClientConnection : IDisposable
             }
 
             if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+            {
+                return;
+            }
+
+            if (LinuxEpollStream.TryTakeSocketClose(_transport))
             {
                 return;
             }

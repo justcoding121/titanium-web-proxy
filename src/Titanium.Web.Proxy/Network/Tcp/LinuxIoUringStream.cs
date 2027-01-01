@@ -460,7 +460,7 @@ internal sealed class LinuxIoUringStream : Stream, ISyscallTransport, IPendingBy
         return false;
     }
 
-    private static Stream? UnwrapTransport(Stream stream)
+    internal static Stream? UnwrapTransport(Stream stream)
     {
         if (stream is AuthenticatedStream)
         {
