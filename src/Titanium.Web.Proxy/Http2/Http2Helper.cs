@@ -474,10 +474,13 @@ namespace Titanium.Web.Proxy.Http2
         ///     Reset it with INTERNAL_ERROR so the client observes an explicit failure instead of hanging.
         /// </summary>
         private static void ResetStartedOriginLegStreams(Http2OriginRelayPool.OriginLeg leg,
-            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream, int lastStreamId)
+            Http2ConnectionState connectionState, Action<int> removeAndFinalizeStream, int lastStreamId,
+            int goAwayErrorCode)
         {
             if (connectionState.OriginRelayPool is not { } pool)
                 return;
+
+            var errorGoAway = goAwayErrorCode != (int)Http2ErrorCode.NoError;
 
             foreach (var kvp in leg.OriginToClient)
             {
@@ -489,8 +492,14 @@ namespace Titanium.Web.Proxy.Http2
                     !ReferenceEquals(assignment.Leg, leg))
                     continue;
 
-                if (!connectionState.Streams.TryGetValue(clientStreamId, out var streamState) ||
-                    !streamState.ResponseHeadersForwarded)
+                if (!connectionState.Streams.TryGetValue(clientStreamId, out var streamState))
+                    continue;
+
+                // A graceful GOAWAY (NO_ERROR) can still complete streams at or below last-stream-id.
+                // An error GOAWAY is tearing the leg down: a stream that has not forwarded response
+                // headers yet will never be answered, so reset it now instead of waiting for the leg
+                // to close and racing the connection teardown.
+                if (!errorGoAway && !streamState.ResponseHeadersForwarded)
                     continue;
 
                 EnqueueClientReset(connectionState, clientStreamId, Http2ErrorCode.InternalError);
