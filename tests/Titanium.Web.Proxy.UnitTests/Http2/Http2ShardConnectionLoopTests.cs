@@ -240,6 +240,111 @@ public sealed class Http2ShardConnectionLoopTests
         }
     }
 
+    [TestMethod]
+    public void SendFromNonShardThreadAfterStopDoesNotHang()
+    {
+        using var transport = new FakeTransport();
+        SynchronizationContext? shardContext = null;
+        using var captured = new ManualResetEventSlim(false);
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        try
+        {
+            loop.Post(() =>
+            {
+                shardContext = SynchronizationContext.Current;
+                captured.Set();
+            });
+            Assert.IsTrue(captured.Wait(TimeSpan.FromSeconds(5)), "shard did not expose its context");
+            Assert.IsNotNull(shardContext);
+            Assert.IsTrue(loop.Stop(TimeSpan.FromSeconds(5)));
+
+            var executed = 0;
+            var canceled = 0;
+            var task = Task.Run(() =>
+            {
+                try
+                {
+                    shardContext.Send(_ => Interlocked.Increment(ref executed), null);
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Exchange(ref canceled, 1);
+                }
+            });
+
+            Assert.IsTrue(task.Wait(TimeSpan.FromSeconds(5)), "Send after stop hung");
+            Assert.AreEqual(1, Volatile.Read(ref canceled));
+            Assert.AreEqual(0, Volatile.Read(ref executed));
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void RunOnShardAfterStopCancels()
+    {
+        using var transport = new FakeTransport();
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        try
+        {
+            Assert.IsTrue(loop.Stop(TimeSpan.FromSeconds(5)));
+
+            var ran = 0;
+            var work = loop.RunOnShard(() =>
+            {
+                Interlocked.Increment(ref ran);
+                return Task.CompletedTask;
+            });
+
+            var completed = Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult();
+            Assert.AreSame(work, completed, "RunOnShard after stop hung");
+            Assert.IsTrue(work.IsCanceled);
+            Assert.AreEqual(0, Volatile.Read(ref ran));
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public void StopCancelsQueuedRunOnShardWork()
+    {
+        using var transport = new BlockingTransport();
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        try
+        {
+            Assert.IsTrue(transport.EnteredWait.Wait(TimeSpan.FromSeconds(5)), "shard did not park");
+
+            var ran = 0;
+            var work = loop.RunOnShard(() =>
+            {
+                Interlocked.Increment(ref ran);
+                return Task.CompletedTask;
+            });
+
+            loop.Stop(TimeSpan.FromMilliseconds(10));
+
+            var completed = Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(5))).GetAwaiter().GetResult();
+            Assert.AreSame(work, completed, "queued RunOnShard was not canceled on stop");
+            Assert.IsTrue(work.IsCanceled);
+            Assert.AreEqual(0, Volatile.Read(ref ran));
+        }
+        finally
+        {
+            transport.Release.Set();
+            loop.Dispose();
+        }
+    }
+
     private static byte[] Frame(Http2FrameType type, byte flags, int streamId, int payloadLength)
     {
         var frame = new byte[9 + payloadLength];

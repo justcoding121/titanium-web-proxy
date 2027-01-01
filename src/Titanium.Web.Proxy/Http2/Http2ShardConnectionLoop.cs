@@ -88,7 +88,9 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
 
     private readonly IHttp2ShardTransport transport;
     private readonly Http2ShardLoopHooks hooks;
-    private readonly ConcurrentQueue<Action> posted = new();
+    private readonly ConcurrentQueue<PostedWork> posted = new();
+    private readonly object postedGate = new();
+    private readonly ConcurrentDictionary<TaskCompletionSource<object?>, byte> pendingRuns = new();
     private readonly ConcurrentQueue<WriteBatch> writes = new();
     private readonly AutoResetEvent threadWake = new(false);
     private readonly object cleanupGate = new();
@@ -169,60 +171,83 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     internal void Post(Action action)
     {
         ArgumentNullException.ThrowIfNull(action);
-        if (Volatile.Read(ref stopping) != 0)
-            return;
+        TryPost(new PostedWork(action, null));
+    }
 
-        posted.Enqueue(action);
+    private bool TryPost(PostedWork work)
+    {
+        lock (postedGate)
+        {
+            if (Volatile.Read(ref stopping) != 0)
+                return false;
+
+            posted.Enqueue(work);
+        }
+
         WakeShard();
+        return true;
     }
 
     /// <summary>
     ///     Starts an asynchronous operation whose awaits are captured on the shard's own
-    ///     <see cref="SynchronizationContext" />. Every continuation therefore runs on the shard loop
-    ///     thread instead of returning to the thread pool, so connection-level HPACK decode, stream
-    ///     state and flow-control work stay pinned to the shard.
+    ///     <see cref="SynchronizationContext" />. Continuations are posted back to the shard loop
+    ///     thread instead of the thread pool. The returned task completes when the work completes or
+    ///     faults, and is canceled if the shard stops or is disposed before the work finishes.
     /// </summary>
     internal Task RunOnShard(Func<Task> work)
     {
         ArgumentNullException.ThrowIfNull(work);
         var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Volatile.Read(ref stopping) != 0)
+        pendingRuns[tcs] = 0;
+
+        var accepted = TryPost(new PostedWork(
+            () =>
+            {
+                try
+                {
+                    var task = work();
+                    if (task.IsCompleted)
+                    {
+                        CompleteFrom(task, tcs);
+                    }
+                    else
+                    {
+                        task.ContinueWith(
+                            static (completed, state) =>
+                            {
+                                var (loop, tcs) = ((Http2ShardConnectionLoop, TaskCompletionSource<object?>))state!;
+                                loop.CompleteFrom(completed, tcs);
+                            },
+                            (this, tcs),
+                            CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    pendingRuns.TryRemove(tcs, out _);
+                    tcs.TrySetException(ex);
+                }
+            },
+            () =>
+            {
+                pendingRuns.TryRemove(tcs, out _);
+                tcs.TrySetCanceled();
+            }));
+
+        if (!accepted)
         {
+            pendingRuns.TryRemove(tcs, out _);
             tcs.TrySetCanceled();
-            return tcs.Task;
         }
 
-        posted.Enqueue(() =>
-        {
-            try
-            {
-                var task = work();
-                if (task.IsCompleted)
-                {
-                    CompleteFrom(task, tcs);
-                }
-                else
-                {
-                    task.ContinueWith(
-                        static (completed, state) =>
-                            CompleteFrom(completed, (TaskCompletionSource<object?>)state!),
-                        tcs,
-                        CancellationToken.None,
-                        TaskContinuationOptions.ExecuteSynchronously,
-                        TaskScheduler.Default);
-                }
-            }
-            catch (Exception ex)
-            {
-                tcs.TrySetException(ex);
-            }
-        });
-        WakeShard();
         return tcs.Task;
     }
 
-    private static void CompleteFrom(Task task, TaskCompletionSource<object?> tcs)
+    private void CompleteFrom(Task task, TaskCompletionSource<object?> tcs)
     {
+        pendingRuns.TryRemove(tcs, out _);
         if (task.IsFaulted)
         {
             tcs.TrySetException(task.Exception!.InnerExceptions);
@@ -257,11 +282,46 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     internal bool Stop(TimeSpan joinTimeout)
     {
         Interlocked.Exchange(ref stopping, 1);
+        AbandonPostedWork();
+        CancelPendingRuns();
         WakeShard();
         if (thread.IsAlive && thread.ManagedThreadId != Environment.CurrentManagedThreadId)
             thread.Join(joinTimeout);
 
         return !thread.IsAlive;
+    }
+
+    private void AbandonPostedWork()
+    {
+        while (true)
+        {
+            PostedWork? work = null;
+            lock (postedGate)
+            {
+                if (posted.TryDequeue(out var item))
+                    work = item;
+            }
+
+            if (work == null)
+                return;
+
+            try
+            {
+                work.OnAbandoned?.Invoke();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void CancelPendingRuns()
+    {
+        foreach (var tcs in pendingRuns.Keys)
+        {
+            pendingRuns.TryRemove(tcs, out _);
+            tcs.TrySetCanceled();
+        }
     }
 
     private void WakeShard()
@@ -319,6 +379,8 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
                 // Closing observer failures must not take down the shard thread silently.
             }
 
+            AbandonPostedWork();
+            CancelPendingRuns();
             Volatile.Write(ref threadExited, 1);
             TryCleanup();
         }
@@ -326,16 +388,26 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
 
     private void DrainPosted()
     {
-        while (posted.TryDequeue(out var action))
+        while (true)
         {
+            PostedWork? work = null;
+            lock (postedGate)
+            {
+                if (Volatile.Read(ref stopping) != 0 || !posted.TryDequeue(out var item))
+                    return;
+                work = item;
+            }
+
             try
             {
-                action();
+                work.Run();
             }
             catch (Exception ex)
             {
                 hooks.OnClosed?.Invoke(ex);
                 Interlocked.Exchange(ref stopping, 1);
+                AbandonPostedWork();
+                CancelPendingRuns();
                 return;
             }
         }
@@ -513,6 +585,19 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         }
     }
 
+    private sealed class PostedWork
+    {
+        internal PostedWork(Action run, Action? onAbandoned)
+        {
+            Run = run;
+            OnAbandoned = onAbandoned;
+        }
+
+        internal Action Run { get; }
+
+        internal Action? OnAbandoned { get; }
+    }
+
     private readonly struct WriteBatch
     {
         internal WriteBatch(byte[] buffer, int length)
@@ -550,21 +635,31 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
 
             using var done = new ManualResetEventSlim(false);
             Exception? error = null;
-            loop.Post(() =>
-            {
-                try
+            var accepted = loop.TryPost(new PostedWork(
+                () =>
                 {
-                    d(state);
-                }
-                catch (Exception ex)
+                    try
+                    {
+                        d(state);
+                    }
+                    catch (Exception ex)
+                    {
+                        error = ex;
+                    }
+                    finally
+                    {
+                        done.Set();
+                    }
+                },
+                () =>
                 {
-                    error = ex;
-                }
-                finally
-                {
+                    error = new OperationCanceledException("The HTTP/2 shard loop has stopped.");
                     done.Set();
-                }
-            });
+                }));
+
+            if (!accepted)
+                throw new OperationCanceledException("The HTTP/2 shard loop has stopped.");
+
             done.Wait();
             if (error != null)
                 throw error;
