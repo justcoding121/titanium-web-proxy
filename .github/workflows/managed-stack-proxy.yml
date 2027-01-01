@@ -62,7 +62,7 @@ jobs:
               ELAPSED=$((NOW - START))
               if [ "$SIZE" = "$LAST_SIZE" ]; then STALE=$((STALE + 1)); else STALE=0; fi
               LAST_SIZE=$SIZE
-              if [ "$DUMPED" = "0" ] && { grep -Eq 'Failed .*\[([3-9][0-9]|[1-9][0-9]{2,}) (s|m)\]' "$LOG" || { [ "$ELAPSED" -ge 25 ] && [ "$STALE" -ge 3 ]; }; }; then
+              if [ "$DUMPED" = "0" ] && [ "$ELAPSED" -ge 50 ] && [ "$STALE" -ge 2 ]; then
                 OUT="$DUMPDIR/stacks-iter-$iter-$(date -u +%s).txt"
                 echo "=== dump at $(date -u +%FT%TZ) elapsed=${ELAPSED}s ===" >> "$OUT"
                 ps -eo pid=,args= >> "$OUT" 2>&1 || true
