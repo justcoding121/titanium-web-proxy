@@ -302,7 +302,7 @@ internal sealed class H1InlineReactor
     }
 
     /// <summary>One <c>epoll</c> shard: its listener, its wake eventfd, and the connections it serves.</summary>
-    internal sealed class Shard
+    internal sealed class Shard : IH1InlineHandshakeSink
     {
         private readonly Dictionary<int, H1InlineConnection> _connections = new(256);
         private readonly Dictionary<int, H1InlineHandshakeConnection> _handshakes = new(256);
@@ -774,21 +774,21 @@ internal sealed class H1InlineReactor
             }
         }
 
-        internal void HandshakeCompleted(int client, H1InlineTlsHandoff handoff)
+        public void HandshakeCompleted(int client, H1InlineTlsHandoff handoff)
         {
             _handshakes.Remove(client);
             if (!_reactor._endpoint.LaneStillApplies())
             {
-                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
                     H1InlineHandoffReason.RequiresRewrite);
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 return;
             }
 
             StartConnection(client, handoff);
         }
 
-        internal void HandshakeClosed(int client, H1InlineHandshakeConnection connection)
+        public void HandshakeClosed(int client, H1InlineHandshakeConnection connection)
         {
             if (_handshakes.TryGetValue(client, out var existing) && ReferenceEquals(existing, connection))
             {
@@ -997,9 +997,9 @@ internal sealed class H1InlineReactor
         {
             if (handoff is not null && handoff.Ciphertext.Length > H1InlineConnection.ReadBufferBytes)
             {
-                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 _reactor.Server.QueueInlineTlsHandOff(_reactor._endpoint.EndPoint, client, handoff,
                     H1InlineHandoffReason.BodyTooLarge);
+                ProxyServer.TransferInlineAdmissionToSessionPath(_reactor.Server);
                 return;
             }
 

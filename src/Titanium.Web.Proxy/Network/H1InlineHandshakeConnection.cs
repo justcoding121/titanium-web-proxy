@@ -7,6 +7,17 @@ using Titanium.Tls;
 namespace Titanium.Web.Proxy.Network;
 
 /// <summary>
+///     Receives a finished or closed client TLS handshake from <see cref="H1InlineHandshakeConnection" />. The shard
+///     implements this so the handshake state machine does not depend on the Linux reactor type.
+/// </summary>
+internal interface IH1InlineHandshakeSink
+{
+    void HandshakeCompleted(int client, H1InlineTlsHandoff handoff);
+
+    void HandshakeClosed(int client, H1InlineHandshakeConnection connection);
+}
+
+/// <summary>
 ///     One accepted client socket owned by a shard while the server TLS handshake runs on the shard loop. Reads and
 ///     writes go through the same non-blocking kernel the relay uses, so the handshake costs no thread-pool hop. Once
 ///     the handshake completes the descriptor and detached traffic keys are handed to <see cref="H1InlineConnection" />.
@@ -16,7 +27,7 @@ internal sealed class H1InlineHandshakeConnection
     private readonly IH1InlineKernel _kernel;
     private readonly ProxyServer _server;
     private readonly H1InlineRelayTarget _target;
-    private readonly H1InlineReactor.Shard _shard;
+    private readonly IH1InlineHandshakeSink _shard;
     private readonly byte[] _input;
     private byte[] _output;
     private TlsServerHandshake? _handshake;
@@ -33,7 +44,7 @@ internal sealed class H1InlineHandshakeConnection
     private bool _released;
 
     internal H1InlineHandshakeConnection(IH1InlineKernel kernel, ProxyServer server, H1InlineRelayTarget target,
-        H1InlineReactor.Shard shard, int client, TlsServerHandshake handshake)
+        IH1InlineHandshakeSink shard, int client, TlsServerHandshake handshake)
     {
         _kernel = kernel;
         _server = server;
@@ -294,10 +305,26 @@ internal sealed class H1InlineHandshakeConnection
         _completed = true;
         int client = _client;
         _client = -1;
-        ReleaseResources();
-        // The descriptor leaves the handshake's epoll registration before the relay registers it again.
-        _kernel.Release(client);
-        _shard.HandshakeCompleted(client, handoff);
+        bool handedOff = false;
+        try
+        {
+            ReleaseResources();
+            // The descriptor leaves the handshake's epoll registration before the relay registers it again.
+            _kernel.Release(client);
+            _shard.HandshakeCompleted(client, handoff);
+            handedOff = true;
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                // The handoff did not take ownership of the descriptor or the admission slot, so nothing else can
+                // release them: a throw from the handoff must not leak the inline slot.
+                handoff.DisposeKeys();
+                _kernel.Close(client);
+                _server.ReleaseInlineClient(_target.EndPoint);
+            }
+        }
     }
 
     internal void Close()
