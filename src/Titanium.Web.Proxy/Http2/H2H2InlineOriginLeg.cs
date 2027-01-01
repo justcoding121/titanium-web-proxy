@@ -542,7 +542,7 @@ internal sealed class H2H2InlineOriginLeg : IH2H1InlineOriginLeg
             return;
 
         var builder = new StringBuilder();
-        builder.Append("HTTP/1.1 ").Append(responseStatus).Append(' ').AppendLine(ReasonPhrase(responseStatus));
+        builder.Append("HTTP/1.1 ").Append(responseStatus).Append(' ').Append(ReasonPhrase(responseStatus)).Append("\r\n");
         var hasContentType = false;
         foreach (var (name, value) in responseHeaders)
         {
