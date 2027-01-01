@@ -400,7 +400,6 @@ internal sealed class H1InlineReactor
             return true;
         }
 
-<<<<<<< HEAD
         /// <summary>Queues an accepted client socket whose server TLS handshake runs on this shard.</summary>
         internal bool OfferHandshake(int client)
         {
@@ -414,10 +413,8 @@ internal sealed class H1InlineReactor
             return true;
         }
 
-        /// <summary>Queues an origin-TLS handoff produced off the shard thread and wakes the shard to attach it.</summary>
-=======
         /// <summary>Queues an origin-TLS handoff for this shard to attach and wakes it; the origin connect and handshake run non-blockingly on the shard.</summary>
->>>>>>> origin/perf/shard-origin-tls-inline
+        /// <summary>Queues an origin-TLS handoff for this shard to attach and wakes it; the origin connect and handshake run non-blockingly on the shard.</summary>
         public bool OfferOriginTls(H1InlineConnection connection, int originFd, H1InlineOriginTlsHandoff? handoff)
         {
             if (_wake < 0)

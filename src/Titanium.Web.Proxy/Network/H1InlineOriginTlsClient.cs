@@ -312,7 +312,7 @@ internal sealed class H1InlineOriginTlsClient : IDisposable
     private readonly TcpClientConnection? _sessionClient;
     private bool _disposed;
 
-    private H1InlineOriginTlsClient(ProxyServer server, string host, TransparentBaseProxyEndPoint endpoint)
+    private H1InlineOriginTlsClient(ProxyServer server, string host, TransparentBaseProxyEndPoint endpoint, bool http2)
     {
         _stream = new TlsStream(_transport, leaveInnerStreamOpen: true, server.ManagedTlsOptions());
         if (server.HasServerCertificateValidationCallback || server.HasClientCertificateSelectionCallback)
@@ -330,7 +330,7 @@ internal sealed class H1InlineOriginTlsClient : IDisposable
             : server.SupportedSslProtocols;
         var options = new SslClientAuthenticationOptions
         {
-            ApplicationProtocols = SslExtensions.Http11ProtocolAsList,
+            ApplicationProtocols = http2 ? SslExtensions.Http2ProtocolAsList : SslExtensions.Http11ProtocolAsList,
             TargetHost = UpstreamTlsMaterial.For(session?.UpstreamHttpClient)?.ServerName ?? host,
             ClientCertificates = null,
             EnabledSslProtocols = ClusterSslProtocols(session, protocols),
@@ -344,11 +344,11 @@ internal sealed class H1InlineOriginTlsClient : IDisposable
     }
 
     internal static H1InlineOriginTlsClient? TryCreate(ProxyServer server, string host,
-        TransparentBaseProxyEndPoint endpoint)
+        TransparentBaseProxyEndPoint endpoint, bool http2 = false)
     {
         try
         {
-            return new H1InlineOriginTlsClient(server, host, endpoint);
+            return new H1InlineOriginTlsClient(server, host, endpoint, http2);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

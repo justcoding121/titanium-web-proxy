@@ -19,7 +19,7 @@ internal sealed class H2H1InlineReactor
     private int stop;
 
     private H2H1InlineReactor(ProxyServer server, H1InlineEndpoint endpoint, IPAddress originAddress, int originPort,
-        int shardCount, string? originHost, bool originTls)
+        int shardCount, string? originHost, bool originTls, bool originHttp2)
     {
         this.endpoint = endpoint;
         var address = new byte[H1InlineNative.SockAddrInBytes];
@@ -27,7 +27,7 @@ internal sealed class H2H1InlineReactor
         shards = new Shard[shardCount];
         for (var i = 0; i < shardCount; i++)
         {
-            shards[i] = new Shard(this, server, endpoint, address, i, originHost, originPort, originTls);
+            shards[i] = new Shard(this, server, endpoint, address, i, originHost, originPort, originTls, originHttp2);
         }
     }
 
@@ -36,7 +36,7 @@ internal sealed class H2H1InlineReactor
     internal int ShardCount => shards.Length;
 
     internal static H2H1InlineReactor? TryStart(ProxyServer server, H1InlineEndpoint endpoint,
-        IPAddress originAddress, int originPort, int shardCount, string? originHost = null, bool originTls = false)
+        IPAddress originAddress, int originPort, int shardCount, string? originHost = null, bool originTls = false, bool originHttp2 = false)
     {
         if (!OperatingSystem.IsLinux() || shardCount <= 0)
         {
@@ -44,7 +44,7 @@ internal sealed class H2H1InlineReactor
         }
 
         var reactor = new H2H1InlineReactor(server, endpoint, originAddress, originPort, shardCount, originHost,
-            originTls);
+            originTls, originHttp2);
         for (var i = 0; i < reactor.shards.Length; i++)
         {
             if (!reactor.shards[i].TryCreate())
@@ -127,7 +127,7 @@ internal sealed class H2H1InlineReactor
         private int disposed;
 
         internal Shard(H2H1InlineReactor reactor, ProxyServer server, H1InlineEndpoint endpoint,
-            byte[] originAddress, int index, string? originHost, int originPort, bool originTls)
+            byte[] originAddress, int index, string? originHost, int originPort, bool originTls, bool originHttp2)
         {
             this.reactor = reactor;
             Server = server;
@@ -137,13 +137,26 @@ internal sealed class H2H1InlineReactor
                 ? new ProxyServerOriginTlsDialer(server, endpoint.EndPoint,
                     originHost ?? endpoint.EndPoint.ForwardHost ?? string.Empty, originPort)
                 : null;
-            shard = new H2H1InlineShard(
-                ops,
-                originAddress,
-                connectTimeoutMilliseconds: H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(server.ConnectTimeOutSeconds),
-                onConnectionClosed: () => server.ReleaseInlineClient(endpoint.EndPoint),
-                originTls: originTls,
-                originTlsDialer: dialer);
+            var hostText = originHost ?? endpoint.EndPoint.ForwardHost ?? string.Empty;
+            if (originHttp2)
+            {
+                shard = new H2H1InlineShard(
+                    ops,
+                    originAddress,
+                    connectTimeoutMilliseconds: H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(server.ConnectTimeOutSeconds),
+                    onConnectionClosed: () => server.ReleaseInlineClient(endpoint.EndPoint),
+                    originLegFactory: descriptor => new H2H2InlineOriginLeg(descriptor, ops, server, hostText, endpoint.EndPoint));
+            }
+            else
+            {
+                shard = new H2H1InlineShard(
+                    ops,
+                    originAddress,
+                    connectTimeoutMilliseconds: H1InlineEndpoint.ResolveConnectTimeoutMilliseconds(server.ConnectTimeOutSeconds),
+                    onConnectionClosed: () => server.ReleaseInlineClient(endpoint.EndPoint),
+                    originTls: originTls,
+                    originTlsDialer: dialer);
+            }
         }
 
         internal ProxyServer Server { get; }

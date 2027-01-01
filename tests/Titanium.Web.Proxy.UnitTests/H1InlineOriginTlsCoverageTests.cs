@@ -2952,13 +2952,10 @@ public class H1InlineOriginTlsCoverageTests
         internal bool FailRegisterReadForOrigin;
         internal bool FailRegisterReadForAny;
         internal bool OfferOriginTlsResult = true;
-<<<<<<< HEAD
         internal bool ThrowOnNextOffer;
         internal int ThrownOfferDescriptor = -1;
         internal H1InlineOriginTlsHandoff? ThrownOfferHandoff;
-=======
         internal bool WriteInterestIsOneShotValue;
->>>>>>> origin/perf/shard-origin-tls-inline
         internal readonly TaskCompletionSource<(int Origin, H1InlineOriginTlsHandoff? Handoff)> OriginOffer =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 

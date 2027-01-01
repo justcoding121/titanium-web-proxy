@@ -157,7 +157,9 @@ public partial class ProxyServer
             return Network.H1InlineEndpoint.IsEligible(this, endPoint, out _, out _, out _, out _);
         }
 
-        if (!allowHttpProtocolTranslation || upstreamProtocol != UpstreamHttpProtocol.Http11)
+        var nativeH2 = !allowHttpProtocolTranslation
+            && upstreamProtocol is UpstreamHttpProtocol.Auto or UpstreamHttpProtocol.Http2;
+        if (!nativeH2 && (!allowHttpProtocolTranslation || upstreamProtocol != UpstreamHttpProtocol.Http11))
         {
             return false;
         }
@@ -399,7 +401,8 @@ public partial class ProxyServer
         {
             // The origin-TLS HTTP/2 lane keeps HTTP/1 connections on the session path because its
             // BeforeSslAuthenticate callback owns the resolved upstream policy; only the H2 shard starts.
-            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: true);
+            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: true,
+                originHttp2: IsNativeH2OriginTlsLane(endPoint));
             return false;
         }
 
@@ -414,7 +417,7 @@ public partial class ProxyServer
                 StoreReactor(inlineReactors, endPoint, handoffReactor, static reactor => reactor.Stop());
             }
 
-            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: false);
+            TryStartInlineH2Reactor(endPoint, endpoint, host, port, originTls: false, originHttp2: false);
             return false;
         }
 
@@ -499,7 +502,7 @@ public partial class ProxyServer
 
             var endpoint = new Network.H1InlineEndpoint(this, endPoint,
                 System.Net.IPAddress.Parse(host), port, lane, originTls);
-            StartInlineH2Reactor(endPoint, endpoint, host, port, originTls);
+            StartInlineH2Reactor(endPoint, endpoint, host, port, originTls, originHttp2: false);
             return inlineH2Reactors.ContainsKey(endPoint);
         }
     }
@@ -528,6 +531,7 @@ public partial class ProxyServer
 
         var transparentProxy = transparent as TransparentProxyEndPoint;
         return transparent.HasBeforeSslAuthenticateHandlers
+            || IsNativeH2OriginTlsLane(endPoint)
             || (transparentProxy is not null
                 && transparentProxy.UpstreamHttpProtocol == UpstreamHttpProtocol.Http11
                 && transparentProxy.AllowHttpProtocolTranslation);
@@ -538,19 +542,24 @@ public partial class ProxyServer
     ///     lane is an eligible <c>h2tls → h1c</c> or <c>h2tls → h1tls</c> relay. Other platforms and the default-off
     ///     flag keep the session path.
     /// </summary>
+    private static bool IsNativeH2OriginTlsLane(ProxyEndPoint endPoint) =>
+        endPoint is TransparentProxyEndPoint native
+        && !native.AllowHttpProtocolTranslation
+        && native.UpstreamHttpProtocol is UpstreamHttpProtocol.Auto or UpstreamHttpProtocol.Http2;
+
     private void TryStartInlineH2Reactor(ProxyEndPoint endPoint, Network.H1InlineEndpoint endpoint, string host,
-        int port, bool originTls)
+        int port, bool originTls, bool originHttp2 = false)
     {
         if (!OperatingSystem.IsLinux() || !InlineH2AdmissionEnabled)
         {
             return;
         }
 
-        StartInlineH2Reactor(endPoint, endpoint, host, port, originTls);
+        StartInlineH2Reactor(endPoint, endpoint, host, port, originTls, originHttp2);
     }
 
     private void StartInlineH2Reactor(ProxyEndPoint endPoint, Network.H1InlineEndpoint endpoint, string host,
-        int port, bool originTls)
+        int port, bool originTls, bool originHttp2)
     {
         if (!OperatingSystem.IsLinux()
             || endPoint is not TransparentBaseProxyEndPoint transparent
@@ -579,7 +588,8 @@ public partial class ProxyServer
         }
 
         var h2Reactor = Http2.H2H1InlineReactor.TryStart(this, endpoint, originAddress, port,
-            Network.H1InlineReactor.RecommendedShardCount(), originHost: host, originTls: originTls);
+            Network.H1InlineReactor.RecommendedShardCount(), originHost: host, originTls: originTls,
+            originHttp2: originHttp2);
         if (h2Reactor is not null)
         {
             StoreReactor(inlineH2Reactors, endPoint, h2Reactor, static reactor => reactor.Stop());
