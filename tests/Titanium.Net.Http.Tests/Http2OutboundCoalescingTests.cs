@@ -50,7 +50,7 @@ public sealed class Http2OutboundCoalescingTests
 
     [TestMethod]
     [Timeout(30000)]
-    public async Task Http2OutboundSplitsBatchesAt16384Bytes()
+    public async Task Http2OutboundCoalescesPendingFramesIntoSingleWrite()
     {
         RecordingDuplexStream stream = new();
         using Http2Connection connection = new(stream, static () => { });
@@ -61,20 +61,58 @@ public sealed class Http2OutboundCoalescingTests
             payload[i] = (byte)(i & 0xFF);
         }
 
+        stream.BlockNextWrite();
+        await connection.WriteFrameAsync(PingFrame, 0, 0, new byte[8], cancel.Token);
+        await stream.WriteEntered.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+
         await connection.WriteFrameAsync(DataFrame, 0, 1, payload, cancel.Token);
-        await stream.WaitForFlushCountAsync(2, cancel.Token);
+        await connection.WriteFrameAsync(DataFrame, 0, 3, payload, cancel.Token);
+
+        stream.ReleaseBlockedWrite();
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
 
         byte[][] writes = stream.Writes;
         Assert.AreEqual(2, writes.Length);
-        Assert.AreEqual(16384, writes[0].Length);
-        Assert.AreEqual(9, writes[1].Length);
-        foreach (byte[] write in writes)
-        {
-            Assert.IsTrue(write.Length <= 16384);
-        }
+        Assert.AreEqual(17, writes[0].Length);
+        Assert.AreEqual(32786, writes[1].Length);
+        Assert.AreEqual(1, stream.FlushCount);
+        CollectionAssert.AreEqual(
+            Concat(
+                Frame(DataFrame, 0, 1, payload),
+                Frame(DataFrame, 0, 3, payload)),
+            writes[1]);
+    }
 
-        CollectionAssert.AreEqual(Frame(DataFrame, 0, 1, payload), Concat(writes[0], writes[1]));
-        Assert.AreEqual(2, stream.FlushCount);
+    [TestMethod]
+    [Timeout(30000)]
+    public async Task Http2OutboundPendingFramesCompleteAfterBlockedWrite()
+    {
+        RecordingDuplexStream stream = new();
+        using Http2Connection connection = new(stream, static () => { });
+        using CancellationTokenSource cancel = new(TimeSpan.FromSeconds(10));
+        byte[] first = [1, 2, 3, 4];
+        byte[] second = [5, 6, 7, 8, 9];
+        byte[] third = [10, 11, 12];
+
+        stream.BlockNextWrite();
+        await connection.WriteFrameAsync(HeadersFrame, EndHeadersFlag, 1, first, cancel.Token);
+        await stream.WriteEntered.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+
+        await connection.WriteFrameAsync(WindowUpdateFrame, 0, 1, second, cancel.Token);
+        Task thirdWrite = connection.WriteFrameAsync(PingFrame, 0, 0, third, cancel.Token);
+        stream.ReleaseBlockedWrite();
+        await thirdWrite.WaitAsync(TimeSpan.FromSeconds(5), cancel.Token);
+        await stream.WaitForFlushCountAsync(1, cancel.Token);
+
+        byte[][] writes = stream.Writes;
+        Assert.AreEqual(2, writes.Length);
+        CollectionAssert.AreEqual(Frame(HeadersFrame, EndHeadersFlag, 1, first), writes[0]);
+        CollectionAssert.AreEqual(
+            Concat(
+                Frame(WindowUpdateFrame, 0, 1, second),
+                Frame(PingFrame, 0, 0, third)),
+            writes[1]);
+        Assert.AreEqual(1, stream.FlushCount);
     }
 
     [TestMethod]

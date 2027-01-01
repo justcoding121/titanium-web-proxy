@@ -21,7 +21,7 @@ internal sealed class Http2Connection : IDisposable
 {
     private const int FrameHeaderBytes = 9;
     private const int OutboundBufferBytes = 65536;
-    private const int OutboundChunkBytes = 16384;
+    private const int OutboundChunkBytes = 65536;
     private const int OutboundBufferMask = OutboundBufferBytes - 1;
     private const int MaxConcurrentStreams = 100;
     private const byte DataFrame = 0;
@@ -712,7 +712,6 @@ internal sealed class Http2Connection : IDisposable
     private async Task DrainLoopAsync()
     {
         CancellationToken token = _lifetimeToken;
-        int batch = 0;
         try
         {
             await Task.Yield();
@@ -734,8 +733,7 @@ internal sealed class Http2Connection : IDisposable
                     }
                     else
                     {
-                        int room = OutboundChunkBytes - batch;
-                        chunkLength = Math.Min(count, room);
+                        chunkLength = count;
                         int start = (int)(_outboundHead & OutboundBufferMask);
                         CopyFromOutboundLocked(start, chunkLength);
                     }
@@ -743,20 +741,17 @@ internal sealed class Http2Connection : IDisposable
 
                 if (waitTask is not null)
                 {
-                    batch = 0;
                     await waitTask.WaitAsync(token).ConfigureAwait(false);
                     continue;
                 }
 
                 await _tls.WriteAsync(_outboundChunk.AsMemory(0, chunkLength), token).ConfigureAwait(false);
-                batch += chunkLength;
                 bool flush;
                 TaskCompletionSource signal;
                 lock (_outboundSync)
                 {
                     _outboundHead += chunkLength;
-                    int remaining = (int)(_outboundTail - _outboundHead);
-                    flush = batch >= OutboundChunkBytes || remaining == 0;
+                    flush = _outboundTail == _outboundHead;
                     signal = SwapOutboundSignalLocked();
                 }
 
@@ -764,7 +759,6 @@ internal sealed class Http2Connection : IDisposable
                 if (flush)
                 {
                     await _tls.FlushAsync(token).ConfigureAwait(false);
-                    batch = 0;
                 }
             }
         }
