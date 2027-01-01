@@ -16,7 +16,9 @@ using System.Threading.Tasks.Sources;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.StreamExtended.BufferPool;
 
 namespace Titanium.Web.Proxy.UnitTests;
 
@@ -933,6 +935,27 @@ public sealed class LinuxEpollStreamTests
             using var managed = new TlsStream(transport, leaveInnerStreamOpen: true);
             Assert.IsTrue(LinuxEpollStream.TryTakeSocketClose(managed));
             Assert.IsTrue(managedClient.SafeHandle.IsClosed);
+        }
+    }
+
+    [TestMethod]
+    [Timeout(15000)]
+    public void FindOwner_WalksNestedPeekHttpStream()
+    {
+        RequireLinux();
+        var (client, server) = Pair();
+        using (server)
+        {
+            using var transport = new LinuxEpollStream(client, ownsSocket: true);
+            using var peek = new HttpStream(new ProxyServer(), transport, new DefaultBufferPool(),
+                CancellationToken.None, leaveOpen: true);
+            using var tls = new TlsStream(peek, leaveInnerStreamOpen: true);
+            using var outer = new HttpStream(new ProxyServer(), tls, new DefaultBufferPool(),
+                CancellationToken.None, leaveOpen: true);
+
+            Assert.AreSame(transport, LinuxEpollStream.FindOwner(outer));
+            Assert.AreSame(transport, LinuxEpollStream.FindOwner(tls));
+            Assert.IsNull(LinuxEpollStream.FindOwner(new MemoryStream()));
         }
     }
 

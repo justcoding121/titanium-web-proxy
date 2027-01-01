@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Quic.UdpOffload;
 using Titanium.Tls;
+using Titanium.Web.Proxy.Helpers;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -443,7 +444,9 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
                 return epoll;
             }
 
-            Stream? inner = LinuxIoUringStream.UnwrapTransport(stream);
+            Stream? inner = stream is HttpStream httpStream
+                ? httpStream.Transport
+                : LinuxIoUringStream.UnwrapTransport(stream);
             if (inner == null)
             {
                 return null;
