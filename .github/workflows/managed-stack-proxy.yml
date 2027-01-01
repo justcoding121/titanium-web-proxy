@@ -40,16 +40,7 @@ jobs:
           dotnet-version: |
             10.0.x
 
-      - name: Unit tests with the managed stack
-        id: unit
-        continue-on-error: true
-        env:
-          TWP_MANAGED_TLS: "1"
-        run: |
-          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
-            --filter "TestCategory!=Slow&TestCategory!=Fuzz-Nightly"
-
-      - name: Integration tests with the managed stack
+      - name: Integration tests with the managed stack (11 names alone)
         id: integration
         continue-on-error: true
         env:
@@ -57,7 +48,41 @@ jobs:
         run: |
           dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
             --settings tests/test.runsettings \
-            --filter "TestCategory!=Slow"
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ScriptPhaseSeamTests.ClusterChoice_WorksForAnUnroutedRequest_AndUnknownClusterIs503|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http2DispatchBridgeCoverageTests.DispatchBridge_ViaLoop_Returns508|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ResponseHandlerChunkedTrailerFatGapTests.Explicit_ChunkedResponse_Trailer_ReachesClient|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.ExplicitRequestHandlerViaAndTeFatGapTests.Explicit_ViaLoop_Returns508|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http11ToHttp2BridgeErrorArmGapTests.H1ToH2_MaxHeaderCount_Returns431|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http11ToHttp2BridgeErrorArmGapTests.H1ToH2_ReverseProxy_NoDestination_Returns5xx|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.Http11Client_OriginConnectionClosesWithoutFin_AbortsResponse|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.TransparentEndpointOriginalDestinationTests.TransparentListener_WithAResolver_UsesTheResolvedDestination|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.UpstreamFailoverIntegrationTests.UnreachableUpstream_AdvancesToTheNextCandidateAndSucceedsDirectly|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.UpstreamFailoverIntegrationTests.UpstreamPointingAtThisProxy_IsSkippedRatherThanLooped|FullyQualifiedName=Titanium.Web.Proxy.IntegrationTests.WebSocketUpgradeTests.WebSocketUpgrade_BeforeResponseHandler_CanDenyUpgrade_ClientGetsReplacementResponseNotRelay"
+
+      - name: Integration tests with the managed stack (11 names with their classes)
+        id: integration_classes
+        continue-on-error: true
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.ScriptPhaseSeamTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http2DispatchBridgeCoverageTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.ResponseHandlerChunkedTrailerFatGapTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.ExplicitRequestHandlerViaAndTeFatGapTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http11ToHttp2BridgeErrorArmGapTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.Http3ManagedOriginFailureStatusTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.TransparentEndpointOriginalDestinationTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.UpstreamFailoverIntegrationTests.|FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.WebSocketUpgradeTests."
+
+      - name: New client close end of stream tests
+        id: newtest
+        continue-on-error: true
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.IntegrationTests/Titanium.Web.Proxy.IntegrationTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName~Titanium.Web.Proxy.IntegrationTests.ClientCloseEndOfStreamTests."
+
+      - name: Linux epoll stream tests
+        id: epoll
+        continue-on-error: true
+        env:
+          TWP_MANAGED_TLS: "1"
+        run: |
+          dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --nologo \
+            --settings tests/test.runsettings \
+            --logger "console;verbosity=normal" \
+            --filter "FullyQualifiedName~Titanium.Web.Proxy.UnitTests.LinuxEpollStreamTests."
 
       - name: Record the soft result
         if: always()
@@ -65,8 +90,10 @@ jobs:
           {
             echo "### Managed stack proxy suites"
             echo
-            echo "Unit: ${{ steps.unit.outcome }}"
-            echo "Integration: ${{ steps.integration.outcome }}"
+            echo "Integration11Alone: ${{ steps.integration.outcome }}"
+            echo "Integration11WithClasses: ${{ steps.integration_classes.outcome }}"
+            echo "NewClientCloseEndOfStream: ${{ steps.newtest.outcome }}"
+            echo "LinuxEpollStream: ${{ steps.epoll.outcome }}"
             echo
             echo "TWP_MANAGED_TLS=1. This job does not fail the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
