@@ -1035,6 +1035,134 @@ public class H2H1FastPathTests
             "the head left on its own, so the first write is exactly the head: a " + lengths[0] + "-byte write");
     }
 
+    /// <summary>
+    ///     A small known-length response whose head and body are already buffered is framed as one complete
+    ///     HEADERS + DATA batch. An idle writer must write that complete batch inline instead of queueing it on the
+    ///     drain channel, so the response does not wait on a background task wakeup.
+    /// </summary>
+    [TestMethod]
+    public async Task CoalescedSmallResponse_WritesCompleteBatchInline()
+    {
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        var inlineBefore = harness.Writer.InlineBatchWrites;
+        var queuedBefore = harness.Writer.QueuedBatchWrites;
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        Assert.AreEqual(1, lengths.Length,
+            "the complete response leaves as one write: [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual(0, harness.Writer.HighWaterMark,
+            "a complete response batch on an idle writer must write inline, not queue on the channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
+        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
+            "the ready response write ran inline on the completing thread");
+        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
+            "the ready response write must not queue a background drain item");
+    }
+
+    /// <summary>
+    ///     A small known-length response whose body arrives after the head is framed later as one complete
+    ///     HEADERS + DATA batch; an idle writer must write it inline instead of queueing it on the drain channel.
+    /// </summary>
+    [TestMethod]
+    public async Task HeadersAndBodyResponse_WritesCompleteBatchInline()
+    {
+        const int bodyBytes = 512;
+        var body = new string('E', bodyBytes);
+        await using var origin = new ScriptedOrigin
+        {
+            KeepOpen = true,
+            SplitHeadFromBody = TimeSpan.FromMilliseconds(60),
+        };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n" + body);
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        var inlineBefore = harness.Writer.InlineBatchWrites;
+        var queuedBefore = harness.Writer.QueuedBatchWrites;
+        await DrainFast(harness, 1);
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        Assert.AreEqual(1, lengths.Length,
+            "the framed HEADERS + DATA batch is one write: [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual(0, harness.Writer.HighWaterMark,
+            "a complete HEADERS + DATA response batch must write inline, not queue on the channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
+        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
+            "the ready response write ran inline on the completing thread");
+        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
+            "the ready response write must not queue a background drain item");
+    }
+
+    /// <summary>
+    ///     A HEAD response with a declared body is sent as a complete END_STREAM HEADERS block. An idle writer must
+    ///     write that complete batch inline instead of queueing it on the drain channel.
+    /// </summary>
+    [TestMethod]
+    public async Task HeadersOnlyEndStreamResponse_WritesCompleteBatchInline()
+    {
+        const int bodyBytes = 10;
+        await using var origin = new ScriptedOrigin { KeepOpen = true };
+        origin.Enqueue("HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes + "\r\n\r\n0123456789");
+        origin.Start();
+        var capture = new RecordingStream();
+        await using var harness = FastHarness.Start(origin.Port, frameCapture: capture);
+        var inlineBefore = harness.Writer.InlineBatchWrites;
+        var queuedBefore = harness.Writer.QueuedBatchWrites;
+        var task = harness.Try(Encode(
+            (":method", "HEAD"), (":scheme", "https"), (":path", "/"), (":authority", "localhost")), 1, true);
+        Assert.IsNotNull(task);
+        await task!;
+        await harness.State.PendingSynthetics.WhenAllAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await harness.FlushFrames();
+
+        var lengths = capture.Lengths.ToArray();
+        Assert.AreEqual(1, lengths.Length,
+            "the END_STREAM HEADERS-only response leaves as one write: [" + string.Join(',', lengths) + "]");
+        Assert.AreEqual(0, harness.Writer.HighWaterMark,
+            "a complete END_STREAM HEADERS response batch must write inline, not queue on the channel");
+        Assert.AreEqual(0, harness.Writer.PendingFrameCount, "the inline batch never enters the queue");
+        Assert.AreEqual(inlineBefore + 1, harness.Writer.InlineBatchWrites,
+            "the ready response write ran inline on the completing thread");
+        Assert.AreEqual(queuedBefore, harness.Writer.QueuedBatchWrites,
+            "the ready response write must not queue a background drain item");
+    }
+
+    /// <summary>
+    ///     A complete response batch whose downstream write would block is still handed to the fallback path:
+    ///     the parked inline write releases the socket and the queued batch drains after it, in order.
+    /// </summary>
+    [TestMethod]
+    public async Task BlockedCompleteBatchWrite_CompletesAndDrainsQueuedBatchInOrder()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var output = new GatedWriteStream(gate.Task);
+        var writer = new Http2FrameWriter(output);
+        var inlineBefore = writer.InlineBatchWrites;
+        var queuedBefore = writer.QueuedBatchWrites;
+        var first = new byte[16];
+        writer.EnqueueRentedSlice(first, 0, first.Length, flushImmediately: true, completeBatch: true);
+        Assert.AreEqual(inlineBefore + 1, writer.InlineBatchWrites,
+            "the ready batch claims the idle socket inline");
+        await output.FirstWriteParked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var second = new byte[24];
+        writer.EnqueueRentedSlice(second, 0, second.Length, flushImmediately: true, completeBatch: true);
+        Assert.AreEqual(queuedBefore + 1, writer.QueuedBatchWrites,
+            "a blocked writer falls back to the queued drain");
+
+        gate.SetResult();
+        await writer.DisposeAsync();
+        Assert.AreEqual(2, output.WriteCount);
+        Assert.AreEqual(40, output.TotalBytes);
+    }
+
     [TestMethod]
     public async Task StreamingContentLengthResponse_BatchesFullDataFrames()
     {
@@ -2132,6 +2260,53 @@ public class H2H1FastPathTests
             }
 
             return default;
+        }
+    }
+
+    /// <summary>Records writes after the first one is released by a gate, so an inline write can be held.</summary>
+    private sealed class GatedWriteStream : Stream
+    {
+        private readonly Task _gate;
+        private int _writeCount;
+        private long _totalBytes;
+
+        public GatedWriteStream(Task gate) => _gate = gate;
+
+        public TaskCompletionSource FirstWriteParked { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int WriteCount => Volatile.Read(ref _writeCount);
+
+        public long TotalBytes => Volatile.Read(ref _totalBytes);
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            Interlocked.Add(ref _totalBytes, count);
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            FirstWriteParked.TrySetResult();
+            await _gate.ConfigureAwait(false);
+            Interlocked.Increment(ref _writeCount);
+            Interlocked.Add(ref _totalBytes, buffer.Length);
         }
     }
 

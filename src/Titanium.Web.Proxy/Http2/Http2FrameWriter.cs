@@ -54,6 +54,8 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private int highWaterMark;
     private int watermarkTierCrossed; // bit0=soft, bit1=warn, bit2=critical (per writer lifetime)
     private int rentReturns;
+    private long inlineBatchWrites;
+    private long queuedBatchWrites;
     private TaskCompletionSource? spaceWaiter;
     private Action<Exception>? faultHandler;
 
@@ -84,6 +86,12 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
     /// <summary>Rented buffers this writer returned to <see cref="ArrayPool{T}.Shared" /> (tests assert no leak).</summary>
     internal int RentReturns => Volatile.Read(ref rentReturns);
+
+    /// <summary>Complete batches written inline on the caller thread instead of queued to the drain.</summary>
+    internal long InlineBatchWrites => Volatile.Read(ref inlineBatchWrites);
+
+    /// <summary>Batches handed to the channel for the background drain.</summary>
+    internal long QueuedBatchWrites => Volatile.Read(ref queuedBatchWrites);
 
     /// <summary>The fault that aborted this writer, if any (queue limit breach).</summary>
     internal Exception? WriterFault => Volatile.Read(ref writerFault);
@@ -156,6 +164,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         // (the drain cannot write until ownership is released, and TryOwnSocket refuses while frames queue).
         if (completeBatch && TryOwnSocket())
         {
+            Interlocked.Increment(ref inlineBatchWrites);
             var item = new FrameItem(rented, offset, length, flushImmediately, completeBatch, completion);
             _ = WriteInlineAsync(item);
             return;
@@ -178,7 +187,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             // The writer completed while this batch was being built (dispose raced the enqueue).
             Interlocked.Decrement(ref pendingFrames);
             AbandonBatch(rented, completion);
+            return;
         }
+
+        Interlocked.Increment(ref queuedBatchWrites);
     }
 
     private void ObserveDepth(int depth)
