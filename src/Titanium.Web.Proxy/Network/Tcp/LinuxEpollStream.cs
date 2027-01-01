@@ -20,6 +20,8 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
     private LinuxEpollEngine.Registration? _registration;
     private Stream? _fallback;
     private int _mode;
+    private int _handoff;
+    private int _gaveSocket;
 
     internal LinuxEpollStream(Socket socket, bool ownsSocket)
     {
@@ -335,13 +337,30 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
 
     private void DisposeCore()
     {
-        LinuxEpollEngine.Registration? registration;
-        Stream? fallback;
+        if (!TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        {
+            return;
+        }
+
+        bool closeSocket = _ownsSocket || Volatile.Read(ref _handoff) != 0;
+        DisposeRegistration(registration, fallback);
+        if (!closeSocket)
+        {
+            return;
+        }
+
+        DisposeClaimedSocket(ClaimSocket());
+    }
+
+    private bool TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback)
+    {
         lock (_gate)
         {
             if (_mode == 3)
             {
-                return;
+                registration = null;
+                fallback = null;
+                return false;
             }
 
             registration = _registration;
@@ -349,18 +368,97 @@ internal sealed class LinuxEpollStream : Stream, ISyscallTransport, IPendingByte
             _registration = null;
             _fallback = null;
             Volatile.Write(ref _mode, 3);
+            return true;
         }
+    }
 
+    private static void DisposeRegistration(LinuxEpollEngine.Registration? registration, Stream? fallback)
+    {
         registration?.Dispose();
         fallback?.Dispose();
-        if (!_ownsSocket)
+    }
+
+    /// <summary>
+    ///     Takes socket disposal away from the connection. Returns <see langword="true" /> when this stream
+    ///     closes the socket after <c>DangerousRelease</c>, so the caller must not call <see cref="Socket.Dispose" />.
+    ///     A caller that gets <see langword="false" /> closes the socket itself.
+    /// </summary>
+    internal bool TryTakeSocketClose()
+    {
+        Volatile.Write(ref _handoff, 1);
+        if (TakeRegistration(out LinuxEpollEngine.Registration? registration, out Stream? fallback))
+        {
+            DisposeRegistration(registration, fallback);
+            DisposeClaimedSocket(ClaimSocket());
+            return true;
+        }
+
+        if (Volatile.Read(ref _gaveSocket) != 0)
+        {
+            return true;
+        }
+
+        DisposeClaimedSocket(ClaimSocket());
+        return true;
+    }
+
+    /// <summary>
+    ///     Walks a transport, including a TLS stream wrapped around it. Returns <see langword="false" /> when
+    ///     no epoll stream holds the socket, so the caller closes it immediately.
+    /// </summary>
+    internal static bool TryTakeSocketClose(Stream? stream)
+    {
+        for (int depth = 0; depth < 4 && stream != null; depth++)
+        {
+            if (stream is LinuxEpollStream epoll)
+            {
+                return epoll.TryTakeSocketClose();
+            }
+
+            Stream? inner = LinuxIoUringStream.UnwrapTransport(stream);
+            if (inner == null)
+            {
+                return false;
+            }
+
+            stream = inner;
+        }
+
+        return false;
+    }
+
+    private Socket? ClaimSocket()
+    {
+        return Interlocked.Exchange(ref _gaveSocket, 1) == 0 ? _socket : null;
+    }
+
+    private static void DisposeClaimedSocket(Socket? socket)
+    {
+        if (socket == null)
         {
             return;
         }
 
+        // Socket.Dispose spins in CloseAsIs while any SafeHandle reference remains, and a close from
+        // an inline epoll continuation would otherwise run on the shard thread. The registration is
+        // torn down before this call; the socket close itself is deferred off the reactor.
+        if (LinuxEpollEngine.ReactorResume.OnReactor)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => CloseSocket((Socket)state!),
+                socket,
+                preferLocal: false);
+            return;
+        }
+
+        CloseSocket(socket);
+    }
+
+    private static void CloseSocket(Socket socket)
+    {
         try
         {
-            _socket.Dispose();
+            socket.Dispose();
         }
         catch (ObjectDisposedException)
         {

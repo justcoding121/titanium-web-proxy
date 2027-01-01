@@ -109,7 +109,8 @@ public partial class ProxyServer
         finally
         {
             handshakeGate.Release();
-            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(networkStream))
+            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(networkStream)
+                && !Network.Tcp.LinuxEpollStream.TryTakeSocketClose(networkStream))
             {
                 client.Dispose();
             }
@@ -520,7 +521,8 @@ public partial class ProxyServer
                 await transport.DisposeAsync().ConfigureAwait(false);
             }
 
-            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(transport))
+            if (!Network.Tcp.LinuxIoUringStream.TryTakeSocketClose(transport)
+                && !Network.Tcp.LinuxEpollStream.TryTakeSocketClose(transport))
             {
                 socket.Dispose();
             }

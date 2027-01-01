@@ -230,6 +230,11 @@ internal class TcpClientConnection : IDisposable
             return;
         }
 
+        if (LinuxEpollStream.TryTakeSocketClose(_transport))
+        {
+            return;
+        }
+
         try
         {
             tcpClientSocket.Close();
@@ -282,6 +287,11 @@ internal class TcpClientConnection : IDisposable
             }
 
             if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+            {
+                return;
+            }
+
+            if (LinuxEpollStream.TryTakeSocketClose(_transport))
             {
                 return;
             }
