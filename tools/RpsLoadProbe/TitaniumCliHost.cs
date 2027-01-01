@@ -1182,6 +1182,7 @@ internal sealed class TitaniumCliHost : IDisposable
                 // it is not a performance switch.
                 sb.AppendLine("server:");
                 sb.AppendLine("  ignoreServerCertificateErrors: true");
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.ForwardHostHttp3:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp3: true);
