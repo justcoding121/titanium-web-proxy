@@ -107,7 +107,7 @@ internal sealed class MacH1InlineReactor
     internal static int AcceptShardIndex => 0;
 
     /// <summary>The largest shard count this reactor will start, whatever the host reports.</summary>
-    internal const int MaxShards = 8;
+    internal const int MaxShards = 12;
 
     /// <summary>
     ///     Same override the Linux reactor uses, so a shard count can be measured against a real workload on either
@@ -121,8 +121,7 @@ internal sealed class MacH1InlineReactor
     }
 
     /// <summary>
-    ///     Shard count for this host: the physical core count, capped at <see cref="MaxShards" />. An SMT sibling pair
-    ///     shares one core's caches, so a shard per logical processor would put two shards on the same silicon.
+    ///     Shard count for this host: one shard per logical processor, capped at <see cref="MaxShards" />.
     /// </summary>
     internal static int RecommendedShardCount()
     {
@@ -133,21 +132,16 @@ internal sealed class MacH1InlineReactor
             return Math.Clamp(forced, 1, 256);
         }
 
-        return Math.Clamp(ShardCountFor(Environment.ProcessorCount, MacKqueueInterop.PhysicalCoreCount()), 1, MaxShards);
+        return ShardCountFor(Environment.ProcessorCount);
     }
 
     /// <summary>
-    ///     The shard count implied by the two processor counts. Split out so a test can assert the policy for an SMT
-    ///     host, a host that reports no physical count, and an impossible count, without owning such a host.
+    ///     The shard count implied by the logical processor count. Split out so a test can assert the capped policy
+    ///     and an impossible count without owning such a host.
     /// </summary>
-    internal static int ShardCountFor(int logical, int physical)
+    internal static int ShardCountFor(int logical)
     {
-        if (logical <= 0)
-        {
-            return 1;
-        }
-
-        return physical > 0 ? Math.Min(logical, physical) : logical;
+        return Math.Clamp(logical, 1, MaxShards);
     }
 
     /// <summary>

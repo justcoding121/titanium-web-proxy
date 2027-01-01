@@ -301,28 +301,25 @@ public class MacH1InlineReactorTests
     }
 
     /// <summary>
-    ///     Shard count follows the physical core count, because an SMT sibling pair shares one core's caches: a shard
-    ///     per logical processor would put two shards on the same silicon and gain nothing.
+    ///     Shard count follows the logical processor count up to <see cref="MacH1InlineReactor.MaxShards" />, so a
+    ///     twelve-core host gets twelve shards and a larger one stays capped at twelve.
     /// </summary>
     [TestMethod]
-    public void ShardCountFor_PrefersPhysicalCoresAndFallsBackToLogical()
+    public void ShardCountFor_FollowsLogicalProcessorsCappedAtMaxShards()
     {
-        Assert.AreEqual(4, MacH1InlineReactor.ShardCountFor(8, 4), "an SMT host halves to its physical cores");
-        Assert.AreEqual(4, MacH1InlineReactor.ShardCountFor(4, 4), "a host with no SMT keeps every processor");
-        Assert.AreEqual(3, MacH1InlineReactor.ShardCountFor(3, 8),
-            "a physical count above the logical count cannot add shards");
-        Assert.AreEqual(8, MacH1InlineReactor.ShardCountFor(8, 0),
-            "a host that will not report physical cores falls back to the logical count");
-        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(1, 0));
+        Assert.AreEqual(4, MacH1InlineReactor.ShardCountFor(4), "a small host keeps every processor");
+        Assert.AreEqual(12, MacH1InlineReactor.ShardCountFor(12), "a twelve-core host gets twelve shards");
+        Assert.AreEqual(MacH1InlineReactor.MaxShards, MacH1InlineReactor.ShardCountFor(64),
+            "a many-core host stays capped at MaxShards");
+        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(1));
     }
 
     /// <summary>An impossible logical count yields one shard rather than zero, which would start nothing.</summary>
     [TestMethod]
     public void ShardCountFor_NeverReturnsZero()
     {
-        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(0, 0));
-        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(-4, 8));
-        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(0, 8));
+        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(0));
+        Assert.AreEqual(1, MacH1InlineReactor.ShardCountFor(-4));
     }
 
     /// <summary>

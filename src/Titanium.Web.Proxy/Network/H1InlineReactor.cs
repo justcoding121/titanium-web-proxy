@@ -79,16 +79,15 @@ internal sealed class H1InlineReactor
     internal int ShardCount => _shards.Length;
 
     /// <summary>
-    ///     Shard count for this host. One shard per logical processor is the throughput default, but an SMT sibling
-    ///     pair shares one core's L1/L2 and the kernel bounces between them, so the count is capped at the physical
-    ///     core count where that is known, and at <see cref="MaxShards" /> regardless. A 4-vCPU host keeps all four.
+    ///     Shard count for this host: one shard per logical processor, capped at <see cref="MaxShards" />. A 4-vCPU
+    ///     host keeps all four.
     ///     <para>
     ///         <c>TITANIUM_INLINE_SHARDS</c> overrides the result. It exists so the shard count can be measured against
     ///         a real workload instead of assumed, and it is not a benchmark-only shortcut: the default is the shipped
     ///         policy and nothing in the hot path reads it.
     ///     </para>
     /// </summary>
-    internal const int MaxShards = 8;
+    internal const int MaxShards = 12;
 
     internal const string ShardCountEnvironmentVariable = "TITANIUM_INLINE_SHARDS";
 
@@ -101,65 +100,7 @@ internal sealed class H1InlineReactor
             return Math.Clamp(forced, 1, 256);
         }
 
-        var logical = Environment.ProcessorCount;
-        if (logical <= 0)
-        {
-            return 1;
-        }
-
-        var physical = PhysicalCoreCount();
-        var count = physical > 0 ? Math.Min(logical, physical) : logical;
-        return Math.Clamp(count, 1, MaxShards);
-    }
-
-    /// <summary>
-    ///     Physical (non-SMT) core count from <c>/proc/cpuinfo</c>, or <c>0</c> when it cannot be determined. One
-    ///     file read at listener start, never per connection, so it costs nothing in the hot path.
-    /// </summary>
-    private static int PhysicalCoreCount()
-    {
-        try
-        {
-            var coresPerSocket = 0;
-            var sockets = 0;
-            var lastSocket = int.MinValue;
-            foreach (var line in System.IO.File.ReadLines("/proc/cpuinfo"))
-            {
-                // "cpu cores : 6" is repeated per logical CPU; the first value describes the socket layout.
-                if (coresPerSocket == 0 && line.StartsWith("cpu cores", StringComparison.Ordinal))
-                {
-                    coresPerSocket = ParseAfterColon(line);
-                }
-                else if (line.StartsWith("physical id", StringComparison.Ordinal))
-                {
-                    // Count distinct sockets rather than trusting a "sockets" header that not every kernel emits.
-                    var id = ParseAfterColon(line);
-                    if (id != lastSocket)
-                    {
-                        sockets = Math.Max(sockets + 1, 1);
-                        lastSocket = id;
-                    }
-                }
-            }
-
-            if (coresPerSocket <= 0)
-            {
-                return 0;
-            }
-
-            var physical = Math.Max(sockets, 1) * coresPerSocket;
-            return physical > 0 && physical <= Environment.ProcessorCount ? physical : 0;
-        }
-        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
-        {
-            return 0;
-        }
-    }
-
-    private static int ParseAfterColon(string line)
-    {
-        var separator = line.IndexOf(':');
-        return separator > 0 && int.TryParse(line[(separator + 1)..].Trim(), out var value) ? value : 0;
+        return Math.Clamp(Environment.ProcessorCount, 1, MaxShards);
     }
 
     /// <summary>Starts one shard per recommended processor slot. Returns null when the bind fails.</summary>
