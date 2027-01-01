@@ -232,12 +232,13 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
 /// </summary>
 internal sealed class Http2ShardDuplexStream : Stream
 {
-    private readonly ConcurrentQueue<byte[]> inbound = new();
+    private readonly ConcurrentQueue<Chunk> inbound = new();
     private readonly object gate = new();
     private readonly CancellationTokenSource closedCts = new();
     private TaskCompletionSource<bool>? pendingRead;
     private byte[]? current;
     private int currentOffset;
+    private int currentLength;
     private bool eof;
     private Http2ShardConnectionLoop? loop;
     private long framesRead;
@@ -261,7 +262,7 @@ internal sealed class Http2ShardDuplexStream : Stream
         bytes[8] = (byte)(frame.StreamId & 0xff);
         payload.CopyTo(bytes.AsSpan(9));
         Interlocked.Increment(ref framesRead);
-        inbound.Enqueue(bytes);
+        inbound.Enqueue(new Chunk(bytes, 9 + payload.Length));
         SignalReader();
     }
 
@@ -297,20 +298,28 @@ internal sealed class Http2ShardDuplexStream : Stream
 
     private bool TryReadChunk(Span<byte> destination, out int count)
     {
-        if (current == null && !inbound.TryDequeue(out current))
+        if (current == null)
         {
-            count = 0;
-            return false;
+            if (!inbound.TryDequeue(out var chunk))
+            {
+                count = 0;
+                return false;
+            }
+
+            current = chunk.Buffer;
+            currentLength = chunk.Length;
+            currentOffset = 0;
         }
 
-        count = Math.Min(destination.Length, current.Length - currentOffset);
+        count = Math.Min(destination.Length, currentLength - currentOffset);
         current.AsSpan(currentOffset, count).CopyTo(destination);
         currentOffset += count;
-        if (currentOffset == current.Length)
+        if (currentOffset == currentLength)
         {
             var spent = current;
             current = null;
             currentOffset = 0;
+            currentLength = 0;
             ArrayPool<byte>.Shared.Return(spent);
         }
 
@@ -391,4 +400,17 @@ internal sealed class Http2ShardDuplexStream : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
     public override void SetLength(long value) => throw new NotSupportedException();
+
+    private readonly struct Chunk
+    {
+        internal Chunk(byte[] buffer, int length)
+        {
+            Buffer = buffer;
+            Length = length;
+        }
+
+        internal byte[] Buffer { get; }
+
+        internal int Length { get; }
+    }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Http2;
 
@@ -149,6 +150,43 @@ public sealed class Http2ShardConnectionLoopTests
             while (transport.Written.TryDequeue(out var chunk))
                 total += chunk.Length;
             Assert.AreEqual(9, total);
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task RunOnShardResumesAllAwaitsOnShardThread()
+    {
+        using var transport = new FakeTransport();
+        var loop = Http2ShardConnectionLoop.TryStart(transport, new Http2ShardLoopHooks(),
+            clientDescriptor: 0, shardCount: 1);
+        Assert.IsNotNull(loop);
+        var observed = new ConcurrentBag<int>();
+        var sawThreadPool = 0;
+        try
+        {
+            var work = loop.RunOnShard(async () =>
+            {
+                var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                observed.Add(Environment.CurrentManagedThreadId);
+                ThreadPool.QueueUserWorkItem(_ => gate.TrySetResult(true));
+                await gate.Task;
+                if (Thread.CurrentThread.IsThreadPoolThread)
+                    Interlocked.Exchange(ref sawThreadPool, 1);
+                observed.Add(Environment.CurrentManagedThreadId);
+                await Task.Yield();
+                observed.Add(Environment.CurrentManagedThreadId);
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await work.WaitAsync(timeout.Token);
+            Assert.AreEqual(0, Volatile.Read(ref sawThreadPool));
+            Assert.AreEqual(3, observed.Count);
+            foreach (var threadId in observed)
+                Assert.AreEqual(loop.ShardThreadId, threadId);
         }
         finally
         {

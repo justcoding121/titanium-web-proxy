@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Titanium.Web.Proxy.Http2;
 
@@ -92,6 +93,7 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private readonly AutoResetEvent threadWake = new(false);
     private readonly object cleanupGate = new();
     private readonly Thread thread;
+    private readonly ShardSynchronizationContext syncContext;
     private byte[] inbound = new byte[64 * 1024];
     private int inboundStart;
     private int inboundEnd;
@@ -113,6 +115,7 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         this.hooks = hooks;
         ShardIndex = shardIndex;
         ShardCount = shardCount;
+        syncContext = new ShardSynchronizationContext(this);
         thread = new Thread(Run)
         {
             IsBackground = true,
@@ -174,6 +177,67 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     }
 
     /// <summary>
+    ///     Starts an asynchronous operation whose awaits are captured on the shard's own
+    ///     <see cref="SynchronizationContext" />. Every continuation therefore runs on the shard loop
+    ///     thread instead of returning to the thread pool, so connection-level HPACK decode, stream
+    ///     state and flow-control work stay pinned to the shard.
+    /// </summary>
+    internal Task RunOnShard(Func<Task> work)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Volatile.Read(ref stopping) != 0)
+        {
+            tcs.TrySetCanceled();
+            return tcs.Task;
+        }
+
+        posted.Enqueue(() =>
+        {
+            try
+            {
+                var task = work();
+                if (task.IsCompleted)
+                {
+                    CompleteFrom(task, tcs);
+                }
+                else
+                {
+                    task.ContinueWith(
+                        static (completed, state) =>
+                            CompleteFrom(completed, (TaskCompletionSource<object?>)state!),
+                        tcs,
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        WakeShard();
+        return tcs.Task;
+    }
+
+    private static void CompleteFrom(Task task, TaskCompletionSource<object?> tcs)
+    {
+        if (task.IsFaulted)
+        {
+            tcs.TrySetException(task.Exception!.InnerExceptions);
+        }
+        else if (task.IsCanceled)
+        {
+            tcs.TrySetCanceled();
+        }
+        else
+        {
+            tcs.TrySetResult(null);
+        }
+    }
+
+    /// <summary>
     ///     Queues connection-level bytes for the shard-owned write path. The bytes are sent by the shard
     ///     thread on its next turn; the caller is never the writer.
     /// </summary>
@@ -222,6 +286,7 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private void Run()
     {
         ShardThreadId = Environment.CurrentManagedThreadId;
+        SynchronizationContext.SetSynchronizationContext(syncContext);
         Exception? fault = null;
         try
         {
@@ -459,5 +524,52 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         internal byte[] Buffer { get; }
 
         internal int Length { get; }
+    }
+
+    private sealed class ShardSynchronizationContext : SynchronizationContext
+    {
+        private readonly Http2ShardConnectionLoop loop;
+
+        internal ShardSynchronizationContext(Http2ShardConnectionLoop loop)
+        {
+            this.loop = loop;
+        }
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            loop.Post(() => d(state));
+        }
+
+        public override void Send(SendOrPostCallback d, object? state)
+        {
+            if (loop.IsShardThread)
+            {
+                d(state);
+                return;
+            }
+
+            using var done = new ManualResetEventSlim(false);
+            Exception? error = null;
+            loop.Post(() =>
+            {
+                try
+                {
+                    d(state);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+            done.Wait();
+            if (error != null)
+                throw error;
+        }
+
+        public override SynchronizationContext CreateCopy() => this;
     }
 }
