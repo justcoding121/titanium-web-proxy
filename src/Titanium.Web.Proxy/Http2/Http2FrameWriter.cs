@@ -1,11 +1,14 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Http2;
 
@@ -39,11 +42,21 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private const int WatermarkWarn = 256;
     private const int WatermarkCritical = 1024;
 
-    private readonly Channel<FrameItem> channel;
+    private readonly Channel<FrameItem>? channel;
     private readonly System.IO.Stream output;
     private readonly SemaphoreSlim? writeLock;
     private readonly CancellationTokenSource cts = new();
-    private readonly Task drainTask;
+    private readonly Task drainTask = Task.CompletedTask;
+    // Inline drain: used when the socket is owned by a Linux epoll stream. The producing thread drains
+    // the ring itself, so a frame write never hops onto a ThreadPool worker.
+    private readonly bool inlineDrain;
+    private readonly System.Threading.Lock inlineGate = new();
+    private readonly TaskCompletionSource? inlineDone;
+    private FrameItem[]? inlineRing;
+    private int inlineHead;
+    private int inlineCount;
+    private bool inlineDraining;
+    private TaskCompletionSource? inlineIdle;
     // SingleReader drain: reuse coalesce scratch (avoids new FrameItem[64] under multiplex).
     private readonly FrameItem[] coalesceItems = new FrameItem[CoalesceMaxFrames];
     private int disposed;
@@ -58,9 +71,21 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private Action<Exception>? faultHandler;
 
     public Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock = null)
+        : this(output, writeLock, LinuxEpollStream.FindOwner(output) != null)
+    {
+    }
+
+    internal Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock, bool inlineDrain)
     {
         this.output = output;
         this.writeLock = writeLock;
+        this.inlineDrain = inlineDrain;
+        if (inlineDrain)
+        {
+            inlineDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return;
+        }
+
         channel = Channel.CreateUnbounded<FrameItem>(new UnboundedChannelOptions
         {
             SingleReader = true,
@@ -145,6 +170,53 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     public void EnqueueRentedSlice(byte[] rented, int offset, int length, bool flushImmediately = false,
         bool completeBatch = false, IBatchWriteCompletion? completion = null)
     {
+        if (inlineDrain)
+        {
+            EnqueueInline(new FrameItem(rented, offset, length, flushImmediately, completeBatch, completion), flush: true);
+            return;
+        }
+
+        EnqueueChannel(rented, offset, length, flushImmediately, completeBatch, completion);
+    }
+
+    /// <summary>
+    ///     Enqueues a frame without starting the inline drain. The caller runs <see cref="FlushInline" />
+    ///     after releasing any lock it holds, so no lock is held across socket/TLS I/O.
+    /// </summary>
+    internal void EnqueueRentedDeferred(byte[] rented, int offset, int length, bool flushImmediately = false,
+        bool completeBatch = false, IBatchWriteCompletion? completion = null)
+    {
+        if (inlineDrain)
+        {
+            EnqueueInline(new FrameItem(rented, offset, length, flushImmediately, completeBatch, completion), flush: false);
+            return;
+        }
+
+        EnqueueChannel(rented, offset, length, flushImmediately, completeBatch, completion);
+    }
+
+    /// <summary>
+    ///     Drains frames queued on an inline-drain writer on the calling thread. No-op on the channel path.
+    ///     The inline gate is a leaf lock held only for ring push/pop and is never held across I/O.
+    /// </summary>
+    internal void FlushInline()
+    {
+        if (!inlineDrain)
+            return;
+
+        lock (inlineGate)
+        {
+            if (inlineDraining || inlineCount == 0 || Volatile.Read(ref faulted) != 0)
+                return;
+            inlineDraining = true;
+        }
+
+        DrainInline();
+    }
+
+    private void EnqueueChannel(byte[] rented, int offset, int length, bool flushImmediately, bool completeBatch,
+        IBatchWriteCompletion? completion)
+    {
         if (disposed != 0 || Volatile.Read(ref faulted) != 0)
         {
             AbandonBatch(rented, completion);
@@ -172,12 +244,298 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         ObserveDepth(depth);
 
-        if (!channel.Writer.TryWrite(new FrameItem(rented, offset, length, flushImmediately, completeBatch,
+        if (!channel!.Writer.TryWrite(new FrameItem(rented, offset, length, flushImmediately, completeBatch,
                 completion)))
         {
             // The writer completed while this batch was being built (dispose raced the enqueue).
             Interlocked.Decrement(ref pendingFrames);
             AbandonBatch(rented, completion);
+        }
+    }
+
+    private void EnqueueInline(FrameItem item, bool flush)
+    {
+        if (disposed != 0 || Volatile.Read(ref faulted) != 0)
+        {
+            AbandonBatch(item.Buffer!, item.Completion);
+            return;
+        }
+
+        Exception? fault = null;
+        var abandoned = false;
+        lock (inlineGate)
+        {
+            if (disposed != 0 || Volatile.Read(ref faulted) != 0)
+            {
+                abandoned = true;
+            }
+            else if (inlineCount >= MaxQueuedFrames)
+            {
+                fault = new IOException("HTTP/2 outbound frame queue limit exceeded (stalled peer).");
+                abandoned = true;
+            }
+            else
+            {
+                PushInline(item);
+                ObserveDepth(Interlocked.Increment(ref pendingFrames));
+            }
+        }
+
+        if (fault != null)
+            Fault(fault);
+
+        if (abandoned)
+        {
+            AbandonBatch(item.Buffer!, item.Completion);
+            return;
+        }
+
+        if (flush)
+            FlushInline();
+    }
+
+    private void PushInline(FrameItem item)
+    {
+        var ring = inlineRing;
+        if (ring == null)
+        {
+            ring = new FrameItem[16];
+            inlineRing = ring;
+        }
+        else if (inlineCount == ring.Length)
+        {
+            var grown = new FrameItem[Math.Min(ring.Length * 2, MaxQueuedFrames)];
+            for (var i = 0; i < inlineCount; i++)
+                grown[i] = ring[(inlineHead + i) % ring.Length];
+            inlineRing = grown;
+            ring = grown;
+            inlineHead = 0;
+        }
+
+        ring[(inlineHead + inlineCount) % ring.Length] = item;
+        inlineCount++;
+    }
+
+    private FrameItem DequeueInlineLocked()
+    {
+        var ring = inlineRing!;
+        var item = ring[inlineHead];
+        ring[inlineHead] = default;
+        inlineHead = (inlineHead + 1) % ring.Length;
+        inlineCount--;
+        if (inlineCount == 0)
+            inlineHead = 0;
+        ReleasePendingFrame();
+        return item;
+    }
+
+    private bool TryTakeBatchInline(out int count, out int total)
+    {
+        var items = coalesceItems;
+        lock (inlineGate)
+        {
+            if (inlineCount == 0)
+            {
+                count = 0;
+                total = 0;
+                return false;
+            }
+
+            var head = DequeueInlineLocked();
+            items[0] = head;
+            count = 1;
+            total = head.Length;
+
+            if (!head.CompleteBatch && head.Completion == null && head.Length < DirectWriteBytes)
+            {
+                var ring = inlineRing!;
+                while (count < CoalesceMaxFrames && inlineCount > 0)
+                {
+                    var next = ring[inlineHead];
+                    if (next.Completion != null || next.CompleteBatch)
+                        break;
+                    if (total + next.Length > CoalesceByteBudget)
+                        break;
+                    items[count++] = DequeueInlineLocked();
+                    total += next.Length;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private void DrainInline()
+    {
+        var cancellationToken = cts.Token;
+        while (true)
+        {
+            if (!TryTakeBatchInline(out var count, out var total))
+            {
+                if (TryFinishInline())
+                    return;
+                continue;
+            }
+
+            var writeVt = WriteInlineBatchAsync(coalesceItems, count, total, cancellationToken);
+            if (writeVt.IsCompletedSuccessfully)
+            {
+                writeVt.GetAwaiter().GetResult();
+                if (count == 1)
+                    coalesceItems[0] = default;
+                continue;
+            }
+
+            _ = ContinueDrainInlineAsync(writeVt);
+            return;
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ContinueDrainInlineAsync(ValueTask pending)
+    {
+        var cancellationToken = cts.Token;
+        try
+        {
+            await pending.ConfigureAwait(false);
+            while (true)
+            {
+                if (Volatile.Read(ref faulted) != 0)
+                {
+                    AbortInline();
+                    return;
+                }
+
+                if (TryTakeBatchInline(out var count, out var total))
+                {
+                    await WriteInlineBatchAsync(coalesceItems, count, total, cancellationToken).ConfigureAwait(false);
+                    if (count == 1)
+                        coalesceItems[0] = default;
+                    continue;
+                }
+
+                if (TryFinishInline())
+                    return;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            AbortInline();
+        }
+        catch (Exception ex)
+        {
+            Fault(ex);
+            AbortInline();
+        }
+    }
+
+    private bool TryFinishInline()
+    {
+        TaskCompletionSource? idle;
+        TaskCompletionSource? done = null;
+        lock (inlineGate)
+        {
+            if (inlineCount > 0 && Volatile.Read(ref faulted) == 0 && disposed == 0)
+                return false;
+            inlineDraining = false;
+            idle = inlineIdle;
+            inlineIdle = null;
+            if (disposed != 0)
+                done = inlineDone;
+        }
+
+        idle?.TrySetResult();
+        done?.TrySetResult();
+        return true;
+    }
+
+    private void AbortInline()
+    {
+        var leftovers = TakeInlineLeftovers();
+        if (leftovers != null)
+        {
+            foreach (var item in leftovers)
+            {
+                ReleaseBatchBuffer(item);
+                item.Completion?.OnBatchWritten();
+            }
+        }
+
+        TaskCompletionSource? idle;
+        TaskCompletionSource? done = null;
+        lock (inlineGate)
+        {
+            inlineDraining = false;
+            idle = inlineIdle;
+            inlineIdle = null;
+            if (Volatile.Read(ref writerFault) != null || disposed != 0)
+                done = inlineDone;
+        }
+
+        idle?.TrySetResult();
+        done?.TrySetResult();
+    }
+
+    private List<FrameItem>? TakeInlineLeftovers()
+    {
+        lock (inlineGate)
+        {
+            if (inlineCount == 0)
+                return null;
+            var list = new List<FrameItem>(inlineCount);
+            while (inlineCount > 0)
+                list.Add(DequeueInlineLocked());
+            return list;
+        }
+    }
+
+    private ValueTask WriteInlineBatchAsync(FrameItem[] items, int count, int total,
+        CancellationToken cancellationToken)
+    {
+        if (count == 1)
+            return WriteItemAsync(items[0], cancellationToken);
+
+        if (items[0].Buffer!.Length >= items[0].Offset + total)
+            return WriteAppendBatchInlineAsync(items, count, total, cancellationToken);
+
+        return WriteFlattenedBatchInlineAsync(items, count, total, cancellationToken);
+    }
+
+    private async ValueTask WriteAppendBatchInlineAsync(FrameItem[] items, int count, int total,
+        CancellationToken cancellationToken)
+    {
+        var head = items[0];
+        try
+        {
+            AppendIntoFirst(items, count, head);
+            await WriteLockedAsync(head.Buffer!.AsMemory(head.Offset, total), cancellationToken)
+                .ConfigureAwait(false);
+            if (head.FlushImmediately)
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (var i = 0; i < count; i++)
+                ReleaseCollected(items, i);
+            head.Completion?.OnBatchWritten();
+        }
+    }
+
+    private async ValueTask WriteFlattenedBatchInlineAsync(FrameItem[] items, int count, int total,
+        CancellationToken cancellationToken)
+    {
+        var head = items[0];
+        try
+        {
+            await WriteFlattenedAsync(items, count, total, cancellationToken).ConfigureAwait(false);
+            if (head.FlushImmediately)
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            for (var i = 0; i < count; i++)
+                ReleaseCollected(items, i);
+            head.Completion?.OnBatchWritten();
         }
     }
 
@@ -241,8 +599,9 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         Volatile.Write(ref faulted, 1);
         // Complete with the fault so the drain surfaces the IOException, then cancel to abort a
         // write stuck on a stalled peer so the drain can release and return every queued rent.
-        channel.Writer.TryComplete(fault);
+        channel?.Writer.TryComplete(fault);
         SignalSpaceAvailable();
+        inlineDone?.TrySetResult();
         try
         {
             cts.Cancel();
@@ -317,6 +676,14 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         if (framed.Length == 0)
             return;
 
+        if (inlineDrain)
+        {
+            var inlineCopy = Http2WireBufferPool.Shared.Rent(framed.Length);
+            framed.Span.CopyTo(inlineCopy);
+            EnqueueInline(new FrameItem(inlineCopy, 0, framed.Length, flush), flush: true);
+            return;
+        }
+
         if (TryOwnSocket())
         {
             try
@@ -369,7 +736,7 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             if (depth <= MaxQueuedFrames)
             {
                 ObserveDepth(depth);
-                if (channel.Writer.TryWrite(new FrameItem(copy, 0, length, flush)))
+                if (channel!.Writer.TryWrite(new FrameItem(copy, 0, length, flush)))
                     return true;
             }
 
@@ -468,11 +835,11 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         ProxyMetrics.Http2FrameWriterDepthSample(depth, name);
     }
 
-    public Task Completion => drainTask;
+    public Task Completion => inlineDrain ? inlineDone!.Task : drainTask;
 
     private async Task DrainAsync(CancellationToken cancellationToken) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
     {
-        var reader = channel.Reader;
+        var reader = channel!.Reader;
         try
         {
             while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
@@ -785,9 +1152,15 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         SignalSpaceAvailable();
 
+        if (inlineDrain)
+        {
+            await DisposeInlineAsync().ConfigureAwait(false);
+            return;
+        }
+
         // Complete first so the drain writes already-queued frames. Cancelling immediately
         // races WaitToReadAsync and drops leftovers (bytes never hit the socket).
-        channel.Writer.TryComplete();
+        channel!.Writer.TryComplete();
         try
         {
             await drainTask.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); // NOSONAR S8949 -- drain queued frames; cts.Token would abort if already cancelled
@@ -808,6 +1181,58 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         try { await cts.CancelAsync(); }
         catch { /* ignore */ }
 
+        cts.Dispose();
+    }
+
+    private async ValueTask DisposeInlineAsync()
+    {
+        Task? idleTask = null;
+        lock (inlineGate)
+        {
+            if (inlineDraining)
+            {
+                inlineIdle ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                idleTask = inlineIdle.Task;
+            }
+        }
+
+        if (idleTask != null)
+        {
+            try
+            {
+                await idleTask.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                try { await cts.CancelAsync().ConfigureAwait(false); }
+                catch { /* ignore */ }
+                try
+                {
+                    Task? again;
+                    lock (inlineGate)
+                        again = inlineIdle?.Task;
+                    if (again != null)
+                        await again.WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch { /* drain may fault if socket already closed */ }
+            }
+            catch { /* drain may fault if socket already closed */ }
+        }
+
+        var leftovers = TakeInlineLeftovers();
+        if (leftovers != null)
+        {
+            foreach (var item in leftovers)
+            {
+                ReleaseBatchBuffer(item);
+                item.Completion?.OnBatchWritten();
+            }
+        }
+
+        try { await cts.CancelAsync().ConfigureAwait(false); }
+        catch { /* ignore */ }
+
+        inlineDone?.TrySetResult();
         cts.Dispose();
     }
 

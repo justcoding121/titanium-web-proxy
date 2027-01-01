@@ -514,6 +514,8 @@ internal sealed class Http2DeferredOutboundData
                 onBytesForwarded(credit.StreamId, credit.Bytes);
         }
 
+        writer.FlushInline();
+
         FlushEndStreamSentCallbacks(endedStreams, onEndStreamSent);
         return wrote;
     }
@@ -585,7 +587,7 @@ internal sealed class Http2DeferredOutboundData
         Http2FrameHeader.Write(rented, payload.Length, Http2FrameType.Data,
             endStream ? Http2FrameFlag.EndStream : 0, streamId);
         payload.CopyTo(rented.AsSpan(9));
-        writer.EnqueueRented(rented, total);
+        writer.EnqueueRentedDeferred(rented, 0, total);
     }
 
     /// <summary>
@@ -599,6 +601,6 @@ internal sealed class Http2DeferredOutboundData
         var headerOffset = payloadOffset - Http2FrameIntake.FrameHeaderPrefix;
         Http2FrameHeader.Write(rented.AsSpan(headerOffset), payloadLength, Http2FrameType.Data,
             endStream ? Http2FrameFlag.EndStream : 0, streamId);
-        writer.EnqueueRentedSlice(rented, headerOffset, Http2FrameIntake.FrameHeaderPrefix + payloadLength);
+        writer.EnqueueRentedDeferred(rented, headerOffset, Http2FrameIntake.FrameHeaderPrefix + payloadLength);
     }
 }
