@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Threading;
@@ -7,19 +8,27 @@ using System.Threading.Tasks;
 namespace Titanium.Web.Proxy.Http2;
 
 /// <summary>
-///     Presents a blocking <see cref="Stream" /> to the shard loop as a readiness transport. Reads and
-///     writes run only on the owning shard thread; the bounded read timeout lets a parked shard wake to
-///     flush queued writes or observe <see cref="Stop" />.
+///     Presents a blocking <see cref="Stream" /> to the shard loop as a readiness transport. Reads are
+///     performed only on the owning shard thread with a bounded timeout; socket writes are handed to a
+///     bounded asynchronous write pump so a full socket buffer never blocks the shard thread.
 /// </summary>
 internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
 {
+    private const int ReadBufferSize = 16 * 1024;
+    private const int MaxPendingWriteBytes = 512 * 1024;
+
     private readonly Stream inner;
     private readonly AutoResetEvent wake = new(false);
     private readonly ConcurrentQueue<byte[]> ready = new();
+    private readonly ConcurrentQueue<WriteChunk> writes = new();
+    private readonly SemaphoreSlim writeSignal = new(0);
+    private readonly byte[] readBuffer = new byte[ReadBufferSize];
     private byte[]? current;
     private int currentOffset;
     private int eof;
     private int disposed;
+    private int writePumpStarted;
+    private int pendingWriteBytes;
 
     internal Http2ShardStreamTransport(Stream inner)
     {
@@ -36,8 +45,10 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
         currentOffset += count;
         if (currentOffset == current.Length)
         {
+            var spent = current;
             current = null;
             currentOffset = 0;
+            ArrayPool<byte>.Shared.Return(spent);
         }
 
         return count;
@@ -45,19 +56,77 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
 
     public int TryWrite(ReadOnlySpan<byte> source)
     {
-        if (source.IsEmpty)
+        if (source.IsEmpty || Volatile.Read(ref eof) != 0 || Volatile.Read(ref disposed) != 0)
             return 0;
 
+        var pending = Volatile.Read(ref pendingWriteBytes);
+        if (pending >= MaxPendingWriteBytes)
+            return 0;
+
+        var length = Math.Min(source.Length, MaxPendingWriteBytes - pending);
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        source.Slice(0, length).CopyTo(buffer);
+        Interlocked.Add(ref pendingWriteBytes, length);
+        writes.Enqueue(new WriteChunk(buffer, length));
+        EnsureWritePump();
+        writeSignal.Release();
+        return length;
+    }
+
+    private void EnsureWritePump()
+    {
+        if (Interlocked.Exchange(ref writePumpStarted, 1) != 0)
+            return;
+
+        var pump = new Thread(RunWritePump)
+        {
+            IsBackground = true,
+            Name = "titanium-h2-shard-writer"
+        };
+        pump.Start();
+    }
+
+    private void RunWritePump()
+    {
         try
         {
-            inner.Write(source);
-            inner.Flush();
-            return source.Length;
+            while (true)
+            {
+                writeSignal.Wait();
+                if (Volatile.Read(ref disposed) != 0)
+                    break;
+
+                while (writes.TryDequeue(out var chunk))
+                {
+                    try
+                    {
+                        inner.Write(chunk.Buffer, 0, chunk.Length);
+                        inner.Flush();
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                    {
+                        Volatile.Write(ref eof, 1);
+                    }
+                    finally
+                    {
+                        Interlocked.Add(ref pendingWriteBytes, -chunk.Length);
+                        ArrayPool<byte>.Shared.Return(chunk.Buffer);
+                    }
+                }
+            }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        finally
         {
-            Volatile.Write(ref eof, 1);
-            return 0;
+            DrainWrites();
+        }
+    }
+
+    private void DrainWrites()
+    {
+        while (writes.TryDequeue(out var chunk))
+        {
+            Interlocked.Add(ref pendingWriteBytes, -chunk.Length);
+            ArrayPool<byte>.Shared.Return(chunk.Buffer);
         }
     }
 
@@ -65,18 +134,17 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
     {
         if (wake.WaitOne(0))
             return true;
-        if (current != null || !ready.IsEmpty || Volatile.Read(ref eof) != 0)
+        if (current != null || !ready.IsEmpty || Volatile.Read(ref eof) != 0 || Volatile.Read(ref disposed) != 0)
             return true;
 
         var read = 0;
-        var buffer = new byte[16 * 1024];
         try
         {
             if (inner.CanTimeout)
                 inner.ReadTimeout = Math.Max(1, timeoutMilliseconds);
-            read = inner.Read(buffer, 0, buffer.Length);
+            read = inner.Read(readBuffer, 0, readBuffer.Length);
         }
-        catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException)
+        catch (Exception ex) when (ex is IOException or TimeoutException or ObjectDisposedException or InvalidOperationException)
         {
             return false;
         }
@@ -87,7 +155,9 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
             return true;
         }
 
-        ready.Enqueue(read == buffer.Length ? buffer : buffer.AsSpan(0, read).ToArray());
+        var chunk = ArrayPool<byte>.Shared.Rent(read);
+        readBuffer.AsSpan(0, read).CopyTo(chunk);
+        ready.Enqueue(chunk);
         return true;
     }
 
@@ -107,6 +177,7 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
         if (Interlocked.Exchange(ref disposed, 1) != 0)
             return;
 
+        Volatile.Write(ref eof, 1);
         try
         {
             wake.Set();
@@ -115,7 +186,42 @@ internal sealed class Http2ShardStreamTransport : IHttp2ShardTransport
         {
         }
 
+        try
+        {
+            writeSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
         wake.Dispose();
+        DrainReads();
+    }
+
+    private void DrainReads()
+    {
+        if (current != null)
+        {
+            ArrayPool<byte>.Shared.Return(current);
+            current = null;
+            currentOffset = 0;
+        }
+
+        while (ready.TryDequeue(out var chunk))
+            ArrayPool<byte>.Shared.Return(chunk);
+    }
+
+    private readonly struct WriteChunk
+    {
+        internal WriteChunk(byte[] buffer, int length)
+        {
+            Buffer = buffer;
+            Length = length;
+        }
+
+        internal byte[] Buffer { get; }
+
+        internal int Length { get; }
     }
 }
 
@@ -128,6 +234,7 @@ internal sealed class Http2ShardDuplexStream : Stream
 {
     private readonly ConcurrentQueue<byte[]> inbound = new();
     private readonly object gate = new();
+    private readonly CancellationTokenSource closedCts = new();
     private TaskCompletionSource<bool>? pendingRead;
     private byte[]? current;
     private int currentOffset;
@@ -142,7 +249,7 @@ internal sealed class Http2ShardDuplexStream : Stream
     internal void OnFrame(Http2ShardFrame frame)
     {
         var payload = frame.Payload.Span;
-        var bytes = new byte[9 + payload.Length];
+        var bytes = ArrayPool<byte>.Shared.Rent(9 + payload.Length);
         bytes[0] = (byte)(payload.Length >> 16);
         bytes[1] = (byte)(payload.Length >> 8);
         bytes[2] = (byte)payload.Length;
@@ -163,6 +270,14 @@ internal sealed class Http2ShardDuplexStream : Stream
         lock (gate)
         {
             eof = true;
+        }
+
+        try
+        {
+            closedCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
 
         SignalReader();
@@ -193,8 +308,10 @@ internal sealed class Http2ShardDuplexStream : Stream
         currentOffset += count;
         if (currentOffset == current.Length)
         {
+            var spent = current;
             current = null;
             currentOffset = 0;
+            ArrayPool<byte>.Shared.Return(spent);
         }
 
         return true;
@@ -204,6 +321,7 @@ internal sealed class Http2ShardDuplexStream : Stream
     {
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (TryReadChunk(buffer.Span, out var count))
                 return count;
 
@@ -219,7 +337,7 @@ internal sealed class Http2ShardDuplexStream : Stream
                 waitTask = pendingRead.Task;
             }
 
-            await waitTask.ConfigureAwait(false);
+            await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 

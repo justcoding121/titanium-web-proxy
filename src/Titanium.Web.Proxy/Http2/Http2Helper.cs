@@ -279,9 +279,10 @@ namespace Titanium.Web.Proxy.Http2
                 connectionState.Http2RelayValidation = PolicyMode.Disabled;
             }
 
-            // Admit the connection-level shard-affine loop for the client leg. Socket readiness, record
-            // reads, HTTP/2 frame parsing and writes then run on the pinned shard thread; the relay reads
-            // complete frames from the shard and posts its writes back to the shard's own queue.
+            // Admit the connection-level shard-affine loop for the client leg. Socket read readiness,
+            // record reads, HTTP/2 frame parsing and the write queue run on the pinned shard thread;
+            // the relay reads complete frames from the shard and posts its writes back to the shard's
+            // own queue. Remaining relay-side HPACK/stream/flow-control work still runs off-shard.
             Http2ShardConnectionLoop? shardLoop = null;
             if (clientStream is not NullOriginStream)
             {

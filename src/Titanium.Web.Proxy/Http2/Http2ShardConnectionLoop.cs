@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -87,7 +88,7 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private readonly IHttp2ShardTransport transport;
     private readonly Http2ShardLoopHooks hooks;
     private readonly ConcurrentQueue<Action> posted = new();
-    private readonly ConcurrentQueue<byte[]> writes = new();
+    private readonly ConcurrentQueue<WriteBatch> writes = new();
     private readonly AutoResetEvent threadWake = new(false);
     private readonly Thread thread;
     private byte[] inbound = new byte[64 * 1024];
@@ -95,10 +96,11 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
     private int inboundEnd;
     private byte[] framePayload = new byte[16 * 1024];
     private byte[]? pendingWrite;
+    private int pendingWriteLength;
     private int pendingWriteOffset;
     private int stopping;
     private int disposed;
-    private long framesRead;
+    private int framesRead;
     private long bytesWritten;
 
     private Http2ShardConnectionLoop(IHttp2ShardTransport transport, Http2ShardLoopHooks hooks,
@@ -177,18 +179,22 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         if (bytes.IsEmpty || Volatile.Read(ref stopping) != 0)
             return;
 
-        writes.Enqueue(bytes.ToArray());
+        var buffer = ArrayPool<byte>.Shared.Rent(bytes.Length);
+        bytes.Span.CopyTo(buffer);
+        writes.Enqueue(new WriteBatch(buffer, bytes.Length));
         WakeShard();
     }
 
-    internal void Stop()
+    internal bool Stop()
     {
         if (Interlocked.Exchange(ref stopping, 1) != 0)
-            return;
+            return !thread.IsAlive;
 
         WakeShard();
         if (thread.IsAlive && thread.ManagedThreadId != Environment.CurrentManagedThreadId)
             thread.Join(TimeSpan.FromSeconds(5));
+
+        return !thread.IsAlive;
     }
 
     private void WakeShard()
@@ -302,7 +308,6 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         var read = transport.TryRead(inbound.AsSpan(inboundEnd));
         if (read < 0)
         {
-            hooks.OnClosed?.Invoke(null);
             Interlocked.Exchange(ref stopping, 1);
             return false;
         }
@@ -365,12 +370,16 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         var progressed = false;
         while (true)
         {
-            var item = pendingWrite;
-            if (item == null && !writes.TryDequeue(out item))
-                return progressed;
+            if (pendingWrite == null)
+            {
+                if (!writes.TryDequeue(out var batch))
+                    return progressed;
+                pendingWrite = batch.Buffer;
+                pendingWriteLength = batch.Length;
+                pendingWriteOffset = 0;
+            }
 
-            pendingWrite = item;
-            var slice = item.AsSpan(pendingWriteOffset);
+            var slice = pendingWrite.AsSpan(pendingWriteOffset, pendingWriteLength - pendingWriteOffset);
             var written = transport.TryWrite(slice);
             if (written <= 0)
                 return progressed;
@@ -378,14 +387,32 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
             pendingWriteOffset += written;
             Interlocked.Add(ref bytesWritten, written);
             progressed = true;
-            if (pendingWriteOffset < item.Length)
+            if (pendingWriteOffset < pendingWriteLength)
                 return progressed;
 
-            var batch = item.Length;
+            var batchLength = pendingWriteLength;
+            ArrayPool<byte>.Shared.Return(pendingWrite);
             pendingWrite = null;
+            pendingWriteLength = 0;
             pendingWriteOffset = 0;
-            hooks.OnWritten?.Invoke(batch);
+            hooks.OnWritten?.Invoke(batchLength);
+            if (Volatile.Read(ref stopping) != 0)
+                return progressed;
         }
+    }
+
+    private void ReleaseWrites()
+    {
+        if (pendingWrite != null)
+        {
+            ArrayPool<byte>.Shared.Return(pendingWrite);
+            pendingWrite = null;
+            pendingWriteLength = 0;
+            pendingWriteOffset = 0;
+        }
+
+        while (writes.TryDequeue(out var batch))
+            ArrayPool<byte>.Shared.Return(batch.Buffer);
     }
 
     public void Dispose()
@@ -393,8 +420,29 @@ internal sealed class Http2ShardConnectionLoop : IDisposable
         if (Interlocked.Exchange(ref disposed, 1) != 0)
             return;
 
-        Stop();
+        var exited = Stop();
+        if (!exited)
+        {
+            // The shard thread is still running (or is the current thread); disposing the wake handle
+            // or the transport now would race its next TurnForEvents/TryRead/TryWrite call.
+            return;
+        }
+
+        ReleaseWrites();
         transport.Dispose();
         threadWake.Dispose();
+    }
+
+    private readonly struct WriteBatch
+    {
+        internal WriteBatch(byte[] buffer, int length)
+        {
+            Buffer = buffer;
+            Length = length;
+        }
+
+        internal byte[] Buffer { get; }
+
+        internal int Length { get; }
     }
 }
