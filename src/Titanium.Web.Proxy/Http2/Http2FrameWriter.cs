@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Diagnostics;
+using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Network.Tcp;
 
 namespace Titanium.Web.Proxy.Http2;
@@ -71,8 +72,16 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     private Action<Exception>? faultHandler;
 
     public Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock = null)
-        : this(output, writeLock, LinuxEpollStream.FindOwner(output) != null)
+        : this(output, writeLock, DetectInlineDrain(output))
     {
+    }
+
+    private static bool DetectInlineDrain(System.IO.Stream output)
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+        var transport = output is HttpStream httpStream ? httpStream.Transport : output;
+        return LinuxEpollStream.FindOwner(transport) != null;
     }
 
     internal Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock, bool inlineDrain)
