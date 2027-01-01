@@ -20,7 +20,7 @@ namespace Titanium.Net.Http;
 /// <summary>
 /// HTTP client that always uses the managed TLS stack.
 /// The handshake offers TLS 1.3 and modern AEAD TLS 1.2. <c>SslProtocols.None</c> offers both. TLS 1.0 and TLS 1.1 are rejected.
-/// HTTP/1.1 and HTTP/2 go through an inner handler whose connect callback owns the <see cref="TlsStream"/>.
+/// HTTP/1.1 goes through an inner handler whose connect callback owns the <see cref="TlsStream"/>. HTTPS HTTP/2 goes through a managed HTTP/2 client over that stream.
 /// HTTP/3 uses a managed QUIC connection. One connection is reused per authority.
 /// Disposing the handler again is safe. A later request is rejected, and the origin is not contacted again.
 /// </summary>
@@ -31,7 +31,7 @@ namespace Titanium.Net.Http;
 /// Cookies and decompression stay on the inner handler. A cleartext hop from HTTP/3 still decompresses gzip and sends a cookie stored for that http URI. A Set-Cookie on that hop is stored for the next request. A direct HTTP/3 request leaves <see cref="CookieContainer"/> unchanged. An HTTPS HTTP/1.1 request sends a stored cookie, and a <c>Set-Cookie</c> on that response is stored. An HTTPS HTTP/2 request sends a stored cookie, and a <c>Set-Cookie</c> on that response is stored. <see cref="UseCookies"/> false leaves that stored cookie off the request, and <c>Set-Cookie</c> stays out of the container.
 /// Port 443 stays on that URI when the caller used the default HTTPS port.
 /// <c>Host</c> stays the caller's host. An HTTPS HTTP/1.1 request sends that host. An HTTP/3 redirect does not send a caller Host, and the next hop's <c>:authority</c> is the URI authority. A direct HTTP/3 request uses the URI as <c>:authority</c> and leaves a caller Host off the request. A caller header is sent on HTTP/3. An HTTP/3 request sends every value of a repeated header. An HTTPS HTTP/1.1 request sends every value of a repeated header. Connection, Upgrade, Keep-Alive, Proxy-Connection, and Transfer-Encoding are left off. An HTTPS HTTP/1.1 request sends a caller header. An HTTP/3 POST sends Content-Type with the body. An HTTPS HTTP/1.1 POST sends Content-Type with the body. An empty HTTP/3 POST sends no DATA frame. An HTTP/3 request keeps the query on <c>:path</c>. An HTTPS HTTP/1.1 request keeps the query.
-/// The inner handler sends <c>:scheme http</c> on HTTP/2, and there is no hook to change it.
+/// An HTTPS HTTP/2 request sends <c>:scheme https</c> over the managed stream.
 /// A 400 or 421 on GET, HEAD, OPTIONS, or TRACE is retried once over HTTP/1.1 when the request allows a lower version.
 /// An exact HTTP/2 request that the server resets does not fall back to HTTP/1.1.
 /// A POST that allows a lower version is not retried after that reset.
@@ -82,6 +82,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
     private readonly SocketsHttpHandler _sockets = new();
     private readonly HttpMessageInvoker _inner;
     private readonly Http3Pool _pool = new();
+    private readonly Http2Pool _h2Pool = new();
     private readonly ConcurrentDictionary<string, AlpnEntry> _alpn = new();
     private readonly AltSvcCache _alt = new();
     private SslClientAuthenticationOptions _sslOptions = new();
@@ -105,6 +106,22 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     /// <summary>HTTP/3 connections kept for reuse. Internal so the HTTP/3 client can rent one.</summary>
     internal Http3Pool Pool => _pool;
+
+    /// <summary>HTTP/2 connections kept for reuse. Internal so the HTTP/2 client can rent one.</summary>
+    internal Http2Pool Http2Pool => _h2Pool;
+
+    /// <summary>The resumption cache the HTTP/2 client shares.</summary>
+    internal MemoryTlsSessionCache? SessionsForClient => Sessions;
+
+    /// <summary>Copies the handler's TLS options for an HTTP/2 handshake.</summary>
+    internal SslClientAuthenticationOptions BuildClientSslOptions(string host, List<SslApplicationProtocol> protocols) =>
+        CopySslOptions(_sslOptions, host, AllowTlsResume, protocols);
+
+    /// <summary>Records the ALPN protocol selected for an authority.</summary>
+    internal void RememberProtocol(Uri? uri, SslApplicationProtocol protocol) => Remember(AuthorityKey(uri), protocol);
+
+    /// <summary>Retires pooled HTTP/2 connections for an authority before a downgrade retry.</summary>
+    internal void RetireHttp2(Uri? uri) => _h2Pool.Retire(uri);
 
     /// <summary>Gets or sets the TLS options copied onto each managed handshake. The handler chooses ALPN. A certificate in <see cref="SslClientAuthenticationOptions.ClientCertificates"/> is presented when the server asks for one. <see cref="SslClientAuthenticationOptions.LocalCertificateSelectionCallback"/> chooses which certificate is presented. A certificate without a private key is skipped. <see cref="SslClientAuthenticationOptions.TargetHost"/> is the name sent on the handshake, including HTTP/3. The connection still goes to the URI host. <see cref="SslClientAuthenticationOptions.EnabledSslProtocols"/> offers TLS 1.3 and modern AEAD TLS 1.2. <c>SslProtocols.None</c> offers both. TLS 1.0 and TLS 1.1 are rejected before the request is sent. A <see cref="SslClientAuthenticationOptions.TargetHost"/> that is empty sends the URI host on an HTTP/3 handshake, on an HTTP/1.1 handshake, and on an HTTP/2 handshake. Assigning null to <see cref="SslOptions"/> is rejected.</summary>
     public SslClientAuthenticationOptions SslOptions
@@ -544,6 +561,21 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         VersionChoice choice,
         CancellationToken cancellationToken)
     {
+        if (IsHttps(request) && choice.Version.Major == 2)
+        {
+            HttpResponseMessage directResponse = await Http2Client.SendAsync(this, request, cancellationToken).ConfigureAwait(false);
+            directResponse.RequestMessage = request;
+            if (!AllowAutoRedirect || request.RequestUri is null || !IsRedirect(directResponse.StatusCode))
+            {
+                NoteAltSvc(request, directResponse);
+                return directResponse;
+            }
+
+            directResponse = await FollowRedirectsAsync(request, directResponse, cancellationToken).ConfigureAwait(false);
+            NoteAltSvc(request, directResponse);
+            return directResponse;
+        }
+
         HttpRequestMessage innerRequest = RentInner(request, choice.Version, choice.Policy);
         HttpResponseMessage direct;
         try
@@ -760,6 +792,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         catch (HttpRequestException ex) when (choice.UsedH2 && choice.CanFallBack && IsReplaySafe(request.Method) && ex.HttpRequestError == HttpRequestError.HttpProtocolError)
         {
             retried = true;
+            RetireHttp2(request.RequestUri);
             RememberHttp11(request.RequestUri);
             response = await SendCoreAsync(request, HttpVersion.Version11, HttpVersionPolicy.RequestVersionExact, cancellationToken).ConfigureAwait(false);
         }
@@ -767,6 +800,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         if (!retried && choice.UsedH2 && choice.CanFallBack && IsReplaySafe(request.Method) && IsSchemeRejection(response.StatusCode))
         {
             response.Dispose();
+            RetireHttp2(request.RequestUri);
             RememberHttp11(request.RequestUri);
             response = await SendCoreAsync(request, HttpVersion.Version11, HttpVersionPolicy.RequestVersionExact, cancellationToken).ConfigureAwait(false);
         }
@@ -814,6 +848,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         if (disposing && Interlocked.Exchange(ref _disposeOnce, 1) == 0)
         {
             _pool.Dispose();
+            _h2Pool.Dispose();
             _inner.Dispose();
             _sockets.Dispose();
             _sessions?.Dispose();
@@ -829,6 +864,13 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         HttpVersionPolicy policy,
         CancellationToken cancellationToken)
     {
+        if (version.Major == 2 && IsHttps(request))
+        {
+            HttpResponseMessage h2 = await Http2Client.SendAsync(this, request, cancellationToken).ConfigureAwait(false);
+            h2.RequestMessage = request;
+            return h2;
+        }
+
         HttpRequestMessage innerRequest = CreateInnerRequest(request, version, policy);
         try
         {
@@ -887,7 +929,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
 
     private static bool WantsHttp3(HttpRequestMessage request) => request.Version.Major == 3 && IsHttps(request);
 
-    private bool ProxyApplies(Uri? requestUri)
+    internal bool ProxyApplies(Uri? requestUri)
     {
         if (!UseProxy || Proxy is null || requestUri is null || Proxy.IsBypassed(requestUri))
         {
@@ -1299,7 +1341,7 @@ public sealed class TitaniumHttpHandler : HttpMessageHandler
         public long ExpiresAt { get; }
     }
 
-    private sealed class ServerChoseHttp11Exception : HttpRequestException
+    internal sealed class ServerChoseHttp11Exception : HttpRequestException
     {
         public ServerChoseHttp11Exception()
             : base("The server selected HTTP/1.1.")

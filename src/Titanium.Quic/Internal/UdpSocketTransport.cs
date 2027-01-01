@@ -2549,7 +2549,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
     /// Datagrams a Windows or macOS socket already holds. One slice per datagram, the source address kept beside it, rented from a pool, which is the
     /// shape <see cref="LinuxUdp.ReceiveBatch"/> gives the caller on Linux. A read stops when the socket would block, so the queue is drained and not waited on.
     /// </summary>
-    private sealed class PlainReceiveBatch
+    internal sealed class PlainReceiveBatch
     {
         internal const int Capacity = LinuxUdp.ReceiveBatch.Capacity;
 
@@ -2557,7 +2557,7 @@ internal sealed class UdpSocketTransport : IUdpPacketTransport, IBatchReceiveUdp
         // keeps a 32-wide batch in one 64 KiB buffer instead of a 2 MiB slab.
         private const int SliceBytes = 2048;
 
-        private static readonly PlainReceiveBatch?[] Pool = new PlainReceiveBatch?[8];
+        private static readonly PlainReceiveBatch?[] Pool = new PlainReceiveBatch?[128];
 
         private readonly byte[] _storage = GC.AllocateUninitializedArray<byte>(Capacity * SliceBytes);
 

@@ -2361,6 +2361,60 @@ public class H1InlineReactorTests
         CollectionAssert.Contains(closed, origin, "reactor stop drains and closes idle origin descriptors");
     }
 
+    [TestMethod]
+    public void H1InlineRelayTarget_ReturnOriginIgnoresInvalidAndEvictsOldestAtCapacity()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endPoint, IPAddress.Loopback, 8080, lane);
+        var closed = new List<int>();
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => 30,
+            closeOrigin: fd => closed.Add(fd));
+
+        target.ReturnOrigin(-1);
+        Assert.AreEqual(0, target.IdleOriginCount, "a negative descriptor is ignored");
+
+        for (var fd = 1; fd <= 8; fd++)
+        {
+            target.ReturnOrigin(fd);
+        }
+
+        Assert.AreEqual(8, target.IdleOriginCount, "the pool holds its capacity");
+        target.ReturnOrigin(9);
+        Assert.AreEqual(8, target.IdleOriginCount, "the pool never exceeds its capacity");
+        CollectionAssert.AreEqual(new[] { 1 }, closed, "the oldest idle origin is closed when the pool is full");
+        Assert.AreEqual(9, target.TryRentOrigin(), "the newest descriptor is queued last and rented first");
+    }
+
+    [TestMethod]
+    public void H1InlineRelayTarget_DrainIdleOriginsWithoutCloserClearsThePool()
+    {
+        using var proxy = new ProxyServer(false, false, false) { EnableHttp2 = false };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 8080,
+            ForwardCleartext = true,
+        };
+        var lane = new H1FlatWireRelay.InlineRelayLane(null, null, null);
+        var inlineEndpoint = new H1InlineEndpoint(proxy, endPoint, IPAddress.Loopback, 8080, lane);
+        var target = new H1InlineRelayTarget(lane, inlineEndpoint.EndPoint, static () => 30);
+
+        target.ReturnOrigin(5);
+        target.ReturnOrigin(6);
+        Assert.AreEqual(2, target.IdleOriginCount);
+
+        target.DrainIdleOrigins();
+        Assert.AreEqual(0, target.IdleOriginCount,
+            "a target with no origin closer still clears every idle descriptor on drain");
+    }
+
     private sealed class PoolingInlineKernel : IH1InlineKernel
     {
         private readonly Dictionary<int, Queue<RecvStep>> _recv = new();
@@ -4492,6 +4546,19 @@ public class H1InlineReactorTests
                 ForwardCleartext = false,
             },
             out _, out _, out _));
+
+        // A passthrough listener relays raw bytes; the HTTP/1 relay must never own its port in any configuration.
+        var passthrough = new TransparentProxyEndPoint(IPAddress.Loopback, 0, false)
+        {
+            Passthrough = true,
+            ForwardHost = "127.0.0.1",
+            ForwardPort = 443,
+            ForwardCleartext = false,
+        };
+        Assert.IsFalse(H1InlineEndpoint.IsEligible(server, passthrough, out _, out _, out _),
+            "a passthrough listener must keep the session path.");
+        Assert.IsFalse(H1FlatWireRelay.IsConnectionEligible(server, passthrough, null, null),
+            "the flat HTTP relay must never serve a passthrough listener.");
 
         // A TLS listener on the platform stack has no detachable traffic keys.
         using var platformServer = new ProxyServer(false, false, false)

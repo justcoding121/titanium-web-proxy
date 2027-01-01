@@ -320,6 +320,18 @@ internal enum ProbeMode
     TwpCliDialectTwpHttp1,
     /// <summary>Load generator → origin child only (no proxy); calibration ceiling for reverse peers.</summary>
     OriginDirect,
+    /// <summary>No-proxy H1 TLS client-handler arm: load generator → HTTPS HTTP/1 origin child.</summary>
+    OriginDirectH1Tls,
+    /// <summary>No-proxy H2 TLS client-handler arm: load generator → HTTPS HTTP/2 origin child.</summary>
+    OriginDirectH2Tls,
+    /// <summary>No-proxy H3 client-handler arm: load generator → managed QUIC HTTP/3 origin child.</summary>
+    OriginDirectH3,
+    /// <summary>
+    /// Direct client-handler pair: H1 TLS, H2 TLS, and H3 origin-direct arms, run with
+    /// <c>--client-tls managed</c> and <c>--client-tls dotnet</c> to compare
+    /// <c>TitaniumHttpHandler</c> with <c>SocketsHttpHandler</c>.
+    /// </summary>
+    CompareHandler,
     /// <summary>Managed reverse peer H2 TLS → HTTPS HTTP/2 origin.</summary>
     YarpReverseHttp2ToHttps,
     ExplicitPoolSweep,
@@ -774,7 +786,9 @@ internal static class RampOrchestrator
         ProbeLog.Info(MachineInfo.FormatReport(nginxVersion, haproxyVersion, envoyVersion));
         MachineInfo.EnsureWikiHostFramework();
         ProbeLog.Info("Close browsers and other heavy apps before a publishable run.");
-        if (options.Mode is ProbeMode.CompareSaturation or ProbeMode.OriginDirect)
+        if (options.Mode is ProbeMode.CompareSaturation or ProbeMode.OriginDirect
+            or ProbeMode.OriginDirectH1Tls or ProbeMode.OriginDirectH2Tls or ProbeMode.OriginDirectH3
+            or ProbeMode.CompareHandler)
         {
             ProbeLog.Info(
                 "Process split: origin-direct arms are two OS processes (load generator + origin child); proxy arms remain three.");
@@ -1487,6 +1501,15 @@ internal static class RampOrchestrator
         return mode switch
         {
             ProbeMode.OriginDirect => [new("origin-direct", ProbeMode.OriginDirect, null)],
+            ProbeMode.OriginDirectH1Tls => [new("origin-direct-h1tls", ProbeMode.OriginDirectH1Tls, null)],
+            ProbeMode.OriginDirectH2Tls => [new("origin-direct-h2tls", ProbeMode.OriginDirectH2Tls, null)],
+            ProbeMode.OriginDirectH3 => [new("origin-direct-h3", ProbeMode.OriginDirectH3, null)],
+            ProbeMode.CompareHandler =>
+            [
+                new("origin-direct-h1tls", ProbeMode.OriginDirectH1Tls, null),
+                new("origin-direct-h2tls", ProbeMode.OriginDirectH2Tls, null),
+                new("origin-direct-h3", ProbeMode.OriginDirectH3, null)
+            ],
             ProbeMode.CompareSaturation => BuildSaturationArms(nginxAvailable, bombardierAvailable,
                 nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable, envoyAvailable, envoyHttp3Available),
             ProbeMode.ReverseHttp1 => [new("twp-reverse-http1", ProbeMode.ReverseHttp1, null)],
@@ -3336,6 +3359,8 @@ internal static class RampOrchestrator
         // Lossy H3: force raw QuicConnection client. HttpClient+UDP-shim works on Linux/laptop
         // but collapses on windows-latest GHA (sustain ~1).
         var forceLossyQuicGenerator = workload.IsLossy && http3Client;
+        var clientProcessMetrics = arm.Mode is ProbeMode.OriginDirectH1Tls or ProbeMode.OriginDirectH2Tls
+            or ProbeMode.OriginDirectH3;
 
         try
         {
@@ -3412,11 +3437,20 @@ internal static class RampOrchestrator
             };
 
             // Column names stay proxy_*; origin-direct samples the origin child PID.
-            var samplePid = stack.IsOriginDirect ? stack.OriginProcessId : stack.ProxyProcessId;
+            // The handler-direct arms measure the load-generator process itself and write the
+            // client_* columns, never the origin child.
+            var samplePid = clientProcessMetrics
+                ? Environment.ProcessId
+                : stack.IsOriginDirect ? stack.OriginProcessId : stack.ProxyProcessId;
+            var sampleDescendants = !clientProcessMetrics;
 
             ProbeLog.Info(
                 $"  target={targetUri} workload={workload.Suffix} proxy={(stack.ExplicitProxyUrl ?? "(direct-to-listen)")} http={stack.RequestHttpVersion} generator={generatorLabel} maxCached={(maxCached?.ToString() ?? "default")}");
-            if (stack.IsOriginDirect)
+            if (clientProcessMetrics)
+            {
+                ProbeLog.Info($"  attach: client-only pid={samplePid}");
+            }
+            else if (stack.IsOriginDirect)
             {
                 ProbeLog.Info($"  attach: origin-only pid={stack.OriginProcessId}");
             }
@@ -3450,7 +3484,7 @@ internal static class RampOrchestrator
                 // that no request ever incurred.
                 var handshakeWindow = workload.IsHandshake;
                 var sampledBefore = handshakeWindow && samplePid is int beforePid
-                    ? ProcessResourceSampler.Capture(beforePid)
+                    ? ProcessResourceSampler.Capture(beforePid, sampleDescendants)
                     : null;
                 var measureClock = handshakeWindow ? Stopwatch.StartNew() : null;
                 var lsassBefore = lsass?.Capture();
@@ -3481,7 +3515,8 @@ internal static class RampOrchestrator
                 }
 
                 Task<ProcessResourceSample?>? sampleTask = !handshakeWindow && samplePid is int pid
-                    ? ProcessResourceSampler.SampleDuringAsync(pid, options.StepDuration, cancellationToken)
+                    ? ProcessResourceSampler.SampleDuringAsync(pid, options.StepDuration, cancellationToken,
+                        sampleDescendants)
                     : null;
 
                 // Bound the measure even if the generator ignores CancellationToken (MsQuic/bombardier stalls).
@@ -3496,7 +3531,7 @@ internal static class RampOrchestrator
                 else if (handshakeWindow && sampledBefore is not null && samplePid is int afterPid)
                 {
                     var elapsed = measureClock!.Elapsed;
-                    sampled = ProcessResourceSampler.Capture(afterPid) is { } sampledAfter
+                    sampled = ProcessResourceSampler.Capture(afterPid, sampleDescendants) is { } sampledAfter
                         ? ProcessResourceSampler.FromWindow(sampledBefore, sampledAfter, elapsed)
                         : null;
                 }
@@ -3526,6 +3561,7 @@ internal static class RampOrchestrator
                 LoadResult result;
                 ProcessResourceSample? resources = null;
                 LsassCpuSample? lsassSample = null;
+                ProcessResourceSample? clientResources = null;
                 try
                 {
                     if (useQuic)
@@ -3582,6 +3618,12 @@ internal static class RampOrchestrator
                         NegotiatedVersionHint: stack.RequestHttpVersion.ToString());
                 }
 
+                if (clientProcessMetrics)
+                {
+                    clientResources = resources;
+                    resources = null;
+                }
+
                 var meetsSlo = result.ErrorRatePercent < options.MaxErrorRatePercent && result.P99Ms <= p99Slo;
                 // A window that completed nothing even after the retries is a stalled generator, not
                 // a capacity result. Record the row (so the CSV shows what happened) but do not treat
@@ -3593,11 +3635,11 @@ internal static class RampOrchestrator
                     ProbeLog.Info($"  c={concurrency} wedged (0 completed) after retries; continuing the ramp");
                 }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
-                    stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample);
+                    stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample, clientResources);
                 await csv.FlushAsync(cancellationToken);
 
                 var resourceHint = "";
-                if (resources is { } r)
+                if ((resources ?? clientResources) is { } r)
                 {
                     resourceHint = r.AvgCpuPercent is { } pct
                         ? string.Create(CultureInfo.InvariantCulture,
@@ -3623,7 +3665,7 @@ internal static class RampOrchestrator
                 if (peak == null || result.Rps > peak.Rps)
                 {
                     peak = result;
-                    peakResources = resources;
+                    peakResources = resources ?? clientResources;
                 }
 
                 if (meetsSlo)

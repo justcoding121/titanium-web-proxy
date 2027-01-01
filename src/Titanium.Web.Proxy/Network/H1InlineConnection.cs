@@ -4271,6 +4271,15 @@ internal sealed class H1InlineConnection
 
             if (result.ContentType != 23)
             {
+                if (result.ContentType == 21)
+                {
+                    // A TLS alert (close_notify or fatal) is terminal. The streaming path drops it, and a pre-stream
+                    // alert must match so a request record coalesced with close_notify in one read drops inline
+                    // instead of being handed back to the session path.
+                    Drop();
+                    return false;
+                }
+
                 // A post-handshake control record (KeyUpdate, etc.) is not application data; the session path
                 // owns that state machine, so hand the connection back.
                 HandOff(H1InlineHandoffReason.ProtocolError);
