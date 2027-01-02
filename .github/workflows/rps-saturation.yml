@@ -339,6 +339,7 @@ jobs:
     # PR → beta/stable: compare-spot; dispatch: inputs.mode
     permissions:
       contents: read
+      actions: read
     env:
       RPS_MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.mode || 'compare-spot' }}
       RPS_CONCURRENCY: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.concurrency || '8,16,32,64' }}
@@ -874,6 +875,37 @@ jobs:
           fi
           envoy --version
           echo "Native reverse peer present (Homebrew or pinned darwin-arm64); H3 arms run when QuicListener is supported."
+
+      # Native reverse peer is built by rps-peer-build.yml as a Linux x64 artifact.
+      # Pin the shipping Linux peer build run and verify its sha256 before putting it
+      # on PATH so compare jobs detect the exact binary the Step 1 results used.
+      - name: Install native reverse peer (Linux)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected_sha256="81e7e0ff395eb5c705d00e96f55921d64bbc4171ae65c2fbd7783d4500e9ac3d"
+          run_id="53262687865"
+          dest="${RUNNER_TEMP}/pingora-peer"
+          mkdir -p "$dest"
+          gh run download "$run_id" --name pingora-peer-linux-x64 --dir "$dest"
+          bin="$(find "$dest" -type f -name pingora-peer | head -n 1)"
+          if [ -z "$bin" ]; then
+            echo "pingora-peer binary missing from artifact" >&2
+            exit 1
+          fi
+          chmod +x "$bin"
+          actual_sha256="$(sha256sum "$bin" | awk '{print $1}')"
+          if [ "$actual_sha256" != "$expected_sha256" ]; then
+            echo "pingora-peer sha256 mismatch: expected $expected_sha256, got $actual_sha256" >&2
+            exit 1
+          fi
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          export PATH="$(dirname "$bin"):$PATH"
+          ver="$("$bin" --version)"
+          echo "Native reverse peer detected: $ver"
+          echo "Native reverse peer sha256: $actual_sha256"
 
       - name: Ensure MsQuic
         uses: ./.github/actions/ensure-msquic
