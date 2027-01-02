@@ -293,7 +293,7 @@ if (($PSVersionTable.PSVersion.Major -ge 6) -and $IsMacOS -and $probeDirForDyld)
     $dyldParts = @($prevDyldFallback -split ':' | Where-Object { $_ })
     if ($dyldParts -notcontains $probeDirForDyld) {
         $env:DYLD_FALLBACK_LIBRARY_PATH = if ($dyldParts.Count -gt 0) {
-            "$probeDirForDyld:" + ($dyldParts -join ':')
+            "${probeDirForDyld}:" + ($dyldParts -join ':')
         }
         else {
             $probeDirForDyld
