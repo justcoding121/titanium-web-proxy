@@ -1,0 +1,129 @@
+name: RPS native peer work-stealing spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  worksteal:
+    name: native peer work-stealing (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/RpsLoadProbe/peers/pingora/target
+          key: native-peer-worksteal-${{ runner.os }}-${{ hashFiles('tools/RpsLoadProbe/peers/pingora/Cargo.toml', 'tools/RpsLoadProbe/peers/pingora/Cargo.lock', 'tools/RpsLoadProbe/peers/pingora/src/main.rs') }}
+
+      - name: Configure Perl for vendored OpenSSL
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # Git bash ships a stripped Perl that cannot run OpenSSL's Configure.
+          # Prefer Strawberry Perl, installing it if the runner image lacks it.
+          perl_exe="C:/strawberry/perl/bin/perl.exe"
+          if [ ! -f "$perl_exe" ]; then
+            choco install strawberryperl -y --no-progress
+          fi
+          if [ ! -f "$perl_exe" ]; then
+            echo "Strawberry Perl not found at $perl_exe" >&2
+            exit 1
+          fi
+          "$perl_exe" -MLocale::Maketext::Simple -e 'print qq(perl ok\n)'
+          "$perl_exe" -v | head -n 2
+          echo "OPENSSL_SRC_PERL=$perl_exe" >> "$GITHUB_ENV"
+          echo "C:/strawberry/perl/bin" >> "$GITHUB_PATH"
+
+      - name: Build native reverse peer
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: cargo build --release --verbose --locked
+
+      - name: Build RpsLoadProbe
+        run: dotnet build -c Release tools/RpsLoadProbe/RpsLoadProbe.csproj --warnaserror
+
+      - name: Ensure MsQuic
+        uses: ./.github/actions/ensure-msquic
+
+      - name: Log runner shape
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor
+          Write-Host "OS=$($os.Caption) $($os.Version)"
+          Write-Host "LogicalProcessors=$($cs.NumberOfLogicalProcessors)"
+          Write-Host "RAM_GiB=$([math]::Round($cs.TotalPhysicalMemory / 1GB, 1))"
+          Write-Host "CPU=$($cpu.Name)"
+
+      - name: Alternate work-stealing on and off (5 pairs)
+        shell: pwsh
+        env:
+          PEER_DIR: tools/RpsLoadProbe/peers/pingora/target/release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probe = 'tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.exe'
+          $peerDir = (Resolve-Path $env:PEER_DIR).Path
+          $env:PATH = "$peerDir;$env:PATH"
+          $outRoot = 'tools/RpsLoadProbe/results'
+          New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
+          for ($pair = 1; $pair -le 5; $pair++) {
+            foreach ($mode in @('on', 'off')) {
+              $label = "pair-$pair-$mode"
+              $dir = Join-Path $outRoot $label
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              $env:TWP_PINGORA_WORK_STEALING = $mode
+              Write-Host "=== $label (work-stealing $mode) ==="
+              & $probe --ramp --mode compare-product --tier all --concurrency 64 --warmup-sec 3 --duration-sec 10 --repeats 1 --arm-contains 'pingora-reverse-http1$' --results-dir $dir
+              if ($LASTEXITCODE -ne 0) { throw "probe failed for $label (exit $LASTEXITCODE)" }
+            }
+          }
+
+      - name: Require zero errors in every CSV
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csvs = @(Get-ChildItem -Path 'tools/RpsLoadProbe/results' -Recurse -Filter 'rps-ramp-*.csv')
+          if ($csvs.Count -ne 10) { throw "expected 10 CSVs (5 pairs x on/off), found $($csvs.Count)" }
+          $bad = @()
+          foreach ($csv in $csvs) {
+            $rows = @(Import-Csv -LiteralPath $csv.FullName)
+            if ($rows.Count -eq 0) { $bad += "$($csv.FullName): no data rows"; continue }
+            foreach ($row in $rows) {
+              if ([long]$row.errors -ne 0 -or [double]$row.error_rate_pct -ne 0 -or [long]$row.ok -le 0) {
+                $bad += "$($csv.FullName): arm=$($row.arm) ok=$($row.ok) errors=$($row.errors) error_rate_pct=$($row.error_rate_pct)"
+              }
+            }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host $_ }
+            throw "non-zero errors or empty rows: $($bad.Count)"
+          }
+          Write-Host "All $($csvs.Count) CSVs have zero errors."
+
+      - name: Upload CSV artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rps-worksteal-windows-${{ github.run_id }}
+          path: tools/RpsLoadProbe/results/**/*.csv
+          if-no-files-found: error
