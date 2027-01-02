@@ -95,10 +95,11 @@ jobs:
 
       - name: Build release binary
         working-directory: tools/RpsLoadProbe/peers/pingora
-        run: cargo build --release --verbose
+        run: cargo build --release --verbose --locked
 
       - name: Record checksum
         id: sum
+        working-directory: tools/RpsLoadProbe/peers/pingora
         run: |
           bin="${{ matrix.binary }}"
           if command -v sha256sum >/dev/null 2>&1; then
