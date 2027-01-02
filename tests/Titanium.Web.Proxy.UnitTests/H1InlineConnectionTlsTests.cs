@@ -709,6 +709,8 @@ public class H1InlineConnectionTlsTests
 
                 Assert.IsTrue(connection.Register());
                 Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.IsFalse(connection.ClientWriteRented,
+                    "no client write staging slab is rented before a short client write");
 
                 // A response larger than the ciphertext staging buffer: the first client send hits EAGAIN after
                 // sealing three records, so the unsealed plaintext must be staged into the client write buffer.
@@ -727,6 +729,8 @@ public class H1InlineConnectionTlsTests
 
                 Assert.IsTrue(kernel.LastClientWriteWanted, "a retried send must arm a writable interest");
                 Assert.AreEqual(0, kernel.SentToClient.Count, "nothing reached the client while the send was retried");
+                Assert.IsTrue(connection.ClientWriteRented,
+                    "a short client write rents the client write slab before staging the unsealed plaintext");
 
                 // The writable event resumes the pending ciphertext and then seals the staged plaintext.
                 connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
@@ -835,6 +839,197 @@ public class H1InlineConnectionTlsTests
     ///     touches libc and these tests run on every host.
     /// </summary>
     [TestMethod]
+    public void CleartextConnection_RentsSlabsLazilyAndReleasesOnlyRentedOnClose()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff: null);
+
+            Assert.IsFalse(connection.ClientReadRented, "the constructor must not rent the client read slab");
+            Assert.IsFalse(connection.OriginReadRented, "the constructor must not rent the origin read slab");
+            Assert.IsFalse(connection.OriginWriteRented, "the constructor must not rent the origin write slab");
+            Assert.IsFalse(connection.ClientWriteRented, "the constructor must not rent the client write slab");
+            Assert.IsFalse(connection.ClientCipherRented);
+            Assert.IsFalse(connection.TlsCipherOutRented);
+
+            Assert.IsTrue(connection.Register());
+            Assert.IsFalse(connection.ClientReadRented, "Register must not rent the read slab for an idle connection");
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+            Assert.IsTrue(connection.ClientReadRented, "the first client read rents the read slab");
+            Assert.IsFalse(connection.OriginWriteRented, "a verbatim request needs no staging slab");
+            Assert.IsFalse(connection.ClientWriteRented, "a complete client send needs no write staging slab");
+            Assert.AreEqual(1, kernel.SentToOrigin.Count);
+
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+            Assert.IsTrue(connection.OriginReadRented, "the origin read rents the response slab");
+            Assert.IsFalse(connection.OriginWriteRented);
+            Assert.IsFalse(connection.ClientWriteRented);
+
+            connection.Close();
+            Assert.IsFalse(connection.ClientReadRented, "Close returns the rented client read slab");
+            Assert.IsFalse(connection.OriginReadRented, "Close returns the rented origin read slab");
+            Assert.IsFalse(connection.OriginWriteRented, "an unrented staging slab is never returned");
+            Assert.IsFalse(connection.ClientWriteRented, "an unrented write slab is never returned");
+            Assert.IsFalse(connection.ClientCipherRented);
+            Assert.IsFalse(connection.TlsCipherOutRented);
+        }
+    }
+
+    [TestMethod]
+    public void HostRewrite_RentsOriginWriteBeforeStaging()
+    {
+        byte[] hostOverride = Encoding.ASCII.GetBytes("127.0.0.1:8080");
+        var (proxy, target) = CreateTarget(hostOverride);
+        using (proxy)
+        {
+            var kernel = new ScriptedInlineKernel();
+            var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff: null);
+            Assert.IsFalse(connection.OriginWriteRented, "no staging slab is rented before the request arrives");
+            Assert.IsTrue(connection.Register());
+
+            kernel.EnqueueRecv(ClientDescriptor, Encoding.ASCII.GetBytes("GET /a HTTP/1.1\r\nHost: h\r\n\r\n"));
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+
+            Assert.IsTrue(connection.OriginWriteRented,
+                "a Host rewrite rents the staging slab before writing the edited head");
+            Assert.AreEqual("GET /a HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+                Encoding.ASCII.GetString(kernel.SentToOrigin[0]));
+            connection.Close();
+        }
+    }
+
+    [TestMethod]
+    public void ConnectionCloseResponseRewrite_RentsOriginWriteAndClientWriteBeforeStaging()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (connection, kernel) = StartCleartextRequest(proxy, target,
+                "GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            Assert.IsFalse(connection.OriginWriteRented, "no staging slab is rented before the response rewrite");
+
+            kernel.EnqueueSendError(ClientDescriptor, H1InlineErrors.LinuxAgain);
+            kernel.EnqueueRecv(OriginDescriptor,
+                Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+            connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+
+            Assert.IsTrue(connection.OriginWriteRented,
+                "rewriting the response head to Connection: close rents the staging slab");
+            Assert.IsTrue(connection.ClientWriteRented,
+                "a short client write stages the rewritten response in the client write slab");
+            Assert.AreEqual(0, kernel.SentToClient.Count, "the response is pending until the client is writable");
+
+            connection.OnEvent(ClientDescriptor, H1InlineReady.Write);
+            Assert.AreEqual(
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                JoinBytes(kernel.SentToClient));
+            Assert.IsFalse(connection.OriginWriteRented, "Close releases the staging slab");
+            Assert.IsFalse(connection.ClientWriteRented, "Close releases the write slab");
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_FirstTouchRentsCipherReadAndOutputSlabsLazily()
+    {
+        var (proxy, target) = CreateTarget(hostOverride: null);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const string request = "GET /a HTTP/1.1\r\nHost: h\r\n\r\n";
+                byte[] ciphertext = ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(request));
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
+                    Handoff(read, write, ciphertext));
+
+                Assert.IsTrue(connection.ClientCipherRented, "the handoff ciphertext rents the cipher slab");
+                Assert.IsFalse(connection.ClientReadRented, "the plaintext slab waits for the first decrypted byte");
+                Assert.IsFalse(connection.OriginReadRented);
+                Assert.IsFalse(connection.OriginWriteRented);
+                Assert.IsFalse(connection.ClientWriteRented);
+                Assert.IsFalse(connection.TlsCipherOutRented, "the client ciphertext slab waits for the first send");
+
+                Assert.IsTrue(connection.Register());
+                Assert.IsTrue(connection.ClientReadRented, "decrypting the request rents the plaintext slab");
+                Assert.IsFalse(connection.OriginReadRented, "no origin response has arrived yet");
+                Assert.IsFalse(connection.OriginWriteRented, "the verbatim request needs no staging slab");
+                Assert.IsFalse(connection.TlsCipherOutRented, "no client record has been sealed yet");
+
+                kernel.EnqueueRecv(OriginDescriptor,
+                    Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"));
+                connection.OnEvent(OriginDescriptor, H1InlineReady.Read);
+                Assert.IsTrue(connection.OriginReadRented, "the origin response rents the origin read slab");
+                Assert.IsTrue(connection.TlsCipherOutRented, "sealing the response rents the client ciphertext slab");
+                Assert.IsFalse(connection.OriginWriteRented);
+                Assert.IsFalse(connection.ClientWriteRented, "a complete client send needs no write staging slab");
+            }
+        }
+    }
+
+    [TestMethod]
+    public void TlsClient_StreamingBodyCappedPrefix_RentsOriginWriteBeforeForwarding()
+    {
+        byte[] hostOverride = Encoding.ASCII.GetBytes("127.0.0.1:8080");
+        var (proxy, target) = CreateTarget(hostOverride);
+        using (proxy)
+        {
+            var (read, write, sender, _, _) = CreateKeys();
+            using (read)
+            using (write)
+            using (sender)
+            {
+                const int contentLength = 65450;
+                var prefix = $"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: {contentLength}\r\n";
+                const string suffix = "\r\n";
+                const int headLength = 100;
+                var pad = new string('p', headLength - prefix.Length - "X-Pad: \r\n".Length - suffix.Length);
+                var head = prefix + "X-Pad: " + pad + "\r\n" + suffix;
+                Assert.AreEqual(headLength, head.Length);
+
+                // The head growth caps the initial body prefix below the decrypted plaintext, leaving a leftover
+                // prefix that the pump forwards while the remaining Content-Length bytes arrive as a later record.
+                byte[] plaintext = new byte[head.Length + 65436];
+                Encoding.ASCII.GetBytes(head).CopyTo(plaintext, 0);
+                plaintext.AsSpan(head.Length).Fill((byte)'B');
+                var handoff = new H1InlineTlsHandoff(
+                    new TlsTrafficKeys(read, write, false, TlsAeadSuite.Aes128Gcm),
+                    Array.Empty<byte>(), plaintext, SslProtocols.Tls13, TlsCipherSuite.TLS_AES_128_GCM_SHA256);
+                var kernel = new ScriptedInlineKernel();
+                var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor, handoff);
+
+                Assert.IsTrue(connection.Register());
+                Assert.AreEqual(OriginDescriptor, connection.Origin);
+                Assert.IsTrue(connection.OriginWriteRented,
+                    "the grown Host head stages into the origin write slab");
+                Assert.AreEqual(1, kernel.SentToOrigin.Count);
+                Assert.AreEqual(H1InlineConnection.ReadBufferBytes, kernel.SentToOrigin[0].Length,
+                    "the edited head and the capped body prefix fill the staging slab");
+                Assert.AreEqual(113, Array.IndexOf(kernel.SentToOrigin[0], (byte)'B'),
+                    "the edited head is the original head grown by the Host override");
+
+                kernel.EnqueueRecv(ClientDescriptor,
+                    ProtectRecords(sender, 23, Encoding.ASCII.GetBytes(new string('C', 14))));
+                connection.OnEvent(ClientDescriptor, H1InlineReady.Read);
+                Assert.AreEqual(3, kernel.SentToOrigin.Count,
+                    "the leftover prefix and the remaining record are both forwarded");
+                Assert.AreEqual(new string('B', 13), Encoding.ASCII.GetString(kernel.SentToOrigin[1]),
+                    "the leftover plaintext prefix is forwarded in full");
+                Assert.AreEqual(new string('C', 14), Encoding.ASCII.GetString(kernel.SentToOrigin[2]),
+                    "the remaining Content-Length bytes are forwarded");
+            }
+        }
+    }
+
+    [TestMethod]
     public void CleartextConnection_CloseIsIdempotentAndReleasesBuffersOnce()
     {
         var (proxy, target) = CreateTarget(hostOverride: null);
@@ -905,13 +1100,27 @@ public class H1InlineConnectionTlsTests
                 var connection = new H1InlineConnection(kernel, proxy, target, ClientDescriptor,
                     Handoff(read, write, ciphertext));
 
+                Assert.IsTrue(connection.ClientCipherRented, "the handoff ciphertext rents the cipher slab");
+                Assert.IsFalse(connection.ClientReadRented);
+                Assert.IsFalse(connection.OriginReadRented);
+                Assert.IsFalse(connection.OriginWriteRented);
+                Assert.IsFalse(connection.ClientWriteRented);
+                Assert.IsFalse(connection.TlsCipherOutRented);
+
                 Assert.IsTrue(connection.Register());
                 Assert.AreEqual(1, kernel.DetachCount);
                 Assert.AreEqual(-1, connection.Client, "the handoff clears the client descriptor");
+                Assert.IsFalse(connection.ClientCipherRented, "the handoff releases the rented cipher slab");
+                Assert.IsFalse(connection.ClientReadRented);
+                Assert.IsFalse(connection.OriginReadRented);
+                Assert.IsFalse(connection.OriginWriteRented);
+                Assert.IsFalse(connection.ClientWriteRented);
+                Assert.IsFalse(connection.TlsCipherOutRented);
 
                 connection.Close();
                 Assert.AreEqual(0, kernel.CloseCount,
                     "a connection already handed off must not close the released descriptor");
+                Assert.IsFalse(connection.ClientCipherRented, "a repeated release never double-returns a slab");
             }
         }
     }
