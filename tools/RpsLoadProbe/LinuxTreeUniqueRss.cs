@@ -16,9 +16,11 @@ internal readonly record struct SmapsMapping(string Key, long PrivateBytes, long
 /// <remarks>
 /// <para>
 /// For a process tree: sum <c>Private_Clean + Private_Dirty</c> over every process, then for each
-/// distinct mapping take the maximum shared portion across the tree and count it once. A single
-/// process therefore collapses to USS + shared = RSS (<c>Shared_Clean + Shared_Dirty</c> plus the
-/// private buckets).
+/// distinct mapping take the maximum shared portion across processes and count it once. Within one
+/// process every VMA contributes its own shared portion in full, because two VMAs that happen to
+/// share <c>dev:inode:offset</c> (for example one file range mapped at two addresses) both count
+/// toward that process's RSS. A single process therefore sums to USS + shared = RSS
+/// (<c>Shared_Clean + Shared_Dirty</c> plus the private buckets).
 /// </para>
 /// <para>
 /// Unlike PSS and private-only accounting, this total is invariant when unrelated processes start or
@@ -29,8 +31,8 @@ internal readonly record struct SmapsMapping(string Key, long PrivateBytes, long
 internal static class LinuxTreeUniqueRss
 {
     /// <summary>
-    /// Compute the tree unique set size from one process's <c>smaps</c> text. Returns null when the
-    /// text contains no mapping blocks.
+    /// Compute the tree unique set size from one <c>smaps</c> text per process in the tree. Returns
+    /// null when the texts contain no mapping blocks.
     /// </summary>
     public static long? Compute(IEnumerable<string> smapsTexts)
     {
@@ -40,14 +42,22 @@ internal static class LinuxTreeUniqueRss
 
         foreach (var text in smapsTexts)
         {
+            var processSharedByMapping = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (var mapping in Parse(text))
             {
                 anyMapping = true;
                 privateSum += mapping.PrivateBytes;
-                if (!sharedByMapping.TryGetValue(mapping.Key, out var existingShared)
-                    || mapping.SharedBytes > existingShared)
+                if (!processSharedByMapping.TryGetValue(mapping.Key, out var processShared))
+                    processShared = 0;
+                processSharedByMapping[mapping.Key] = processShared + mapping.SharedBytes;
+            }
+
+            foreach (var (key, processShared) in processSharedByMapping)
+            {
+                if (!sharedByMapping.TryGetValue(key, out var treeShared)
+                    || processShared > treeShared)
                 {
-                    sharedByMapping[mapping.Key] = mapping.SharedBytes;
+                    sharedByMapping[key] = processShared;
                 }
             }
         }

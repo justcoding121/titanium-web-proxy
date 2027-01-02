@@ -62,6 +62,52 @@ public class RpsLoadProbeTreeUniqueRssTests
     }
 
     [TestMethod]
+    public void OneProcessWithTwoVmasSharingDevInodeOffsetSumsBoth()
+    {
+        const string twoVmas = """
+            7f0000000000-7f0000001000 rw-s 00000000 08:01 999 /memfd:shared (deleted)
+            Shared_Clean:        100 kB
+            Shared_Dirty:          0 kB
+            Private_Clean:         1 kB
+            Private_Dirty:         0 kB
+            7f1000000000-7f1000001000 r--s 00000000 08:01 999 /memfd:shared (deleted)
+            Shared_Clean:         50 kB
+            Shared_Dirty:          0 kB
+            Private_Clean:         2 kB
+            Private_Dirty:         0 kB
+            """;
+
+        var unique = LinuxTreeUniqueRss.Compute([twoVmas]);
+
+        // Both VMAs count toward this process RSS: private = 1 + 2 = 3 kB; shared = 100 + 50 = 150 kB.
+        Assert.AreEqual(153L * 1024, unique);
+    }
+
+    [TestMethod]
+    public void TwoProcessesSharingOneMappingCountSharedOnce()
+    {
+        const string first = """
+            f0000000-f0001000 r--s 00000000 08:01 999 /memfd:shared (deleted)
+            Shared_Clean:        100 kB
+            Shared_Dirty:          0 kB
+            Private_Clean:         5 kB
+            Private_Dirty:         0 kB
+            """;
+        const string second = """
+            e0000000-e0001000 r--s 00000000 08:01 999 /memfd:shared (deleted)
+            Shared_Clean:        120 kB
+            Shared_Dirty:          0 kB
+            Private_Clean:         7 kB
+            Private_Dirty:         0 kB
+            """;
+
+        var unique = LinuxTreeUniqueRss.Compute([first, second]);
+
+        // private = 5 + 7 = 12 kB; shared once at max(100, 120) = 120 kB; total = 132 kB.
+        Assert.AreEqual(132L * 1024, unique);
+    }
+
+    [TestMethod]
     public void AnonymousSharedRegionAcrossForkedWorkersIsCountedOnce()
     {
         const string anon = """
