@@ -102,7 +102,7 @@ COLORS = {
     "Envoy": "#6B5B95",
 }
 
-PRODUCTS = ("Titanium", "YARP", "nginx", "HAProxy", "Envoy")
+PRODUCTS = ("Titanium", "YARP", "nginx", "HAProxy", "Envoy", "Pingora")
 
 # Workload clusters on the tiny chart (protocol mix, not body size).
 INDUSTRY_WORKLOADS: List[Tuple[str, Dict[str, Optional[str]]]] = [

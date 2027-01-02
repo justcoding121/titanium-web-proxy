@@ -282,10 +282,11 @@ internal static class ComparisonGroup
 
         // H1 plain client
         Wire("h1c-h1c", ProbeMode.ReverseHttp1, ProbeMode.YarpReverseHttp1, ProbeMode.NginxReverseHttp1,
-            ProbeMode.HaproxyReverseHttp1, ProbeMode.EnvoyReverseHttp1, ProbeMode.BareReverseHttp1);
+            ProbeMode.HaproxyReverseHttp1, ProbeMode.EnvoyReverseHttp1, ProbeMode.PingoraReverseHttp1,
+            ProbeMode.BareReverseHttp1);
         Wire("h1c-h1tls", ProbeMode.ReverseHttp1ToHttps, ProbeMode.YarpReverseHttp1ToHttps,
             ProbeMode.NginxReverseHttp1ToHttps, ProbeMode.HaproxyReverseHttp1ToHttps,
-            ProbeMode.EnvoyReverseHttp1ToHttps);
+            ProbeMode.EnvoyReverseHttp1ToHttps, ProbeMode.PingoraReverseHttp1ToHttps);
         Wire("h1c-h2c", ProbeMode.ReverseHttp1PlainToH2c, ProbeMode.YarpReverseHttp1PlainToH2c,
             ProbeMode.HaproxyReverseHttp1PlainToH2c, ProbeMode.EnvoyReverseHttp1PlainToH2c);
         Wire("h1c-h2tls", ProbeMode.ReverseHttp1PlainToHttp2, ProbeMode.YarpReverseHttp1PlainToHttp2,
@@ -296,10 +297,11 @@ internal static class ComparisonGroup
         // H1 TLS client
         Wire("h1tls-h1c", ProbeMode.ReverseHttp1Tls, ProbeMode.YarpReverseHttp1Tls,
             ProbeMode.NginxReverseHttp1Tls, ProbeMode.HaproxyReverseHttp1Tls,
-            ProbeMode.EnvoyReverseHttp1Tls, ProbeMode.BareReverseHttp1Tls);
+            ProbeMode.EnvoyReverseHttp1Tls, ProbeMode.PingoraReverseHttp1Tls,
+            ProbeMode.BareReverseHttp1Tls);
         Wire("h1tls-h1tls", ProbeMode.ReverseHttp1Mitm, ProbeMode.YarpReverseHttp1TlsToHttps,
             ProbeMode.NginxReverseHttp1TlsToHttps, ProbeMode.HaproxyReverseHttp1TlsToHttps,
-            ProbeMode.EnvoyReverseHttp1TlsToHttps);
+            ProbeMode.EnvoyReverseHttp1TlsToHttps, ProbeMode.PingoraReverseHttp1TlsToHttps);
         Wire("h1tls-h2c", ProbeMode.ReverseHttp1ToH2c, ProbeMode.YarpReverseHttp1ToH2c,
             ProbeMode.HaproxyReverseHttp1ToH2c, ProbeMode.EnvoyReverseHttp1ToH2c);
         Wire("h1tls-h2tls", ProbeMode.ReverseHttp11ToHttp2, ProbeMode.YarpReverseHttp11ToHttp2,
@@ -322,10 +324,11 @@ internal static class ComparisonGroup
 
         // H2 TLS client — terminate-to-H1 vs same-protocol H2 are different wiki rows
         Wire("h2tls-h1c", ProbeMode.ReverseHttp2Cleartext, ProbeMode.YarpReverseHttp2,
-            ProbeMode.NginxReverseHttp2, ProbeMode.HaproxyReverseHttp2, ProbeMode.EnvoyReverseHttp2);
+            ProbeMode.NginxReverseHttp2, ProbeMode.HaproxyReverseHttp2, ProbeMode.EnvoyReverseHttp2,
+            ProbeMode.PingoraReverseHttp2);
         Wire("h2tls-h1tls", ProbeMode.MitmHttp2ToHttp1, ProbeMode.YarpReverseHttp2ToHttpsHttp1,
             ProbeMode.NginxReverseHttp2ToHttpsHttp1, ProbeMode.HaproxyReverseHttp2ToHttpsHttp1,
-            ProbeMode.EnvoyReverseHttp2ToHttpsHttp1);
+            ProbeMode.EnvoyReverseHttp2ToHttpsHttp1, ProbeMode.PingoraReverseHttp2ToHttpsHttp1);
         Wire("h2tls-h2c", ProbeMode.ReverseHttp2ToH2c, ProbeMode.YarpReverseHttp2ToH2c,
             ProbeMode.HaproxyReverseHttp2ToH2c, ProbeMode.EnvoyReverseHttp2ToH2c);
         Wire("h2tls-h2tls", ProbeMode.ReverseHttp2, ProbeMode.YarpReverseHttp2ToHttps,
