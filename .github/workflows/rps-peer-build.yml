@@ -93,6 +93,25 @@ jobs:
             tools/RpsLoadProbe/peers/pingora/target
           key: pingora-peer-${{ runner.os }}-${{ steps.src.outputs.hash }}
 
+      - name: Configure Perl for vendored OpenSSL
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # Git bash ships a stripped Perl that cannot run OpenSSL's Configure.
+          # Prefer Strawberry Perl, installing it if the runner image lacks it.
+          perl_exe="C:/strawberry/perl/bin/perl.exe"
+          if [ ! -f "$perl_exe" ]; then
+            choco install strawberryperl -y --no-progress
+          fi
+          if [ ! -f "$perl_exe" ]; then
+            echo "Strawberry Perl not found at $perl_exe" >&2
+            exit 1
+          fi
+          "$perl_exe" -MLocale::Maketext::Simple -e 'print qq(perl ok\n)'
+          "$perl_exe" -v | head -n 2
+          echo "OPENSSL_SRC_PERL=$perl_exe" >> "$GITHUB_ENV"
+          echo "C:/strawberry/perl/bin" >> "$GITHUB_PATH"
+
       - name: Build release binary
         working-directory: tools/RpsLoadProbe/peers/pingora
         run: cargo build --release --verbose --locked
