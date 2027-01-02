@@ -55,6 +55,8 @@
     <None Include="validate-managed-vs-platform.ps1" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="peers\pingora\src\main.rs"
                       LogicalName="Titanium.Web.Proxy.RpsLoadProbe.peers.pingora.main.rs" />
+    <EmbeddedResource Include="peers\pingora\Cargo.toml"
+                      LogicalName="Titanium.Web.Proxy.RpsLoadProbe.peers.pingora.Cargo.toml" />
   </ItemGroup>
 
   <!-- Local macOS: copy MsQuic beside the apphost so Http3NativeBootstrap can reexec with DYLD. -->
