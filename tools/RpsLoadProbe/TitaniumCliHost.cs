@@ -345,6 +345,18 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
             psi.Environment[name] = value;
     }
 
+    /// <summary>Adds <paramref name="directory"/> in front of a colon-separated dyld search path.</summary>
+    internal static string PrependDyldFallback(string? existing, string directory)
+    {
+        var dir = directory.TrimEnd('/');
+        if (string.IsNullOrEmpty(existing))
+            return dir;
+        var parts = existing.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Any(p => string.Equals(p.TrimEnd('/'), dir, StringComparison.Ordinal)))
+            return existing;
+        return dir + ":" + existing;
+    }
+
     public static bool NeedsControlPlane(CliArmKind kind) => NeedsPlusDll(kind);
 
     public static bool NeedsJsonConfig(CliArmKind kind) => kind is
@@ -600,6 +612,11 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
             SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
             SetCliDefault(psi, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
             SetCliDefault(psi, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+            // Let dyld find the app-local libmsquic.dylib without the CLI re-launching itself
+            // (Http3NativeBootstrap.EnsureAppLocalMsQuicVisible), which would leave a waiting
+            // parent process in the measured tree.
+            psi.Environment.TryGetValue("DYLD_FALLBACK_LIBRARY_PATH", out var existingDyldFallback);
+            psi.Environment["DYLD_FALLBACK_LIBRARY_PATH"] = PrependDyldFallback(existingDyldFallback, cliDir);
         }
 
         var process = Process.Start(psi)
