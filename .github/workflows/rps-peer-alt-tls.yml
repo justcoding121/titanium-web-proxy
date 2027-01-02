@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - spike/native-peer-tls-alt
+      - spike/native-peer-tls-pin-alt
     paths:
       - 'tools/RpsLoadProbe/peers/pingora/**'
       - '.github/workflows/rps-peer-alt-tls.yml'
@@ -118,13 +118,29 @@ jobs:
           echo "sha256=$sum" >> "$GITHUB_OUTPUT"
           cat pingora-peer.sha256
 
-      - name: Upload binary and checksum
+      - name: Record BoringSSL and TLS pin proof
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: |
+          bin="${{ matrix.binary }}"
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "feature=$(grep -n 'boringssl' Cargo.toml)"
+            echo "lock=$(grep -n -E 'name = "(boringssl|boring-sys|pingora-boringssl)"' Cargo.lock)"
+            echo "pin_lines:"
+            grep -n -E 'set_min_proto_version|set_ciphersuites|set_cipher_list|TLS13_CIPHER_SUITE|TLS12_CIPHER_SUITE' src/main.rs
+            echo "binary_boring_matches:"
+            (grep -a -i -o -E 'boringssl|boring-sys|boring_ssl|bssl' "$bin" || true) | sort | uniq -c | head -n 20
+          } > proof.txt
+          cat proof.txt
+
+      - name: Upload binary, checksum and proof
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: |
             tools/RpsLoadProbe/peers/pingora/${{ matrix.binary }}
             tools/RpsLoadProbe/peers/pingora/pingora-peer.sha256
+            tools/RpsLoadProbe/peers/pingora/proof.txt
           if-no-files-found: error
           retention-days: 30
 
