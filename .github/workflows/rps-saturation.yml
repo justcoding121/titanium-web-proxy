@@ -339,6 +339,7 @@ jobs:
     # PR → beta/stable: compare-spot; dispatch: inputs.mode
     permissions:
       contents: read
+      actions: read
     env:
       RPS_MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.mode || 'compare-spot' }}
       RPS_CONCURRENCY: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.concurrency || '8,16,32,64' }}
@@ -874,6 +875,35 @@ jobs:
           fi
           envoy --version
           echo "Native reverse peer present (Homebrew or pinned darwin-arm64); H3 arms run when QuicListener is supported."
+
+      # Native reverse peer is built by rps-peer-build.yml as a Linux x64 artifact.
+      # Download the newest successful build and put the binary on PATH so the probe
+      # detects it on compare jobs.
+      - name: Install native reverse peer (Linux)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TEMP}/pingora-peer"
+          mkdir -p "$dest"
+          run_id="$(gh run list --workflow rps-peer-build.yml --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId')"
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "no successful rps-peer-build.yml run found; native reverse peer unavailable" >&2
+            exit 1
+          fi
+          gh run download "$run_id" --name pingora-peer-linux-x64 --dir "$dest"
+          bin="$(find "$dest" -type f -name pingora-peer | head -n 1)"
+          if [ -z "$bin" ]; then
+            echo "pingora-peer binary missing from artifact" >&2
+            exit 1
+          fi
+          chmod +x "$bin"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          export PATH="$(dirname "$bin"):$PATH"
+          ver="$("$bin" --version)"
+          echo "Native reverse peer detected: $ver"
 
       - name: Ensure MsQuic
         uses: ./.github/actions/ensure-msquic
