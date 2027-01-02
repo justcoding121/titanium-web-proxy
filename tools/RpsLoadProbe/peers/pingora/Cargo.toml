@@ -1,0 +1,20 @@
+[package]
+name = "pingora-peer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "pingora-peer"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+pingora-core = "=0.9.1"
+pingora-proxy = { version = "=0.9.1", features = ["openssl"] }
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

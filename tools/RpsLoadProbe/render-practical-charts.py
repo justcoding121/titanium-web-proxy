@@ -42,7 +42,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 # reverse-proxy tables are read on, in client-protocol order. The h2c-origin and H1-TLS-origin
 # variants stay in the wiki tables but are not plotted, so the chart stays readable.
 # nginx H2/H3 origin stays None (stock nginx has no H2/H3 upstream).
-BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
+BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str], Optional[str]]] = [
     # label, twp, yarp, nginx, haproxy, envoy (None = product-impossible)
     (
         "H1 TLS→H1c",
@@ -51,6 +51,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http1-tls",
         "haproxy-reverse-http1-tls",
         "envoy-reverse-http1-tls",
+        "pingora-reverse-http1-tls",
     ),
     (
         "H1 TLS→H1 TLS",
@@ -59,6 +60,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http1-tls-to-https",
         "haproxy-reverse-http1-tls-to-https",
         "envoy-reverse-http1-tls-to-https",
+        "pingora-reverse-http1-tls-to-https",
     ),
     (
         "H2 TLS→H1c",
@@ -67,6 +69,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http2",
         "haproxy-reverse-http2",
         "envoy-reverse-http2",
+        "pingora-reverse-http2",
     ),
     (
         "H2 TLS→H2 TLS",
@@ -75,6 +78,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         None,
         "haproxy-reverse-http2-to-https",
         "envoy-reverse-http2-to-https",
+        "pingora-reverse-http2-to-https",
     ),
     (
         "H3→H1c",
@@ -83,6 +87,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http3-cleartext",
         "haproxy-reverse-http3-cleartext",
         "envoy-reverse-http3-cleartext",
+        None,
     ),
     (
         "H3→H2 TLS",
@@ -91,6 +96,7 @@ BENCHMARK_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         None,
         "haproxy-reverse-http3-to-http2",
         "envoy-reverse-http3-to-http2",
+        None,
     ),
 ]
 
@@ -100,9 +106,10 @@ COLORS = {
     "nginx": "#2F5D8C",
     "HAProxy": "#8B4513",
     "Envoy": "#6B5B95",
+    "Pingora": "#1F8A70",
 }
 
-PRODUCTS = ("Titanium", "YARP", "nginx", "HAProxy", "Envoy")
+PRODUCTS = ("Titanium", "YARP", "nginx", "HAProxy", "Envoy", "Pingora")
 
 # Workload clusters on the tiny chart (protocol mix, not body size).
 INDUSTRY_WORKLOADS: List[Tuple[str, Dict[str, Optional[str]]]] = [
@@ -131,7 +138,7 @@ INDUSTRY_WORKLOADS: List[Tuple[str, Dict[str, Optional[str]]]] = [
 # Practical chart: the 64 KB / 256 KB GET and POST shapes a reverse proxy actually carries.
 # X-axis order: H1 family (64 KB GET, 64 KB POST, 256 KB GET) → H2 → H3.
 # label, twp, yarp, nginx, haproxy, envoy (None = product-impossible).
-PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str]]] = [
+PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional[str], Optional[str]]] = [
     (
         "GET 64 KiB · H1 TLS→H1c",
         "twp-reverse-http1-tls-body64k",
@@ -139,6 +146,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http1-tls-body64k",
         "haproxy-reverse-http1-tls-body64k",
         "envoy-reverse-http1-tls-body64k",
+        "pingora-reverse-http1-tls-body64k",
     ),
     (
         "POST 64 KiB · H1 TLS→H1c",
@@ -147,6 +155,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http1-tls-post64k",
         "haproxy-reverse-http1-tls-post64k",
         "envoy-reverse-http1-tls-post64k",
+        "pingora-reverse-http1-tls-post64k",
     ),
     (
         "GET 256 KiB · H1 TLS→H1c",
@@ -155,6 +164,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http1-tls-body256k",
         "haproxy-reverse-http1-tls-body256k",
         "envoy-reverse-http1-tls-body256k",
+        "pingora-reverse-http1-tls-body256k",
     ),
     (
         "GET 64 KiB · H2 TLS→H1c",
@@ -163,6 +173,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http2-body64k",
         "haproxy-reverse-http2-body64k",
         "envoy-reverse-http2-body64k",
+        "pingora-reverse-http2-body64k",
     ),
     (
         "GET 256 KiB · H2 TLS→H1c",
@@ -171,6 +182,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http2-body256k",
         "haproxy-reverse-http2-body256k",
         "envoy-reverse-http2-body256k",
+        "pingora-reverse-http2-body256k",
     ),
     (
         "GET 64 KiB · H2 TLS→H2 TLS",
@@ -179,6 +191,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         None,
         "haproxy-reverse-http2-to-https-body64k",
         "envoy-reverse-http2-to-https-body64k",
+        "pingora-reverse-http2-to-https-body64k",
     ),
     (
         "GET 64 KiB · H3→H1c",
@@ -187,6 +200,7 @@ PRACTICAL_ARMS: List[Tuple[str, str, str, Optional[str], Optional[str], Optional
         "nginx-reverse-http3-cleartext-body64k",
         "haproxy-reverse-http3-cleartext-body64k",
         "envoy-reverse-http3-cleartext-body64k",
+        None,
     ),
 ]
 
@@ -294,6 +308,7 @@ def _product_row_from_header(header: Sequence[str], cols: Sequence[str]) -> Dict
         "nginx": ("nginx", "nginx sustain"),
         "HAProxy": ("HAProxy", "HAProxy sustain"),
         "Envoy": ("Envoy", "Envoy sustain"),
+        "Pingora": ("Pingora", "Pingora sustain"),
         "YARP": ("YARP", "YARP sustain"),
     }
     out: Dict[str, Optional[float]] = {}
@@ -977,10 +992,10 @@ def grpc_arm_union(csv_paths: Sequence[Path], prefix: str, fallback: Optional[st
 def collect_benchmark_series(csv_paths: Sequence[Path]) -> Dict[str, List[Optional[float]]]:
     """Return product → list of RPS aligned with BENCHMARK_ARMS (None = missing)."""
     out: Dict[str, List[Optional[float]]] = {p: [] for p in PRODUCTS}
-    for _label, twp, yarp, nginx, haproxy, envoy in BENCHMARK_ARMS:
+    for _label, twp, yarp, nginx, haproxy, envoy, pingora in BENCHMARK_ARMS:
         out["Titanium"].append(arm_sustain_union(csv_paths, twp))
         out["YARP"].append(arm_sustain_union(csv_paths, yarp))
-        for product, arm in (("nginx", nginx), ("HAProxy", haproxy), ("Envoy", envoy)):
+        for product, arm in (("nginx", nginx), ("HAProxy", haproxy), ("Envoy", envoy), ("Pingora", pingora)):
             if arm is None:
                 out[product].append(None)
             else:
@@ -1003,6 +1018,7 @@ def collect_workload_series(
         "nginx": "nginx",
         "HAProxy": "haproxy",
         "Envoy": "envoy",
+        "Pingora": "pingora",
     }
     out: Dict[str, List[Optional[float]]] = {p: [] for p in PRODUCTS}
     for label, arms in INDUSTRY_WORKLOADS:
@@ -1021,11 +1037,11 @@ def collect_practical_series(
 ) -> Dict[str, List[Optional[float]]]:
     """Return product → list of RPS aligned with PRACTICAL_ARMS."""
     out: Dict[str, List[Optional[float]]] = {p: [] for p in PRODUCTS}
-    for label, twp, yarp, nginx, haproxy, envoy in PRACTICAL_ARMS:
+    for label, twp, yarp, nginx, haproxy, envoy, pingora in PRACTICAL_ARMS:
         csv_paths = post_csvs if "POST" in label else bodies_csvs
         out["Titanium"].append(arm_sustain_union(csv_paths, twp))
         out["YARP"].append(arm_sustain_union(csv_paths, yarp))
-        for product, arm in (("nginx", nginx), ("HAProxy", haproxy), ("Envoy", envoy)):
+        for product, arm in (("nginx", nginx), ("HAProxy", haproxy), ("Envoy", envoy), ("Pingora", pingora)):
             if arm is None:
                 out[product].append(None)
             else:
@@ -1375,7 +1391,7 @@ def _print_series(labels: Sequence[str], series: Dict[str, List[Optional[float]]
             parts.append("n/a" if v is None else f"{v:.0f}")
         print(
             f"  {label}: TWP={parts[0]} YARP={parts[1]} nginx={parts[2]} "
-            f"HAProxy={parts[3]} Envoy={parts[4]}"
+            f"HAProxy={parts[3]} Envoy={parts[4]} Pingora={parts[5]}"
         )
 
 

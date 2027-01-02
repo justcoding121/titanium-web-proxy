@@ -113,6 +113,7 @@ internal static class ServeProxyHost
             or ProbeMode.CompareTerminate or ProbeMode.CompareSame or ProbeMode.CompareBridges
             or ProbeMode.CompareHttp3Cleartext or ProbeMode.CompareNginxHttps or ProbeMode.CompareHaproxySmoke
             or ProbeMode.CompareEnvoySmoke
+            or ProbeMode.ComparePingoraSmoke
             or ProbeMode.CompareMitm or ProbeMode.CompareMatrix or ProbeMode.CompareProduct
             or ProbeMode.CompareProductSmoke or ProbeMode.CompareCeiling
             or ProbeMode.CompareBodies
@@ -136,6 +137,7 @@ internal static class ServeProxyHost
         string? nginxVersion = null;
         string? haproxyVersion = null;
         string? envoyVersion = null;
+        string? pingoraVersion = null;
         string? yarpVersion = null;
         string? cliControlPlaneUrl = null;
         string? cliDashboardUrl = null;
@@ -196,6 +198,17 @@ internal static class ServeProxyHost
                     listenUrl = envoy.ListenUrl;
                     targetForClient = envoy.ListenUrl;
                     envoyVersion = envoy.Version;
+                    break;
+                }
+                case PeerProduct.Pingora:
+                {
+                    var pingora = await PingoraHost.TryStartWireAsync(nativeWire.Inbound, nativeWire.Origin,
+                                      originPort)
+                                  ?? throw new InvalidOperationException(PingoraHost.PingoraMissingMessage());
+                    proxy = pingora;
+                    listenUrl = pingora.ListenUrl;
+                    targetForClient = pingora.ListenUrl;
+                    pingoraVersion = pingora.Version;
                     break;
                 }
                 default:
@@ -1304,6 +1317,8 @@ internal static class ServeProxyHost
                 await ProbeLog.WriteProtocolLineAsync($"haproxy={haproxyVersion}", cancellationToken);
             if (envoyVersion != null)
                 await ProbeLog.WriteProtocolLineAsync($"envoy={envoyVersion}", cancellationToken);
+            if (pingoraVersion != null)
+                await ProbeLog.WriteProtocolLineAsync($"pingora={pingoraVersion}", cancellationToken);
             if (yarpVersion != null)
                 await ProbeLog.WriteProtocolLineAsync($"yarp={yarpVersion}", cancellationToken);
             if (maxCachedConnections is { } m)
@@ -1394,6 +1409,7 @@ internal static class ServeProxyHost
         ProbeMode.CompareNginxHttps => "compare-nginx-https",
         ProbeMode.CompareHaproxySmoke => "compare-haproxy-smoke",
         ProbeMode.CompareEnvoySmoke => "compare-envoy-smoke",
+        ProbeMode.ComparePingoraSmoke => "compare-pingora-smoke",
         ProbeMode.YarpReverseHttp2 => "yarp-reverse-http2",
         ProbeMode.YarpReverseHttp2ToHttps => "yarp-reverse-http2-to-https",
         ProbeMode.ReverseHttp3 => "reverse-http3",
@@ -1546,6 +1562,7 @@ internal static class ServeHost
             or ProbeMode.CompareTerminate or ProbeMode.CompareSame or ProbeMode.CompareBridges
             or ProbeMode.CompareHttp3Cleartext or ProbeMode.CompareNginxHttps or ProbeMode.CompareHaproxySmoke
             or ProbeMode.CompareEnvoySmoke
+            or ProbeMode.ComparePingoraSmoke
             or ProbeMode.CompareMitm or ProbeMode.CompareMatrix or ProbeMode.CompareProduct
             or ProbeMode.CompareProductSmoke or ProbeMode.CompareCeiling
             or ProbeMode.CompareBodies
@@ -1592,6 +1609,12 @@ internal static class ServeHost
             return 3;
         }
 
+        if (PeerWire.IsProduct(mode, PeerProduct.Pingora) && PingoraHost.ResolvePingoraExecutable() == null)
+        {
+            ProbeLog.Error(PingoraHost.PingoraMissingMessage());
+            return 3;
+        }
+
         ServeStack stack;
         try
         {
@@ -1608,7 +1631,8 @@ internal static class ServeHost
 
         await using (stack)
         {
-            ProbeLog.Info(MachineInfo.FormatReport(stack.NginxVersion, stack.HaproxyVersion, stack.EnvoyVersion));
+            ProbeLog.Info(MachineInfo.FormatReport(stack.NginxVersion, stack.HaproxyVersion, stack.EnvoyVersion,
+                stack.PingoraVersion));
             await ProbeLog.WriteProtocolLineAsync($"mode={ServeProxyHost.ModeName(mode)}", cancellationToken);
             await ProbeLog.WriteProtocolLineAsync($"origin_http={stack.OriginHttpUrl}", cancellationToken);
             if (stack.OriginHttpsUrl != null)
@@ -1637,6 +1661,8 @@ internal static class ServeHost
                 await ProbeLog.WriteProtocolLineAsync($"haproxy={stack.HaproxyVersion}", cancellationToken);
             if (stack.EnvoyVersion != null)
                 await ProbeLog.WriteProtocolLineAsync($"envoy={stack.EnvoyVersion}", cancellationToken);
+            if (stack.PingoraVersion != null)
+                await ProbeLog.WriteProtocolLineAsync($"pingora={stack.PingoraVersion}", cancellationToken);
             if (stack.YarpVersion != null)
                 await ProbeLog.WriteProtocolLineAsync($"yarp={stack.YarpVersion}", cancellationToken);
             if (maxCachedConnections is { } m)
@@ -1682,6 +1708,7 @@ internal static class ServeHost
         public string? NginxVersion { get; }
         public string? HaproxyVersion { get; }
         public string? EnvoyVersion { get; }
+        public string? PingoraVersion { get; }
         public string? YarpVersion { get; }
         public string? HttpVersion { get; }
         public string? LoadGenerator { get; }
@@ -1700,7 +1727,7 @@ internal static class ServeHost
             string? explicitProxyUrl, string clientTargetUrl, IReadOnlyList<string> clientTargetUrls,
             string? nginxVersion, string? httpVersion, string? loadGenerator = null, int? quicPort = null,
             int? originQuicPort = null, string? yarpVersion = null, string? haproxyVersion = null,
-            string? envoyVersion = null)
+            string? envoyVersion = null, string? pingoraVersion = null)
         {
             this.origin = origin;
             this.proxy = proxy;
@@ -1715,6 +1742,7 @@ internal static class ServeHost
             NginxVersion = nginxVersion;
             HaproxyVersion = haproxyVersion;
             EnvoyVersion = envoyVersion;
+            PingoraVersion = pingoraVersion;
             YarpVersion = yarpVersion;
             HttpVersion = httpVersion;
             LoadGenerator = loadGenerator;
@@ -1813,6 +1841,7 @@ internal static class ServeHost
             string? nginxVersion = null;
             string? haproxyVersion = null;
             string? envoyVersion = null;
+            string? pingoraVersion = null;
             switch (wire.Product)
             {
                 case PeerProduct.Nginx:
@@ -1848,6 +1877,15 @@ internal static class ServeHost
                     envoyVersion = envoy.Version;
                     break;
                 }
+                case PeerProduct.Pingora:
+                {
+                    var pingora = await PingoraHost.TryStartWireAsync(wire.Inbound, wire.Origin, originPort)
+                                  ?? throw new InvalidOperationException("pingora is not available.");
+                    proxy = pingora;
+                    listenUrl = pingora.ListenUrl;
+                    pingoraVersion = pingora.Version;
+                    break;
+                }
                 default:
                     throw new ArgumentOutOfRangeException(nameof(wire));
             }
@@ -1855,7 +1893,7 @@ internal static class ServeHost
             var httpVersion = PeerWire.ClientHttpVersion(wire);
             return new ServeStack(origin, proxy, null, originHttpUrl, originHttpsUrl, [], listenUrl, null,
                 listenUrl, [listenUrl], nginxVersion, httpVersion, originQuicPort: originQuicPort,
-                haproxyVersion: haproxyVersion, envoyVersion: envoyVersion);
+                haproxyVersion: haproxyVersion, envoyVersion: envoyVersion, pingoraVersion: pingoraVersion);
         }
 
         public static async Task<ServeStack> StartAsync(ProbeMode mode, string? nginxPath, string? haproxyPath,

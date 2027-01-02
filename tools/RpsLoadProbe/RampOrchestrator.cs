@@ -115,6 +115,22 @@ internal enum ProbeMode
     EnvoyReverseHttp3ToH2c,
     EnvoyReverseHttp3ToHttp2,
     EnvoyReverseHttp3ToHttp3,
+    PingoraReverseHttp1,
+    PingoraReverseHttp1Tls,
+    PingoraReverseHttp1ToHttps,
+    PingoraReverseHttp1TlsToHttps,
+    PingoraReverseHttp2,
+    PingoraReverseHttp2ToHttpsHttp1,
+    PingoraReverseHttp1PlainToH2c,
+    PingoraReverseHttp1PlainToHttp2,
+    PingoraReverseHttp1ToH2c,
+    PingoraReverseHttp11ToHttp2,
+    PingoraReverseH2cToH1,
+    PingoraReverseH2cToHttps,
+    PingoraReverseH2cToH2c,
+    PingoraReverseH2c,
+    PingoraReverseHttp2ToH2c,
+    PingoraReverseHttp2ToHttps,
     /// <summary>Managed reverse peer client TLS+h2 → cleartext HTTP/1 origin (native reverse peer parity).</summary>
     YarpReverseHttp2,
     YarpReverseHttp2ToH2c,
@@ -196,6 +212,10 @@ internal enum ProbeMode
     /// Envoy smoke: terminate-to-H1 plus remainder 5×5 wires (repeats=1). Windows skips (no port).
     /// </summary>
     CompareEnvoySmoke,
+    /// <summary>
+    /// Pingora smoke: terminate-to-H1 plus non-H3 remainder wires (repeats=1). Skips when no binary.
+    /// </summary>
+    ComparePingoraSmoke,
     /// <summary>
     /// True MITM 5×5: same Client×Origin wires as reverse, but TWP_RPS_HTTP_INTERCEPTION=1
     /// (no-op BeforeRequest/BeforeResponse = lite finish possible). TWP-only; plus explicit CONNECT.
@@ -816,7 +836,8 @@ internal static class RampOrchestrator
         if (envoyExe != null)
             envoyVersion = ProbeEnvoyVersion(envoyExe);
 
-        ProbeLog.Info(MachineInfo.FormatReport(nginxVersion, haproxyVersion, envoyVersion));
+        ProbeLog.Info(MachineInfo.FormatReport(nginxVersion, haproxyVersion, envoyVersion,
+            PingoraHost.ResolvePingoraExecutable() is { } pingoraExe ? PingoraHost.ProbeVersion(pingoraExe) : null));
         MachineInfo.EnsureWikiHostFramework();
         ProbeLog.Info("Close browsers and other heavy apps before a publishable run.");
         if (options.Mode is ProbeMode.CompareSaturation or ProbeMode.OriginDirect
@@ -983,6 +1004,11 @@ internal static class RampOrchestrator
                 return 0;
             }
 
+            if (options.Mode is ProbeMode.ComparePingoraSmoke && PingoraHost.ResolvePingoraExecutable() == null)
+            {
+                return 0;
+            }
+
             if (!string.IsNullOrWhiteSpace(options.ArmNameExcludes))
             {
                 ProbeLog.Info($"arm-excludes '{options.ArmNameExcludes}' removed every arm — skip OK.");
@@ -1039,7 +1065,7 @@ internal static class RampOrchestrator
                 or ProbeMode.CompareBridges or ProbeMode.CompareHttp3Cleartext
                 or ProbeMode.CompareBodies or ProbeMode.ComparePost or ProbeMode.CompareLossy
                 or ProbeMode.CompareTlsCost or ProbeMode.CompareArch or ProbeMode.CompareSaturation
-                or ProbeMode.CompareCeiling or ProbeMode.CompareEnvoySmoke
+                or ProbeMode.CompareCeiling or ProbeMode.CompareEnvoySmoke or ProbeMode.ComparePingoraSmoke
                 or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
             || PeerWire.IsProduct(options.Mode, PeerProduct.Envoy))
             && envoyExe == null)
@@ -1156,9 +1182,14 @@ internal static class RampOrchestrator
         await csv.FlushAsync(cancellationToken);
         ProbeLog.Info($"CSV: {Path.GetFullPath(csvPath)}");
 
-        if (options.Mode is ProbeMode.CompareHaproxySmoke or ProbeMode.CompareEnvoySmoke)
+        if (options.Mode is ProbeMode.CompareHaproxySmoke or ProbeMode.CompareEnvoySmoke
+            or ProbeMode.ComparePingoraSmoke)
         {
-            var peerPrefix = options.Mode is ProbeMode.CompareHaproxySmoke ? "haproxy-reverse-" : "envoy-reverse-";
+            var peerPrefix = options.Mode is ProbeMode.CompareHaproxySmoke
+                ? "haproxy-reverse-"
+                : options.Mode is ProbeMode.CompareEnvoySmoke
+                    ? "envoy-reverse-"
+                    : "pingora-reverse-";
             var peerPeaks = peakByArm.Where(kv => kv.Key.StartsWith(peerPrefix, StringComparison.Ordinal)).ToList();
             if (peerPeaks.Count > 0 && peerPeaks.All(kv => Median(kv.Value) <= 0))
             {
@@ -1510,6 +1541,8 @@ internal static class RampOrchestrator
                 && wire.Origin != PeerOriginProto.H3
                 && (!PeerWire.NeedsQuicBuild(wire) || haproxyQuicAvailable),
             PeerProduct.Envoy => envoyAvailable && (!PeerWire.NeedsQuicBuild(wire) || envoyHttp3Available),
+            PeerProduct.Pingora => !PeerWire.NeedsQuicBuild(wire)
+                && PingoraHost.ResolvePingoraExecutable() != null,
             _ => false
         };
 
@@ -1662,6 +1695,7 @@ internal static class RampOrchestrator
             ProbeMode.CompareNginxHttps => BuildNginxHttpsArms(nginxAvailable, nginxHttp3Available),
             ProbeMode.CompareHaproxySmoke => BuildHaproxySmokeArms(haproxyAvailable, haproxyQuicAvailable),
             ProbeMode.CompareEnvoySmoke => BuildEnvoySmokeArms(envoyAvailable, envoyHttp3Available),
+            ProbeMode.ComparePingoraSmoke => BuildPingoraSmokeArms(),
             ProbeMode.YarpReverseHttp2 => [new("yarp-reverse-http2", ProbeMode.YarpReverseHttp2, null)],
             ProbeMode.ReverseHttp3 => [new("twp-reverse-http3", ProbeMode.ReverseHttp3, null)],
             ProbeMode.ReverseHttp3Cleartext =>
@@ -2534,6 +2568,14 @@ internal static class RampOrchestrator
         InsertNativeRemainderAfterYarp(arms, ProbeMode.YarpReverseHttp3ToHttp3, nginxAvailable: false,
             haproxyAvailable: false, envoyHttp3Available, null,
             null, "envoy-reverse-http3-to-http3");
+        if (PingoraHost.ResolvePingoraExecutable() != null)
+        {
+            foreach (var wire in PeerWire.All)
+            {
+                if (wire.Product == PeerProduct.Pingora && !PeerWire.NeedsQuicBuild(wire))
+                    arms.Add(new(wire.Name, wire.Mode, null));
+            }
+        }
 
         return arms;
     }
@@ -2665,6 +2707,47 @@ internal static class RampOrchestrator
                 continue;
             if (!NativeWireAvailable(wire, nginxAvailable: false, haproxyAvailable: false, haproxyQuicAvailable: false,
                     envoyAvailable: true, envoyHttp3Available))
+                continue;
+            arms.Add(new(wire.Name, wire.Mode, null));
+        }
+
+        return arms;
+    }
+
+    private static IReadOnlyList<ArmSpec> BuildPingoraSmokeArms()
+    {
+        if (PingoraHost.ResolvePingoraExecutable() == null)
+            return [];
+        var arms = new List<ArmSpec>
+        {
+            new("twp-reverse-http1", ProbeMode.ReverseHttp1, null),
+            new("pingora-reverse-http1", ProbeMode.PingoraReverseHttp1, null),
+            new("yarp-reverse-http1", ProbeMode.YarpReverseHttp1, null),
+            new("twp-reverse-http1-tls", ProbeMode.ReverseHttp1Tls, null),
+            new("pingora-reverse-http1-tls", ProbeMode.PingoraReverseHttp1Tls, null),
+            new("yarp-reverse-http1-tls", ProbeMode.YarpReverseHttp1Tls, null),
+            new("twp-reverse-http1-to-https", ProbeMode.ReverseHttp1ToHttps, null),
+            new("pingora-reverse-http1-to-https", ProbeMode.PingoraReverseHttp1ToHttps, null),
+            new("yarp-reverse-http1-to-https", ProbeMode.YarpReverseHttp1ToHttps, null),
+            new("twp-reverse-http1-mitm", ProbeMode.ReverseHttp1Mitm, null),
+            new("pingora-reverse-http1-tls-to-https", ProbeMode.PingoraReverseHttp1TlsToHttps, null),
+            new("yarp-reverse-http1-tls-to-https", ProbeMode.YarpReverseHttp1TlsToHttps, null),
+            new("twp-reverse-http2-cleartext", ProbeMode.ReverseHttp2Cleartext, null),
+            new("pingora-reverse-http2", ProbeMode.PingoraReverseHttp2, null),
+            new("yarp-reverse-http2", ProbeMode.YarpReverseHttp2, null),
+            new("twp-reverse-http2-to-https-http1", ProbeMode.MitmHttp2ToHttp1, null),
+            new("pingora-reverse-http2-to-https-http1", ProbeMode.PingoraReverseHttp2ToHttpsHttp1, null),
+            new("yarp-reverse-http2-to-https-http1", ProbeMode.YarpReverseHttp2ToHttpsHttp1, null)
+        };
+        var existingNames = new HashSet<string>(arms.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (var wire in PeerWire.All)
+        {
+            if (wire.Product != PeerProduct.Pingora || PeerWire.NeedsQuicBuild(wire))
+                continue;
+            if (!NativeWireAvailable(wire, nginxAvailable: false, haproxyAvailable: false, haproxyQuicAvailable: false,
+                    envoyAvailable: false, envoyHttp3Available: false))
+                continue;
+            if (!existingNames.Add(wire.Name))
                 continue;
             arms.Add(new(wire.Name, wire.Mode, null));
         }
@@ -3753,7 +3836,8 @@ internal static class RampOrchestrator
                 }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
                     stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample, clientResources,
-                    proxyOnlyResources, proxyMemoryIncludesHost, treeUniqueRssPeak);
+                    proxyOnlyResources, proxyMemoryIncludesHost, pingoraVersion: stack.PingoraVersion,
+                    proxyTreeUniqueRssPeakBytes: treeUniqueRssPeak);
                 await csv.FlushAsync(cancellationToken);
 
                 var resourceHint = "";

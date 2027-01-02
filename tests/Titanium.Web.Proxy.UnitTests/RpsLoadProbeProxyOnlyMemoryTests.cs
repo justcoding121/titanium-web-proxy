@@ -42,6 +42,8 @@ public class RpsLoadProbeProxyOnlyMemoryTests
         Assert.IsTrue(typeof(IProxyChildProcess).IsAssignableFrom(typeof(NginxHost)));
         Assert.IsTrue(typeof(IProxyChildProcess).IsAssignableFrom(typeof(HaproxyHost)));
         Assert.IsTrue(typeof(IProxyChildProcess).IsAssignableFrom(typeof(EnvoyHost)));
+        Assert.IsTrue(typeof(IProxyChildProcess).IsAssignableFrom(typeof(PingoraHost)),
+            "the pingora peer host must expose its child proxy PID");
     }
 
     [TestMethod]
