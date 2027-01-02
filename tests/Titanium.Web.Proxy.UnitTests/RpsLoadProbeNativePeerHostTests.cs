@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -12,6 +14,32 @@ namespace Titanium.Web.Proxy.UnitTests;
 [DoNotParallelize]
 public class RpsLoadProbeNativePeerHostTests
 {
+    [TestMethod]
+    public void PingoraSmokeArmsHaveNoDuplicateNames()
+    {
+        var previous = Environment.GetEnvironmentVariable("TWP_PINGORA_PATH");
+        var placeholder = Path.GetTempFileName();
+        try
+        {
+            Environment.SetEnvironmentVariable("TWP_PINGORA_PATH", placeholder);
+            var names = RampOrchestrator.ListArmNames(new RampOptions { Mode = ProbeMode.ComparePingoraSmoke });
+            Assert.IsTrue(names.Count > 0, "compare-pingora-smoke must resolve arms when the peer binary exists");
+
+            var duplicates = names
+                .GroupBy(n => n, StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.Count() > 1)
+                .Select(g => g.Key)
+                .ToArray();
+            Assert.AreEqual(0, duplicates.Length,
+                "compare-pingora-smoke emitted duplicate arm names: " + string.Join(", ", duplicates));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TWP_PINGORA_PATH", previous);
+            File.Delete(placeholder);
+        }
+    }
+
     [TestMethod]
     public void NativePeerHostPassesWorkStealingOnlyWhenRequested()
     {

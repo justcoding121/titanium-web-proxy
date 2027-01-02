@@ -1000,7 +1000,7 @@ internal static class RampOrchestrator
 
             if (options.Mode is ProbeMode.CompareEnvoySmoke && envoyExe == null)
             {
-                ProbeLog.Info("compare-envoy-smoke: Envoy not available on this OS (expected on Windows) - skip OK.");
+                ProbeLog.Info("compare-envoy-smoke: Envoy not available on this OS (expected on Windows) — skip OK.");
                 return 0;
             }
 
@@ -2739,12 +2739,15 @@ internal static class RampOrchestrator
             new("pingora-reverse-http2-to-https-http1", ProbeMode.PingoraReverseHttp2ToHttpsHttp1, null),
             new("yarp-reverse-http2-to-https-http1", ProbeMode.YarpReverseHttp2ToHttpsHttp1, null)
         };
+        var existingNames = new HashSet<string>(arms.Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
         foreach (var wire in PeerWire.All)
         {
             if (wire.Product != PeerProduct.Pingora || PeerWire.NeedsQuicBuild(wire))
                 continue;
             if (!NativeWireAvailable(wire, nginxAvailable: false, haproxyAvailable: false, haproxyQuicAvailable: false,
                     envoyAvailable: false, envoyHttp3Available: false))
+                continue;
+            if (!existingNames.Add(wire.Name))
                 continue;
             arms.Add(new(wire.Name, wire.Mode, null));
         }
