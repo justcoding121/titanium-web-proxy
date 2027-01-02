@@ -2,6 +2,11 @@ name: native-peer-tls-windows-ab
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - spike/native-peer-tls-windows
+    paths:
+      - '.github/workflows/native-peer-tls-windows-ab.yml'
 
 permissions:
   contents: read
