@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fill the Editions table from one compare-editions run.
 
-Editions are Linux-only. The table is Arm, Linux, Lin÷, Gate. A partial paste
+Editions are Linux-only. The table is Arm, Linux, Lin÷, Gate, Pingora. A partial paste
 keeps Linux cells already on the page for rows this run does not re-measure.
 """
 from __future__ import annotations
@@ -59,6 +59,40 @@ ROWS = [
     ("`twp-cli-overload-http1` vs route", "twp-cli-overload-http1", "twp-cli-reverse-http1-route"),
     ("`twp-cli-hotrestart-http1` vs route", "twp-cli-hotrestart-http1", "twp-cli-reverse-http1-route"),
 ]
+
+
+PINGORA_HTTP1 = "pingora-reverse-http1"
+PINGORA_HTTP1_TLS = "pingora-reverse-http1-tls"
+PINGORA_HTTP2_TLS = "pingora-reverse-http2-to-https"
+
+
+def native_arm(num_arm: str) -> str | None:
+    """Native reverse peer arm for an edition row, or None when the peer cannot carry it."""
+    if "-h3" in num_arm or "ws-h3" in num_arm:
+        return None
+    if num_arm == "twp-cli-tcp-tlsterm":
+        return None
+    if "-http1-tls" in num_arm:
+        return PINGORA_HTTP1_TLS
+    if num_arm == "twp-cli-compress-h2-h2":
+        return PINGORA_HTTP2_TLS
+    return PINGORA_HTTP1
+
+
+def load_native_metrics(ph, run: int, exotic_run: int, os_folder: str) -> dict:
+    """Native reverse peer metrics from the run CSVs, keyed by arm."""
+    out: dict = {}
+    for rid in (run, exotic_run):
+        if not rid:
+            continue
+        for path in ph._csv_files_for_os(ph.ROOT / str(rid), os_folder):
+            arms = {r["arm"] for r in csv.DictReader(path.open(newline=""))}
+            for arm in arms:
+                if arm.startswith("pingora-") and arm not in out:
+                    metrics = ph.arm_metrics(path, arm)
+                    if metrics is not None:
+                        out[arm] = metrics
+    return out
 
 
 def load_paste():
@@ -137,9 +171,10 @@ def main() -> None:
             existing_rows[arm.strip()] = line
 
     platform = ph.PLATFORM_RATIOS is not None
+    native = load_native_metrics(ph, args.run, args.exotic_run, "ubuntu-26.04")
     lines = [
-        "| Arm | Linux | Lin÷ | Gate |" + (" Platform/Managed |" if platform else ""),
-        "|---|---:|---:|---|" + ("---:|" if platform else ""),
+        "| Arm | Linux | Lin÷ | Gate | Pingora |" + (" Platform/Managed |" if platform else ""),
+        "|---|---:|---:|---|" + "---:|" + ("---:|" if platform else ""),
     ]
     updated = 0
     exotic_rows = 0
@@ -161,10 +196,17 @@ def main() -> None:
                 label = f"{label} \u25c7"
         else:
             lin_cell, lin_ratio = linux_cells(existing)
+        native_arm_name = native_arm(num)
+        if native_arm_name is None:
+            native_cell = "n/a"
+        else:
+            native_cell = ph.fmt_cell(native.get(native_arm_name))
         extra = ""
         if platform:
             extra = " " + ph.format_platform_ratio("ubuntu-26.04", num) + " |"
-        lines.append(f"| {label} | {lin_cell} | {lin_ratio} | ≥ **0.50×** |{extra}")
+        lines.append(
+            f"| {label} | {lin_cell} | {lin_ratio} | ≥ **0.50×** | {native_cell} |{extra}"
+        )
     if updated == 0:
         raise SystemExit("no edition pair found in a single CSV")
     table = "\n".join(lines)

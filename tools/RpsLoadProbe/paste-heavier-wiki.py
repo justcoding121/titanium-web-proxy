@@ -326,17 +326,28 @@ WIN_NO_HAPROXY_ENVOY_NOTE = (
 
 def peer_cols(include_haproxy_envoy: bool) -> str:
     mid = "HAProxy | Envoy | " if include_haproxy_envoy else ""
-    base = f"TWP | nginx | {mid}YARP"
+    base = f"TWP | nginx | {mid}YARP | Pingora"
     if PLATFORM_RATIOS is None:
         return base
     return base + " | Platform/Managed"
 
 
 def peer_rule(include_haproxy_envoy: bool) -> str:
-    n = 5 if include_haproxy_envoy else 3
+    n = 6 if include_haproxy_envoy else 4
     if PLATFORM_RATIOS is not None:
         n += 1
     return "|".join(["---:"] * n)
+
+
+def native_peer_cell(
+    metrics: Optional[dict],
+    arm: Optional[str],
+    medal: bool = False,
+    cpus: int = 4,
+) -> str:
+    if arm is None:
+        return "n/a"
+    return fmt_cell(metrics, medal=medal, cpus=cpus)
 
 
 def _peer_impossible(arm: Optional[str], nginx_a: Optional[str], win_no_quic: bool) -> Optional[str]:
@@ -357,6 +368,7 @@ def peer_row(
     win_no_haproxy_envoy: bool = False,
     haproxy_a: Optional[str] = None,
     envoy_a: Optional[str] = None,
+    pingora_a: Optional[str] = None,
     cpus: int = 4,
     os_key: str = "",
 ) -> str:
@@ -369,6 +381,7 @@ def peer_row(
     haproxy = data.get(haproxy_a) if haproxy_a else None
     envoy = data.get(envoy_a) if envoy_a else None
     yarp = data.get(yarp_a) if yarp_a else None
+    pingora = data.get(pingora_a) if pingora_a else None
     nginx_imp = _peer_impossible(nginx_a, nginx_a, win_no_quic)
     haproxy_imp = _peer_impossible(haproxy_a, nginx_a, win_no_quic)
     envoy_imp = _peer_impossible(envoy_a, nginx_a, win_no_quic)
@@ -379,9 +392,10 @@ def peer_row(
         # Omit HAProxy/Envoy columns entirely on Windows (no official ports).
         haproxy = None
         envoy = None
-        medal_peers = [("twp", twp), ("nginx", nginx), ("yarp", yarp)]
+        medal_peers = [("twp", twp), ("nginx", nginx), ("yarp", yarp), ("pingora", pingora)]
     else:
-        medal_peers = [("twp", twp), ("nginx", nginx), ("haproxy", haproxy), ("envoy", envoy), ("yarp", yarp)]
+        medal_peers = [("twp", twp), ("nginx", nginx), ("haproxy", haproxy), ("envoy", envoy),
+                       ("yarp", yarp), ("pingora", pingora)]
     medal = pick_medal(medal_peers)
     cells = prefix + [
         fmt_cell(twp, medal=(medal == "twp"), cpus=cpus),
@@ -394,6 +408,7 @@ def peer_row(
         ]
     cells += [
         fmt_cell(yarp, medal=(medal == "yarp"), cpus=cpus),
+        native_peer_cell(pingora, pingora_a, medal=(medal == "pingora"), cpus=cpus),
     ]
     if PLATFORM_RATIOS is not None:
         cells.append(format_platform_ratio(os_key, twp_a))
@@ -464,22 +479,22 @@ def main() -> None:
     rid_s_mac = run_id_with_os(runs["saturation"], mac_folder)
 
     body_spec = [
-        ("64 KiB", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-body64k", "nginx-reverse-http1-tls-body64k", "yarp-reverse-http1-tls-body64k"),
-        ("64 KiB", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-body64k", "nginx-reverse-http2-body64k", "yarp-reverse-http2-body64k"),
-        ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-body64k", "nginx-reverse-http3-cleartext-body64k", "yarp-reverse-http3-cleartext-body64k"),
-        ("256 KiB", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-body256k", "nginx-reverse-http1-tls-body256k", "yarp-reverse-http1-tls-body256k"),
-        ("256 KiB", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-body256k", "nginx-reverse-http2-body256k", "yarp-reverse-http2-body256k"),
-        ("256 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-body256k", "nginx-reverse-http3-cleartext-body256k", "yarp-reverse-http3-cleartext-body256k"),
-        ("64 KiB", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-body64k", "nginx-reverse-h2c-to-h1-body64k", "yarp-reverse-h2c-to-h1-body64k"),
-        ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-body64k", None, "yarp-reverse-http2-to-h2c-body64k"),
-        ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-body64k", None, "yarp-reverse-http2-to-https-body64k"),
-        ("64 KiB", "HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-body64k", None, "yarp-reverse-http3-to-http2-body64k"),
-        ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-body64k", "nginx-reverse-http3-to-https-http1-body64k", "yarp-reverse-http3-to-https-http1-body64k"),
-        ("256 KiB", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-body256k", "nginx-reverse-h2c-to-h1-body256k", "yarp-reverse-h2c-to-h1-body256k"),
-        ("256 KiB", "HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-body256k", None, "yarp-reverse-http2-to-h2c-body256k"),
-        ("256 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-body256k", None, "yarp-reverse-http2-to-https-body256k"),
-        ("256 KiB", "HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-body256k", None, "yarp-reverse-http3-to-http2-body256k"),
-        ("256 KiB", "HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-body256k", "nginx-reverse-http3-to-https-http1-body256k", "yarp-reverse-http3-to-https-http1-body256k"),
+        ("64 KiB", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-body64k", "nginx-reverse-http1-tls-body64k", "yarp-reverse-http1-tls-body64k", "pingora-reverse-http1-tls-body64k"),
+        ("64 KiB", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-body64k", "nginx-reverse-http2-body64k", "yarp-reverse-http2-body64k", "pingora-reverse-http2-body64k"),
+        ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-body64k", "nginx-reverse-http3-cleartext-body64k", "yarp-reverse-http3-cleartext-body64k", None),
+        ("256 KiB", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-body256k", "nginx-reverse-http1-tls-body256k", "yarp-reverse-http1-tls-body256k", "pingora-reverse-http1-tls-body256k"),
+        ("256 KiB", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-body256k", "nginx-reverse-http2-body256k", "yarp-reverse-http2-body256k", "pingora-reverse-http2-body256k"),
+        ("256 KiB", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-body256k", "nginx-reverse-http3-cleartext-body256k", "yarp-reverse-http3-cleartext-body256k", None),
+        ("64 KiB", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-body64k", "nginx-reverse-h2c-to-h1-body64k", "yarp-reverse-h2c-to-h1-body64k", "pingora-reverse-h2c-to-h1-body64k"),
+        ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-body64k", None, "yarp-reverse-http2-to-h2c-body64k", "pingora-reverse-http2-to-h2c-body64k"),
+        ("64 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-body64k", None, "yarp-reverse-http2-to-https-body64k", "pingora-reverse-http2-to-https-body64k"),
+        ("64 KiB", "HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-body64k", None, "yarp-reverse-http3-to-http2-body64k", None),
+        ("64 KiB", "HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-body64k", "nginx-reverse-http3-to-https-http1-body64k", "yarp-reverse-http3-to-https-http1-body64k", None),
+        ("256 KiB", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-body256k", "nginx-reverse-h2c-to-h1-body256k", "yarp-reverse-h2c-to-h1-body256k", "pingora-reverse-h2c-to-h1-body256k"),
+        ("256 KiB", "HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-body256k", None, "yarp-reverse-http2-to-h2c-body256k", "pingora-reverse-http2-to-h2c-body256k"),
+        ("256 KiB", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-body256k", None, "yarp-reverse-http2-to-https-body256k", "pingora-reverse-http2-to-https-body256k"),
+        ("256 KiB", "HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-body256k", None, "yarp-reverse-http3-to-http2-body256k", None),
+        ("256 KiB", "HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-body256k", "nginx-reverse-http3-to-https-http1-body256k", "yarp-reverse-http3-to-https-http1-body256k", None),
     ]
 
     def bodies_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
@@ -488,25 +503,25 @@ def main() -> None:
             f"| Body | Client | Origin | {peer_cols(include_he)} |",
             f"|---|---|---|{peer_rule(include_he)}|",
         ]
-        for body, c, o, t, n, y in body_spec:
+        for body, c, o, t, n, y, p in body_spec:
             extra = {}
             if n is None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([body, c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
+                peer_row([body, c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, pingora_a=p, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
     post_spec = [
-        ("HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-post64k", "nginx-reverse-http1-tls-post64k", "yarp-reverse-http1-tls-post64k"),
-        ("HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-post64k", "nginx-reverse-http2-post64k", "yarp-reverse-http2-post64k"),
-        ("HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-post64k", "nginx-reverse-http3-cleartext-post64k", "yarp-reverse-http3-cleartext-post64k"),
-        ("HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-post64k", "nginx-reverse-h2c-to-h1-post64k", "yarp-reverse-h2c-to-h1-post64k"),
-        ("HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-post64k", None, "yarp-reverse-http2-to-h2c-post64k"),
-        ("HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-post64k", None, "yarp-reverse-http2-to-https-post64k"),
-        ("HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-post64k", None, "yarp-reverse-http3-to-http2-post64k"),
-        ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-post64k", "nginx-reverse-http3-to-https-http1-post64k", "yarp-reverse-http3-to-https-http1-post64k"),
+        ("HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-post64k", "nginx-reverse-http1-tls-post64k", "yarp-reverse-http1-tls-post64k", "pingora-reverse-http1-tls-post64k"),
+        ("HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-post64k", "nginx-reverse-http2-post64k", "yarp-reverse-http2-post64k", "pingora-reverse-http2-post64k"),
+        ("HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-post64k", "nginx-reverse-http3-cleartext-post64k", "yarp-reverse-http3-cleartext-post64k", None),
+        ("HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-post64k", "nginx-reverse-h2c-to-h1-post64k", "yarp-reverse-h2c-to-h1-post64k", "pingora-reverse-h2c-to-h1-post64k"),
+        ("HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-post64k", None, "yarp-reverse-http2-to-h2c-post64k", "pingora-reverse-http2-to-h2c-post64k"),
+        ("HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-post64k", None, "yarp-reverse-http2-to-https-post64k", "pingora-reverse-http2-to-https-post64k"),
+        ("HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-post64k", None, "yarp-reverse-http3-to-http2-post64k", None),
+        ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-post64k", "nginx-reverse-http3-to-https-http1-post64k", "yarp-reverse-http3-to-https-http1-post64k", None),
     ]
 
     def post_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
@@ -515,25 +530,25 @@ def main() -> None:
             f"| Client | Origin | {peer_cols(include_he)} |",
             f"|---|---|{peer_rule(include_he)}|",
         ]
-        for c, o, t, n, y in post_spec:
+        for c, o, t, n, y, p in post_spec:
             extra = {}
             if n is None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
+                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, pingora_a=p, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
     lossy_spec = [
-        ("HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-lossy", "nginx-reverse-http1-tls-lossy", "yarp-reverse-http1-tls-lossy"),
-        ("HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-lossy", "nginx-reverse-http2-lossy", "yarp-reverse-http2-lossy"),
-        ("HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-lossy", "nginx-reverse-http3-cleartext-lossy", "yarp-reverse-http3-cleartext-lossy"),
-        ("HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-lossy", "nginx-reverse-h2c-to-h1-lossy", "yarp-reverse-h2c-to-h1-lossy"),
-        ("HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-lossy", None, "yarp-reverse-http2-to-h2c-lossy"),
-        ("HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-lossy", None, "yarp-reverse-http2-to-https-lossy"),
-        ("HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-lossy", None, "yarp-reverse-http3-to-http2-lossy"),
-        ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-lossy", "nginx-reverse-http3-to-https-http1-lossy", "yarp-reverse-http3-to-https-http1-lossy"),
+        ("HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-lossy", "nginx-reverse-http1-tls-lossy", "yarp-reverse-http1-tls-lossy", "pingora-reverse-http1-tls-lossy"),
+        ("HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-lossy", "nginx-reverse-http2-lossy", "yarp-reverse-http2-lossy", "pingora-reverse-http2-lossy"),
+        ("HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-lossy", "nginx-reverse-http3-cleartext-lossy", "yarp-reverse-http3-cleartext-lossy", None),
+        ("HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-lossy", "nginx-reverse-h2c-to-h1-lossy", "yarp-reverse-h2c-to-h1-lossy", "pingora-reverse-h2c-to-h1-lossy"),
+        ("HTTP/2 · TLS", "HTTP/2 · plain", "twp-reverse-http2-to-h2c-lossy", None, "yarp-reverse-http2-to-h2c-lossy", "pingora-reverse-http2-to-h2c-lossy"),
+        ("HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-lossy", None, "yarp-reverse-http2-to-https-lossy", "pingora-reverse-http2-to-https-lossy"),
+        ("HTTP/3 · QUIC", "HTTP/2 · TLS", "twp-reverse-http3-to-http2-lossy", None, "yarp-reverse-http3-to-http2-lossy", None),
+        ("HTTP/3 · QUIC", "HTTP/1 · TLS", "twp-reverse-http3-to-https-http1-lossy", "nginx-reverse-http3-to-https-http1-lossy", "yarp-reverse-http3-to-https-http1-lossy", None),
     ]
 
     def lossy_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
@@ -542,28 +557,28 @@ def main() -> None:
             f"| Client | Origin | {peer_cols(include_he)} |",
             f"|---|---|{peer_rule(include_he)}|",
         ]
-        for c, o, t, n, y in lossy_spec:
+        for c, o, t, n, y, p in lossy_spec:
             extra = {}
             if n is None:
                 stem = t.replace("twp-reverse-", "", 1)
                 extra = {"haproxy_a": f"haproxy-reverse-{stem}", "envoy_a": f"envoy-reverse-{stem}"}
             rows.append(
-                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key, **extra)
+                peer_row([c, o], t, n, y, data, win_no_quic=is_win, win_no_haproxy_envoy=is_win, pingora_a=p, cpus=cpus, os_key=os_key, **extra)
             )
         return "\n".join(rows)
 
     arch_spec = [
-        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-slow256k", "nginx-reverse-http1-tls-slow256k", "yarp-reverse-http1-tls-slow256k"),
-        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-slow256k", "nginx-reverse-http2-slow256k", "yarp-reverse-http2-slow256k"),
-        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-slow256k", "nginx-reverse-http3-cleartext-slow256k", "yarp-reverse-http3-cleartext-slow256k"),
-        ("Early response (origin writes after first request chunk)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-early64k", "nginx-reverse-http1-tls-early64k", "yarp-reverse-http1-tls-early64k"),
-        ("Early response (origin writes after first request chunk)", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-early64k", "nginx-reverse-http2-early64k", "yarp-reverse-http2-early64k"),
-        ("Early response (origin writes after first request chunk)", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-early64k", "nginx-reverse-http3-cleartext-early64k", "yarp-reverse-http3-cleartext-early64k"),
-        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-slow256k", "nginx-reverse-h2c-to-h1-slow256k", "yarp-reverse-h2c-to-h1-slow256k"),
-        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-slow256k", None, "yarp-reverse-http2-to-https-slow256k"),
-        ("Early response (origin writes after first request chunk)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-early64k", None, "yarp-reverse-http2-to-https-early64k"),
-        ("Duplex (both directions live)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-duplex-h2", None, "yarp-reverse-http2-to-https-duplex-h2"),
-        ("Duplex (WebSocket / H1 Upgrade)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-duplex-ws", "nginx-reverse-http1-tls-duplex-ws", "yarp-reverse-http1-tls-duplex-ws"),
+        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-slow256k", "nginx-reverse-http1-tls-slow256k", "yarp-reverse-http1-tls-slow256k", "pingora-reverse-http1-tls-slow256k"),
+        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-slow256k", "nginx-reverse-http2-slow256k", "yarp-reverse-http2-slow256k", "pingora-reverse-http2-slow256k"),
+        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-slow256k", "nginx-reverse-http3-cleartext-slow256k", "yarp-reverse-http3-cleartext-slow256k", None),
+        ("Early response (origin writes after first request chunk)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-early64k", "nginx-reverse-http1-tls-early64k", "yarp-reverse-http1-tls-early64k", "pingora-reverse-http1-tls-early64k"),
+        ("Early response (origin writes after first request chunk)", "HTTP/2 · TLS", "HTTP/1 · plain", "twp-reverse-http2-cleartext-early64k", "nginx-reverse-http2-early64k", "yarp-reverse-http2-early64k", "pingora-reverse-http2-early64k"),
+        ("Early response (origin writes after first request chunk)", "HTTP/3 · QUIC", "HTTP/1 · plain", "twp-reverse-http3-cleartext-early64k", "nginx-reverse-http3-cleartext-early64k", "yarp-reverse-http3-cleartext-early64k", None),
+        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · plain", "HTTP/1 · plain", "twp-reverse-h2c-to-h1-slow256k", "nginx-reverse-h2c-to-h1-slow256k", "yarp-reverse-h2c-to-h1-slow256k", "pingora-reverse-h2c-to-h1-slow256k"),
+        ("Slow consumer (256 KiB GET, throttled client read)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-slow256k", None, "yarp-reverse-http2-to-https-slow256k", "pingora-reverse-http2-to-https-slow256k"),
+        ("Early response (origin writes after first request chunk)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-to-https-early64k", None, "yarp-reverse-http2-to-https-early64k", "pingora-reverse-http2-to-https-early64k"),
+        ("Duplex (both directions live)", "HTTP/2 · TLS", "HTTP/2 · TLS", "twp-reverse-http2-duplex-h2", None, "yarp-reverse-http2-to-https-duplex-h2", "pingora-reverse-http2-to-https-duplex-h2"),
+        ("Duplex (WebSocket / H1 Upgrade)", "HTTP/1 · TLS", "HTTP/1 · plain", "twp-reverse-http1-tls-duplex-ws", "nginx-reverse-http1-tls-duplex-ws", "yarp-reverse-http1-tls-duplex-ws", "pingora-reverse-http1-tls-duplex-ws"),
     ]
 
     def arch_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
@@ -572,7 +587,7 @@ def main() -> None:
             f"| Scenario | Client | Origin | {peer_cols(include_he)} |",
             f"|---|---|---|{peer_rule(include_he)}|",
         ]
-        for sc, c, o, t, n, y in arch_spec:
+        for sc, c, o, t, n, y, p in arch_spec:
             extra = {}
             if n is None:
                 stem = t.replace("twp-reverse-", "", 1)
@@ -589,6 +604,7 @@ def main() -> None:
                     data,
                     win_no_quic=is_win and bool(n and "http3" in n),
                     win_no_haproxy_envoy=is_win,
+                    pingora_a=p,
                     cpus=cpus,
                     os_key=os_key,
                     **extra,
@@ -597,9 +613,9 @@ def main() -> None:
         return "\n".join(rows)
 
     tls_spec = [
-        ("Keep-alive · tiny GET", "twp-reverse-http1-tls-ka-tiny", "nginx-reverse-http1-tls-ka-tiny", "yarp-reverse-http1-tls-ka-tiny"),
-        ("New-connection · tiny GET", "twp-reverse-http1-tls-nc-tiny", "nginx-reverse-http1-tls-nc-tiny", "yarp-reverse-http1-tls-nc-tiny"),
-        ("Keep-alive · 256 KiB GET", "twp-reverse-http1-tls-ka-256k", "nginx-reverse-http1-tls-ka-256k", "yarp-reverse-http1-tls-ka-256k"),
+        ("Keep-alive · tiny GET", "twp-reverse-http1-tls-ka-tiny", "nginx-reverse-http1-tls-ka-tiny", "yarp-reverse-http1-tls-ka-tiny", "pingora-reverse-http1-tls-ka-tiny"),
+        ("New-connection · tiny GET", "twp-reverse-http1-tls-nc-tiny", "nginx-reverse-http1-tls-nc-tiny", "yarp-reverse-http1-tls-nc-tiny", "pingora-reverse-http1-tls-nc-tiny"),
+        ("Keep-alive · 256 KiB GET", "twp-reverse-http1-tls-ka-256k", "nginx-reverse-http1-tls-ka-256k", "yarp-reverse-http1-tls-ka-256k", "pingora-reverse-http1-tls-ka-256k"),
     ]
 
     def tls_table(data: dict, is_win: bool, cpus: int = 4, os_key: str = "") -> str:
@@ -608,8 +624,8 @@ def main() -> None:
             f"| Workload | {peer_cols(include_he)} |",
             f"|---|{peer_rule(include_he)}|",
         ]
-        for label, t, n, y in tls_spec:
-            rows.append(peer_row([label], t, n, y, data, win_no_haproxy_envoy=is_win, cpus=cpus, os_key=os_key))
+        for label, t, n, y, p in tls_spec:
+            rows.append(peer_row([label], t, n, y, data, win_no_haproxy_envoy=is_win, pingora_a=p, cpus=cpus, os_key=os_key))
         return "\n".join(rows)
 
     def sat_block_a(data: dict) -> str:
