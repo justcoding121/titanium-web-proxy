@@ -44,6 +44,38 @@ public class RpsLoadProbeNativePeerHostTests
     }
 
     [TestMethod]
+    public void NativePeerBulkAndBodyArmsAppearInPrintedGroups()
+    {
+        var previous = Environment.GetEnvironmentVariable("TWP_PINGORA_PATH");
+        var placeholder = Path.GetTempFileName();
+        try
+        {
+            Environment.SetEnvironmentVariable("TWP_PINGORA_PATH", placeholder);
+
+            var bulkGroup = RampOrchestrator.ListArmNames(new RampOptions
+            {
+                Mode = ProbeMode.CompareBulk,
+                ArmGroupKey = "h2tls-h2tls-bulk4m"
+            });
+            Assert.IsTrue(bulkGroup.Contains("pingora-reverse-http2-to-https-bulk4m", StringComparer.Ordinal),
+                "h2tls-h2tls-bulk4m must print the native reverse peer arm; got: " + string.Join(", ", bulkGroup));
+
+            var bodyGroup = RampOrchestrator.ListArmNames(new RampOptions
+            {
+                Mode = ProbeMode.CompareBodies,
+                ArmGroupKey = "h2tls-h1c-body256k"
+            });
+            Assert.IsTrue(bodyGroup.Contains("pingora-reverse-http2-body256k", StringComparer.Ordinal),
+                "h2tls-h1c-body256k must print the native reverse peer arm; got: " + string.Join(", ", bodyGroup));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TWP_PINGORA_PATH", previous);
+            File.Delete(placeholder);
+        }
+    }
+
+    [TestMethod]
     public void NativePeerHostPassesWorkStealingOnlyWhenRequested()
     {
         var previous = Environment.GetEnvironmentVariable(PingoraHost.WorkStealingEnvironmentVariable);

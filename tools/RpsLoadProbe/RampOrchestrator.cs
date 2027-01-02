@@ -1419,7 +1419,8 @@ internal static class RampOrchestrator
 
     private static IReadOnlyList<ArmSpec> HeavierReverseArms(bool nginxAvailable, bool nginxHttp3Available,
         bool haproxyAvailable, bool haproxyHttp3Available, bool envoyAvailable, bool envoyHttp3Available,
-        WorkloadOptions workload, string nameSuffix, bool includeHttp3 = true)
+        WorkloadOptions workload, string nameSuffix, bool includeHttp3 = true,
+        bool includePingoraHttp2ToH1 = false)
     {
         var arms = new List<ArmSpec>
         {
@@ -1440,6 +1441,8 @@ internal static class RampOrchestrator
         if (envoyAvailable)
             arms.Add(new($"envoy-reverse-http2-{nameSuffix}", ProbeMode.EnvoyReverseHttp2, null, workload));
         arms.Add(new($"yarp-reverse-http2-{nameSuffix}", ProbeMode.YarpReverseHttp2, null, workload));
+        if (includePingoraHttp2ToH1)
+            arms.Add(new($"pingora-reverse-http2-{nameSuffix}", ProbeMode.PingoraReverseHttp2, null, workload));
         if (includeHttp3)
         {
             arms.Add(new($"twp-reverse-http3-cleartext-{nameSuffix}", ProbeMode.ReverseHttp3Cleartext, null, workload));
@@ -1953,7 +1956,8 @@ internal static class RampOrchestrator
                 ..HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
                     envoyAvailable, envoyHttp3Available, WorkloadOptions.ForBodyGet(64 * 1024), "body64k"),
                 ..HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
-                    envoyAvailable, envoyHttp3Available, WorkloadOptions.ForBodyGet(256 * 1024), "body256k")
+                    envoyAvailable, envoyHttp3Available, WorkloadOptions.ForBodyGet(256 * 1024), "body256k",
+                    includePingoraHttp2ToH1: pingoraAvailable)
             ],
             ProbeMode.ComparePost =>
                 HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
@@ -1973,7 +1977,7 @@ internal static class RampOrchestrator
                 haproxyQuicAvailable, envoyAvailable, envoyHttp3Available),
             ProbeMode.CompareGrpc => BuildCompareGrpcArms(nginxAvailable, haproxyAvailable, envoyAvailable,
                 pingoraAvailable),
-            ProbeMode.CompareBulk => BuildBulkArms(haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareBulk => BuildBulkArms(haproxyAvailable, envoyAvailable, pingoraAvailable),
             ProbeMode.CompareSse => BuildSseArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareHeaders => BuildHeaderArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.Socks4Tunnel =>
@@ -3083,7 +3087,8 @@ internal static class RampOrchestrator
     /// small response. H3 is download-only: a QUIC upload row would measure the client's
     /// hand-written stream write, not the proxy.
     /// </summary>
-    private static IReadOnlyList<ArmSpec> BuildBulkArms(bool haproxyAvailable, bool envoyAvailable)
+    private static IReadOnlyList<ArmSpec> BuildBulkArms(bool haproxyAvailable, bool envoyAvailable,
+        bool pingoraAvailable = false)
     {
         var download = WorkloadOptions.ForBulkDownload(BulkBodyBytes);
         var upload = WorkloadOptions.ForBulkUpload(BulkBodyBytes);
@@ -3129,6 +3134,9 @@ internal static class RampOrchestrator
         arms.Add(new("yarp-reverse-http1-tls-upload4m", ProbeMode.YarpReverseHttp1Tls, null, upload));
         arms.Add(new("yarp-reverse-http2-upload4m", ProbeMode.YarpReverseHttp2, null, upload));
         arms.Add(new("yarp-reverse-http3-cleartext-upload4m", ProbeMode.YarpReverseHttp3Cleartext, null, upload));
+        if (pingoraAvailable)
+            arms.Add(new("pingora-reverse-http2-to-https-bulk4m", ProbeMode.PingoraReverseHttp2ToHttps, null,
+                download));
         return arms;
     }
 
