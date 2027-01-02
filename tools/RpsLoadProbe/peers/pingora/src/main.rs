@@ -51,6 +51,7 @@ struct Config {
     origin_h2: bool,
     cert: Option<String>,
     sni: String,
+    work_stealing: Option<bool>,
 }
 
 fn parse_args() -> Config {
@@ -63,6 +64,7 @@ fn parse_args() -> Config {
         origin_h2: false,
         cert: None,
         sni: "localhost".to_string(),
+        work_stealing: None,
     };
     let args: Vec<String> = env::args().collect();
     let mut i = 1;
@@ -94,6 +96,15 @@ fn parse_args() -> Config {
                 cfg.sni = next();
                 i += 1;
             }
+            "--work-stealing" => {
+                let value = next();
+                cfg.work_stealing = Some(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => panic!("invalid value for --work-stealing: {other} (expected on or off)"),
+                });
+                i += 1;
+            }
             "--version" => {
                 println!(
                     "pingora-peer {} (pingora {})",
@@ -121,6 +132,9 @@ fn main() {
         conf.threads = n.get();
     }
     conf.max_retries = 0;
+    if let Some(work_stealing) = cfg.work_stealing {
+        conf.work_stealing = work_stealing;
+    }
     let mut server = Server::new_with_opt_and_conf(None::<Opt>, conf);
     server.bootstrap();
 
