@@ -2241,7 +2241,7 @@ namespace Titanium.Web.Proxy.Http2
                             RefuseUnprocessedOriginLegStreams(originReceiveLeg, connectionState,
                                 removeAndFinalizeStream, lastStreamId);
                             ResetStartedOriginLegStreams(originReceiveLeg, connectionState,
-                                removeAndFinalizeStream, lastStreamId);
+                                removeAndFinalizeStream, lastStreamId, errorCode);
                         }
                     }
                     else

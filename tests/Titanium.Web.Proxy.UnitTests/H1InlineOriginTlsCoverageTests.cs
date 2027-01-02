@@ -159,7 +159,10 @@ public class H1InlineOriginTlsCoverageTests
 
     private static void CopyToField(object target, string name, byte[] source)
     {
-        var buffer = GetField<byte[]>(target, name);
+        var property = target.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        var buffer = property is not null
+            ? (byte[])property.GetValue(target)!
+            : GetField<byte[]>(target, name);
         source.CopyTo(buffer, 0);
     }
 
