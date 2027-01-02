@@ -1281,6 +1281,9 @@ internal static class ServeProxyHost
 
         using (proxy)
         {
+            // Arms whose proxy is its own child process (shipped CLI, native peers) report that PID so
+            // the ramp can measure the proxy tree without the serve-proxy host's own RSS.
+            var childProxyPid = (proxy as IProxyChildProcess)?.ChildProxyProcessId;
             await ProbeLog.WriteProtocolLineAsync($"mode={ModeName(mode)}", cancellationToken);
             await ProbeLog.WriteProtocolLineAsync($"listen={listenUrl}", cancellationToken);
             if (explicitProxy != null)
@@ -1318,6 +1321,8 @@ internal static class ServeProxyHost
                     cancellationToken);
             if (!string.IsNullOrWhiteSpace(cliDiscoveryFile))
                 await ProbeLog.WriteProtocolLineAsync($"discovery_file={cliDiscoveryFile}", cancellationToken);
+            if (childProxyPid is { } proxyChildPid)
+                await ProbeLog.WriteProtocolLineAsync($"proxy_child_pid={proxyChildPid}", cancellationToken);
             await ProbeLog.WriteProtocolLineAsync("READY", cancellationToken);
 
             try

@@ -15,7 +15,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// Uses a temp prefix so the user's install tree is never modified.
 /// Not available on Windows (no official port) — <see cref="ResolveHaproxyExecutable"/> returns null.
 /// </summary>
-internal sealed class HaproxyHost : IDisposable
+internal sealed class HaproxyHost : IDisposable, IProxyChildProcess
 {
     private readonly Process process;
     private readonly string prefixDir;
@@ -23,6 +23,7 @@ internal sealed class HaproxyHost : IDisposable
     public int Port { get; }
     public string ListenUrl { get; }
     public string Version { get; }
+    public int? ChildProxyProcessId => process.HasExited ? null : process.Id;
 
     private HaproxyHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {

@@ -13,7 +13,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// Starts a stock-ish native reverse peer against the shared managed origin server.
 /// Uses a temp prefix directory so the user's install tree is never modified.
 /// </summary>
-internal sealed class NginxHost : IDisposable
+internal sealed class NginxHost : IDisposable, IProxyChildProcess
 {
     internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
     internal const string Tls12CipherSuite = "ECDHE-RSA-AES128-GCM-SHA256";
@@ -37,6 +37,7 @@ internal sealed class NginxHost : IDisposable
     public int Port { get; }
     public string ListenUrl { get; }
     public string Version { get; }
+    public int? ChildProxyProcessId => process.HasExited ? null : process.Id;
 
     private NginxHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {

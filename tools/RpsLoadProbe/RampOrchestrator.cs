@@ -3487,6 +3487,17 @@ internal static class RampOrchestrator
                 : stack.IsOriginDirect ? stack.OriginProcessId : stack.ProxyProcessId;
             var sampleDescendants = !clientProcessMetrics;
 
+            // Proxy-only RSS: child-proxy arms (CLI / native peers) sample the child tree so the
+            // serve-proxy host's own RSS is excluded. In-host proxies keep the host tree and are
+            // flagged as host-included in the CSV.
+            var proxyMemoryPlan = clientProcessMetrics
+                ? new ProxyMemoryPlan(null, IncludesServeProxyHost: false)
+                : ProxyMemorySampling.Plan(stack.ProxyProcessId, stack.ProxyChildProcessId,
+                    stack.IsOriginDirect ? stack.OriginProcessId : null);
+            var proxyOnlyPid = proxyMemoryPlan.Pid;
+            var separateProxyOnlySample = proxyOnlyPid is int plannedPid
+                && (plannedPid != samplePid || !sampleDescendants);
+
             ProbeLog.Info(
                 $"  target={targetUri} workload={workload.Suffix} proxy={(stack.ExplicitProxyUrl ?? "(direct-to-listen)")} http={stack.RequestHttpVersion} generator={generatorLabel} maxCached={(maxCached?.ToString() ?? "default")}");
             if (clientProcessMetrics)
@@ -3514,7 +3525,7 @@ internal static class RampOrchestrator
 
             // A window that finishes with nothing completed and nothing counted is the measure
             // token cancelling in-flight work, not an SLO miss. Re-measure that step once.
-            async Task<(LoadResult Result, ProcessResourceSample? Resources, LsassCpuSample? Lsass)> MeasureOnceAsync(int stepConcurrency)
+            async Task<(LoadResult Result, ProcessResourceSample? Resources, ProcessResourceSample? ProxyOnlyResources, LsassCpuSample? Lsass)> MeasureOnceAsync(int stepConcurrency)
             {
                 ProbeLog.Info($"  measure c={stepConcurrency} for {options.StepDuration.TotalSeconds:F0}s...");
 
@@ -3528,6 +3539,9 @@ internal static class RampOrchestrator
                 var handshakeWindow = workload.IsHandshake;
                 var sampledBefore = handshakeWindow && samplePid is int beforePid
                     ? ProcessResourceSampler.Capture(beforePid, sampleDescendants)
+                    : null;
+                var proxyOnlyBefore = handshakeWindow && separateProxyOnlySample
+                    ? ProcessResourceSampler.Capture(proxyOnlyPid!.Value, includeDescendants: true)
                     : null;
                 var measureClock = handshakeWindow ? Stopwatch.StartNew() : null;
                 var lsassBefore = lsass?.Capture();
@@ -3561,6 +3575,10 @@ internal static class RampOrchestrator
                     ? ProcessResourceSampler.SampleDuringAsync(pid, options.StepDuration, cancellationToken,
                         sampleDescendants)
                     : null;
+                Task<ProcessResourceSample?>? proxyOnlyTask = !handshakeWindow && separateProxyOnlySample
+                    ? ProcessResourceSampler.SampleDuringAsync(proxyOnlyPid!.Value, options.StepDuration,
+                        cancellationToken, includeDescendants: true)
+                    : null;
 
                 // Bound the measure even if the generator ignores CancellationToken (MsQuic/bombardier stalls).
                 var measureBudget = options.StepDuration + TimeSpan.FromSeconds(45);
@@ -3579,11 +3597,28 @@ internal static class RampOrchestrator
                         : null;
                 }
 
+                ProcessResourceSample? proxyOnlySampled = null;
+                if (proxyOnlyTask != null)
+                {
+                    proxyOnlySampled = await proxyOnlyTask.WaitAsync(measureBudget, cancellationToken);
+                }
+                else if (handshakeWindow && separateProxyOnlySample && proxyOnlyBefore is not null
+                         && ProcessResourceSampler.Capture(proxyOnlyPid!.Value, includeDescendants: true)
+                             is { } proxyOnlyAfter)
+                {
+                    proxyOnlySampled = ProcessResourceSampler.FromWindow(proxyOnlyBefore, proxyOnlyAfter,
+                        measureClock!.Elapsed);
+                }
+                else if (!separateProxyOnlySample)
+                {
+                    proxyOnlySampled = sampled;
+                }
+
                 var lsassSample = lsassBefore is { } lsassStart && lsass!.Capture() is { } lsassEnd
                     ? LsassCpuSampler.FromWindow(lsassStart, lsassEnd, lsassBaselineBusyCores)
                     : null;
 
-                return (measured, sampled, lsassSample);
+                return (measured, sampled, proxyOnlySampled, lsassSample);
             }
 
             foreach (var concurrency in options.ConcurrencySteps)
@@ -3603,6 +3638,7 @@ internal static class RampOrchestrator
                 ProbeLog.Info($"  warmup c={concurrency} for {options.Warmup.TotalSeconds:F0}s...");
                 LoadResult result;
                 ProcessResourceSample? resources = null;
+                ProcessResourceSample? proxyOnlyResources = null;
                 LsassCpuSample? lsassSample = null;
                 ProcessResourceSample? clientResources = null;
                 try
@@ -3630,7 +3666,7 @@ internal static class RampOrchestrator
                         await EmbeddedLoadGenerator.WarmupAsync(loadOptions, concurrency, options.Warmup, cancellationToken);
                     }
 
-                        (result, resources, lsassSample) = await MeasureOnceAsync(concurrency);
+                        (result, resources, proxyOnlyResources, lsassSample) = await MeasureOnceAsync(concurrency);
                     // Generators report 100% errors when the window completed nothing. That row
                     // would stop the ramp one step early and leave c=64 with no SLO pass, and the
                     // gate reads only c=64 - so an arm with no c=64 row fails the whole release
@@ -3640,7 +3676,7 @@ internal static class RampOrchestrator
                     {
                         ProbeLog.Info(
                             $"  inconclusive window c={concurrency} (0 completed, {result.Errors} errors); re-measure {attempt}/{InconclusiveRetryLimit}");
-                    (result, resources, lsassSample) = await MeasureOnceAsync(concurrency);
+                    (result, resources, proxyOnlyResources, lsassSample) = await MeasureOnceAsync(concurrency);
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -3668,7 +3704,11 @@ internal static class RampOrchestrator
                 {
                     clientResources = resources;
                     resources = null;
+                    proxyOnlyResources = null;
                 }
+                var proxyMemoryIncludesHost = proxyOnlyResources is null
+                    ? (bool?)null
+                    : proxyMemoryPlan.IncludesServeProxyHost;
 
                 var meetsSlo = result.ErrorRatePercent < options.MaxErrorRatePercent && result.P99Ms <= p99Slo;
                 // A window that completed nothing even after the retries is a stalled generator, not
@@ -3681,7 +3721,8 @@ internal static class RampOrchestrator
                     ProbeLog.Info($"  c={concurrency} wedged (0 completed) after retries; continuing the ramp");
                 }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
-                    stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample, clientResources);
+                    stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample, clientResources,
+                    proxyOnlyResources, proxyMemoryIncludesHost);
                 await csv.FlushAsync(cancellationToken);
 
                 var resourceHint = "";

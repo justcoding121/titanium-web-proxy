@@ -44,6 +44,13 @@ internal sealed class ChildProcessStack : IAsyncDisposable
     /// </summary>
     public int? ProxyProcessId { get; }
 
+    /// <summary>
+    ///     PID of a proxy that runs as its own process below the <c>serve-proxy</c> host (shipped CLI,
+    ///     native peers). Null when the proxy runs inside the host (library, bare, YARP, MITM) or for
+    ///     origin-direct arms.
+    /// </summary>
+    public int? ProxyChildProcessId { get; }
+
     /// <summary>PID of the origin child. Ramp always process-splits; never null after <see cref="StartAsync"/>.</summary>
     public int? OriginProcessId { get; }
 
@@ -60,7 +67,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         string? yarpVersion = null, string? controlPlaneUrl = null, string? controlPlaneSecret = null,
         string? dashboardUrl = null, string? authorizationBearer = null, string? discoveryFilePath = null,
         int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null,
-        int? tunnelTargetPort = null)
+        int? tunnelTargetPort = null, int? proxyChildProcessId = null)
     {
         this.originProcess = originProcess;
         this.originStdout = originStdout;
@@ -86,6 +93,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         OriginHttpPort = originHttpPort;
         TunnelTargetPort = tunnelTargetPort;
         ProxyProcessId = proxyProcess?.Id;
+        ProxyChildProcessId = proxyChildProcessId;
         IsCombinedServe = originProcess == null ||
                           (proxyProcess != null && ReferenceEquals(originProcess, proxyProcess));
         OriginProcessId = IsCombinedServe ? null : originProcess?.Id;
@@ -231,7 +239,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             originHttpPort: originHttpPort,
             haproxyVersion: haproxyVersion,
             envoyVersion: envoyVersion,
-            tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"));
+            tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"),
+            proxyChildProcessId: TryParseInt(proxyLines, "proxy_child_pid"));
         if (stack.OriginProcessId is null)
             throw new InvalidOperationException("Ramp requires a split origin child; combined --serve is not used.");
         return stack;
