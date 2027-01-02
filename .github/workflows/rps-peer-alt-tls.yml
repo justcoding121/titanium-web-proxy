@@ -1,0 +1,133 @@
+name: rps-peer-alt-tls
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - spike/native-peer-tls-alt
+    paths:
+      - 'tools/RpsLoadProbe/peers/pingora/**'
+      - '.github/workflows/rps-peer-alt-tls.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  lockfile:
+    name: native-peer (lockfile)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - name: Generate Cargo.lock for the alternate TLS feature set
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: cargo generate-lockfile
+
+      - name: Upload Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-peer-alt-tls-cargo-lock
+          path: tools/RpsLoadProbe/peers/pingora/Cargo.lock
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    name: native-peer (${{ matrix.os }})
+    needs: lockfile
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-22.04
+            artifact: native-peer-alt-tls-linux-x64
+            binary: target/release/pingora-peer
+          - os: macos
+            runner: macos-15
+            artifact: native-peer-alt-tls-macos-arm64
+            binary: target/release/pingora-peer
+          - os: windows
+            runner: windows-latest
+            artifact: native-peer-alt-tls-windows-x64
+            binary: target/release/pingora-peer.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: native-peer-alt-tls-cargo-lock
+          path: tools/RpsLoadProbe/peers/pingora
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/RpsLoadProbe/peers/pingora/target
+          key: native-peer-alt-tls-${{ runner.os }}-${{ hashFiles('tools/RpsLoadProbe/peers/pingora/Cargo.lock') }}
+
+      - name: Configure Perl
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          perl_exe="C:/strawberry/perl/bin/perl.exe"
+          if [ ! -f "$perl_exe" ]; then
+            choco install strawberryperl -y --no-progress
+          fi
+          if [ ! -f "$perl_exe" ]; then
+            echo "Strawberry Perl not found at $perl_exe" >&2
+            exit 1
+          fi
+          "$perl_exe" -v | head -n 2
+          echo "C:/strawberry/perl/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: cargo build --release --verbose --locked
+
+      - name: Record checksum
+        id: sum
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: |
+          bin="${{ matrix.binary }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sum=$(sha256sum "$bin" | awk '{print $1}')
+          else
+            sum=$(shasum -a 256 "$bin" | awk '{print $1}')
+          fi
+          echo "$sum  $(basename "$bin")" > pingora-peer.sha256
+          echo "sha256=$sum" >> "$GITHUB_OUTPUT"
+          cat pingora-peer.sha256
+
+      - name: Upload binary and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            tools/RpsLoadProbe/peers/pingora/${{ matrix.binary }}
+            tools/RpsLoadProbe/peers/pingora/pingora-peer.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Smoke --version
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: ./${{ matrix.binary }} --version
