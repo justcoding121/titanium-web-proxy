@@ -1,0 +1,167 @@
+name: native-peer-tls-windows-pinned-ab
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - spike/native-peer-tls-windows-pinned
+    paths:
+      - '.github/workflows/native-peer-tls-windows-pinned-ab.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  ab:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      HARNESS_SHA: 8d8a9a5965bc33374cc46b76a1b8f9053b12c4f8
+      OPENSSL_RUN_ID: '53256265438'
+      OPENSSL_ARTIFACT: pingora-peer-windows-x64
+      BORINGSSL_RUN_ID: '53260465802'
+      BORINGSSL_ARTIFACT: native-peer-alt-tls-windows-x64
+      BORINGSSL_EXPECTED_SHA256: 149a8bba74f73bd4fd1a6d6224afa8c89296600f91adbd37f2843d2cb6d3967a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Add harness worktree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git worktree add --detach "$env:RUNNER_TEMP/harness" $env:HARNESS_SHA
+          if ($LASTEXITCODE -ne 0) { throw "worktree add failed" }
+          git -C "$env:RUNNER_TEMP/harness" rev-parse HEAD
+
+      - name: Build RpsLoadProbe (harness)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proj = "$env:RUNNER_TEMP/harness/tools/RpsLoadProbe/RpsLoadProbe.csproj"
+          dotnet build -c Release $proj --warnaserror
+          if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe build failed" }
+          $dll = "$env:RUNNER_TEMP/harness/tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll"
+          if (-not (Test-Path $dll)) { throw "missing $dll" }
+
+      - name: Download pinned OpenSSL native peer artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/dl-openssl"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh run download $env:OPENSSL_RUN_ID --repo ${{ github.repository }} --name $env:OPENSSL_ARTIFACT --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "artifact download failed" }
+          $exe = Get-ChildItem -Recurse -File $dir -Filter 'pingora-peer.exe' | Select-Object -First 1
+          if (-not $exe) { throw "pingora-peer.exe not found in OpenSSL artifact" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bin/openssl" | Out-Null
+          Copy-Item $exe.FullName "$env:RUNNER_TEMP/bin/openssl/pingora-peer.exe" -Force
+          $sha = (Get-FileHash "$env:RUNNER_TEMP/bin/openssl/pingora-peer.exe" -Algorithm SHA256).Hash.ToLower()
+          "$sha  pingora-peer.exe" | Set-Content "$env:RUNNER_TEMP/bin/openssl/pingora-peer.sha256"
+          & "$env:RUNNER_TEMP/bin/openssl/pingora-peer.exe" --version
+
+      - name: Download pinned BoringSSL native peer artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/dl-boringssl"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh run download $env:BORINGSSL_RUN_ID --repo ${{ github.repository }} --name $env:BORINGSSL_ARTIFACT --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "artifact download failed" }
+          $exe = Get-ChildItem -Recurse -File $dir -Filter 'pingora-peer.exe' | Select-Object -First 1
+          if (-not $exe) { throw "pingora-peer.exe not found in BoringSSL artifact" }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bin/boringssl" | Out-Null
+          Copy-Item $exe.FullName "$env:RUNNER_TEMP/bin/boringssl/pingora-peer.exe" -Force
+          $sha = (Get-FileHash "$env:RUNNER_TEMP/bin/boringssl/pingora-peer.exe" -Algorithm SHA256).Hash.ToLower()
+          if ($sha -ne $env:BORINGSSL_EXPECTED_SHA256) {
+            throw "BoringSSL binary sha256 mismatch: $sha != $($env:BORINGSSL_EXPECTED_SHA256)"
+          }
+          "$sha  pingora-peer.exe" | Set-Content "$env:RUNNER_TEMP/bin/boringssl/pingora-peer.sha256"
+          & "$env:RUNNER_TEMP/bin/boringssl/pingora-peer.exe" --version
+
+      - name: Run alternating A/B
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $probe = "$env:RUNNER_TEMP/harness/tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll"
+          $out = "$env:RUNNER_TEMP/ab-out"
+          $runsDir = "$out/runs"
+          New-Item -ItemType Directory -Force $runsDir | Out-Null
+          $openssl = "$env:RUNNER_TEMP/bin/openssl/pingora-peer.exe"
+          $boringssl = "$env:RUNNER_TEMP/bin/boringssl/pingora-peer.exe"
+          $info = "$out/binary-info.txt"
+          $osha = (Get-FileHash $openssl -Algorithm SHA256).Hash.ToLower()
+          $bsha = (Get-FileHash $boringssl -Algorithm SHA256).Hash.ToLower()
+          "openssl_sha256=$osha" | Set-Content $info
+          "openssl_version=$((& $openssl --version 2>&1 | Out-String).Trim())" | Add-Content $info
+          "boringssl_sha256=$bsha" | Add-Content $info
+          "boringssl_version=$((& $boringssl --version 2>&1 | Out-String).Trim())" | Add-Content $info
+          $order = @(
+            @{ name = 'openssl-1'; exe = $openssl; sha = $osha },
+            @{ name = 'boringssl-1'; exe = $boringssl; sha = $bsha },
+            @{ name = 'openssl-2'; exe = $openssl; sha = $osha },
+            @{ name = 'boringssl-2'; exe = $boringssl; sha = $bsha },
+            @{ name = 'openssl-3'; exe = $openssl; sha = $osha },
+            @{ name = 'boringssl-3'; exe = $boringssl; sha = $bsha }
+          )
+          $env:TITANIUM_NO_ELEVATE = '1'
+          $env:TITANIUM_SKIP_ROOT_STORE_UI = '1'
+          foreach ($item in $order) {
+            $dir = Join-Path $runsDir $item.name
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $env:TWP_PINGORA_PATH = $item.exe
+            "RUN name=$($item.name) peer=$($item.exe) sha256=$($item.sha)" | Add-Content $info
+            $log = Join-Path $dir 'probe.log'
+            & dotnet $probe --ramp --mode pingora-reverse-http1-tls --concurrency 64 --warmup-sec 3 --duration-sec 10 --repeats 1 --no-stop-on-slo-fail --results-dir $dir *> $log
+            $rc = $LASTEXITCODE
+            "RUN_END name=$($item.name) rc=$rc" | Add-Content $info
+            $csv = Get-ChildItem -File $dir -Filter 'rps-ramp-*.csv' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+            if ($csv) {
+              Copy-Item $csv.FullName (Join-Path $runsDir "$($item.name).csv") -Force
+              "CSV name=$($item.name) file=$($csv.Name)" | Add-Content $info
+            } else {
+              "CSV name=$($item.name) MISSING" | Add-Content $info
+            }
+            Start-Sleep -Seconds 3
+          }
+          $env:TWP_PINGORA_PATH = $null
+
+      - name: Show raw results
+        if: always()
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP/ab-out"
+          if (Test-Path "$out/binary-info.txt") { Get-Content "$out/binary-info.txt" }
+          Get-ChildItem "$out/runs" -Filter '*.csv' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "=== $($_.Name) ==="
+            Get-Content $_.FullName
+          }
+          Get-ChildItem "$out/runs" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $log = Join-Path $_.FullName 'probe.log'
+            if (Test-Path $log) {
+              Write-Host "=== $($_.Name) cipher ==="
+              Select-String -Path $log -Pattern 'tls-parity' | ForEach-Object { $_.Line.Trim() }
+            }
+          }
+
+      - name: Upload A/B artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-peer-tls-windows-pinned-ab
+          path: |
+            ${{ runner.temp }}/ab-out/runs/*.csv
+            ${{ runner.temp }}/ab-out/runs/*/probe.log
+            ${{ runner.temp }}/ab-out/binary-info.txt
+          if-no-files-found: warn
