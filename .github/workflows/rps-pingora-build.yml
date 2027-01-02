@@ -25,7 +25,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.95.0
 
       - name: Generate Cargo.lock
         working-directory: tools/RpsLoadProbe/peers/pingora
@@ -82,7 +82,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.95.0
 
       - name: Cache cargo registry and target
         uses: actions/cache@v4
@@ -95,7 +95,7 @@ jobs:
 
       - name: Build release binary
         working-directory: tools/RpsLoadProbe/peers/pingora
-        run: cargo build --release --verbose
+        run: cargo build --release --verbose --locked
 
       - name: Record checksum
         id: sum
