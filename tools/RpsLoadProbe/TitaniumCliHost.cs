@@ -18,6 +18,9 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
     public const string ControlPlaneSharedSecret = "changeme";
     public const string JwtAuthorityHost = "http://127.0.0.1";
 
+    internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+    internal const string Tls12CipherSuite = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+
     /// <summary>
     ///     <c>1</c> from <c>--managed-stack</c>, <c>0</c> from <c>--platform-stack</c>. Both hosts read it.
     ///     This one passes the product flag to <c>titanium run</c>, and <see cref="TwpProxyHost"/> sets
@@ -1022,6 +1025,15 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
         string? accessLogPath = null, bool forwardHttps = false, int? upstreamHttpProxyPort = null)
     {
         var sb = new StringBuilder();
+        var serverOpened = false;
+        void OpenServer()
+        {
+            if (serverOpened)
+                return;
+            sb.AppendLine("server:");
+            serverOpened = true;
+        }
+
         sb.AppendLine("schemaVersion: \"7.0\"");
 
         if (kind == CliArmKind.Logging)
@@ -1047,15 +1059,17 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                 break;
             case CliArmKind.ForwardHostTls:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
-                sb.AppendLine("server:");
+                OpenServer();
+                AppendListenerTlsPins(sb);
                 AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.ForwardHostTlsStrict100:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
                 // Forward the origin's interim 100 rather than draining the body first; the arm
                 // exists to measure the strict handshake, not the drain-then-answer path.
-                sb.AppendLine("server:");
+                OpenServer();
                 sb.AppendLine("  enable100ContinueBehaviour: true");
+                AppendListenerTlsPins(sb);
                 AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.StaticFiles:
@@ -1181,12 +1195,16 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                 // The origin leg is the probe's own loopback CA, which the OS store does not trust.
                 // This is the same trust the library hosts express through their certificate callback;
                 // it is not a performance switch.
-                sb.AppendLine("server:");
+                OpenServer();
                 sb.AppendLine("  ignoreServerCertificateErrors: true");
+                AppendListenerTlsPins(sb);
                 AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.ForwardHostHttp3:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true, enableHttp3: true);
+                OpenServer();
+                AppendListenerTlsPins(sb);
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.MutualTls:
                 // Client certificate required on the listener; the probe CA is the trust anchor.
@@ -1195,9 +1213,15 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                     "    clientCertificateMode: require",
                     $"    clientCertificateCaPath: \"{ClientCaPemPath().Replace("\\", "/", StringComparison.Ordinal)}\""
                 ]);
+                OpenServer();
+                AppendListenerTlsPins(sb);
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             case CliArmKind.PlusJwtRateLimit:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: true);
+                OpenServer();
+                AppendListenerTlsPins(sb);
+                AppendPeerLeafKeyAlgorithm(sb);
                 AppendPlus(sb, controlPlanePort, new Dictionary<string, string>
                 {
                     ["security.allowCidrs"] = "127.0.0.0/8",
@@ -1207,7 +1231,7 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                 break;
             case CliArmKind.AccessLogJson:
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: false);
-                sb.AppendLine("server:");
+                OpenServer();
                 sb.AppendLine("  accessLog:");
                 sb.AppendLine($"    path: \"{(accessLogPath ?? "access.ndjson").Replace("\\", "/", StringComparison.Ordinal)}\"");
                 break;
@@ -1221,7 +1245,7 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                 if (upstreamHttpProxyPort is not > 0)
                     throw new ArgumentException("Upstream chain needs the loopback hop port.");
                 AppendForwardHostListener(sb, listenPort, originPort, decryptSsl: false);
-                sb.AppendLine("server:");
+                OpenServer();
                 sb.AppendLine("  upstream:");
                 sb.AppendLine("    httpProxy:");
                 sb.AppendLine("      hostName: \"127.0.0.1\"");
@@ -1242,6 +1266,9 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
                         "      maxTunnels: 4096",
                         "      maxTunnelsPerClient: 4096"
                     ]);
+                OpenServer();
+                AppendListenerTlsPins(sb);
+                AppendPeerLeafKeyAlgorithm(sb);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
@@ -1333,6 +1360,22 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
     {
         sb.AppendLine("  certificateManager:");
         sb.AppendLine("    leafCertificateKeyAlgorithm: Rsa2048");
+    }
+
+    /// <summary>
+    /// The <c>tls</c> subsection that pins the listener handshake to the peers' AES-128-GCM suites
+    /// inside an already-emitted <c>server:</c> block. <c>minVersion</c> is the lowest client-facing
+    /// version, so <c>--tls12</c> opens the TLS 1.2 row while the default stays at TLS 1.3. The TLS 1.2
+    /// suite is listed so that row has a common AES-128-GCM suite; on Windows the cipher list is
+    /// ignored by .NET and the OS default applies, as on the other peers.
+    /// </summary>
+    private static void AppendListenerTlsPins(StringBuilder sb)
+    {
+        sb.AppendLine("  tls:");
+        sb.AppendLine($"    minVersion: {(Tls12Requested ? "Tls12" : "Tls13")}");
+        sb.AppendLine("    cipherSuites:");
+        sb.AppendLine($"      - {Tls13CipherSuite}");
+        sb.AppendLine($"      - {Tls12CipherSuite}");
     }
 
     /// <summary>PEM trust anchor for the mTLS listener, seeded beside the probe's shared certificates.</summary>

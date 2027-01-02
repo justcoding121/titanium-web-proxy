@@ -12,7 +12,7 @@ internal static class ComparisonGroup
     /// </summary>
     private static readonly string[] WorkloadSuffixes =
     [
-        "-body64k", "-body256k", "-post64k", "-lossy",
+        "-body64k", "-body256k", "-post64k", "-lossy-streamcap8", "-lossy",
         "-slow256k", "-early64k", "-duplex-h2",
         // Longer WS suffixes first so ExtractWorkloadSuffix does not stop at "-duplex-ws".
         "-duplex-ws-h1tls", "-duplex-ws-h2", "-duplex-ws",

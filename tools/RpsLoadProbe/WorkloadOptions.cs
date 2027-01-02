@@ -63,6 +63,9 @@ internal sealed class WorkloadOptions
     public bool KeepAlive { get; init; } = true;
     public int DelayMs { get; init; }
     public double LossPercent { get; init; }
+
+    /// <summary>Extra <c>-lossy-streamcap8</c> arm only: cap advertised H2 streams at 8.</summary>
+    public bool LossyH2StreamCap8 { get; init; }
     public bool CaptureTlsTiming { get; init; }
     public int ClientReadChunkBytes { get; init; }
     public int ClientReadSleepMs { get; init; }
@@ -152,13 +155,15 @@ internal sealed class WorkloadOptions
         KeepAlive = true
     };
 
-    public static WorkloadOptions ForLossy(int responseBytes, int delayMs, double lossPercent) => new()
+    public static WorkloadOptions ForLossy(int responseBytes, int delayMs, double lossPercent,
+        bool streamCap8 = false) => new()
     {
         Method = "GET",
         ResponseBytes = responseBytes,
         KeepAlive = true,
         DelayMs = delayMs,
-        LossPercent = lossPercent
+        LossPercent = lossPercent,
+        LossyH2StreamCap8 = streamCap8
     };
 
     public static WorkloadOptions ForTlsKeepAlive(int responseBytes) => new()
@@ -386,6 +391,7 @@ internal sealed class WorkloadOptions
         bool? keepAlive = null,
         int? delayMs = null,
         double? lossPercent = null,
+        bool? lossyH2StreamCap8 = null,
         bool? captureTlsTiming = null,
         int? clientReadChunkBytes = null,
         int? clientReadSleepMs = null,
@@ -411,6 +417,7 @@ internal sealed class WorkloadOptions
         KeepAlive = keepAlive ?? KeepAlive,
         DelayMs = delayMs ?? DelayMs,
         LossPercent = lossPercent ?? LossPercent,
+        LossyH2StreamCap8 = lossyH2StreamCap8 ?? LossyH2StreamCap8,
         CaptureTlsTiming = captureTlsTiming ?? CaptureTlsTiming,
         ClientReadChunkBytes = clientReadChunkBytes ?? ClientReadChunkBytes,
         ClientReadSleepMs = clientReadSleepMs ?? ClientReadSleepMs,
