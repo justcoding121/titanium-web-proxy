@@ -15,7 +15,7 @@ namespace Titanium.Web.Proxy.UnitTests;
 public class RpsLoadProbeNativePeerHostTests
 {
     [TestMethod]
-    public void PingoraSmokeArmsHaveNoDuplicateNames()
+    public void NativePeerSmokeArmsHaveNoDuplicateNames()
     {
         var previous = Environment.GetEnvironmentVariable("TWP_PINGORA_PATH");
         var placeholder = Path.GetTempFileName();
