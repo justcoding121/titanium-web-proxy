@@ -19,6 +19,9 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </summary>
 internal static class Http2WebSocketLoadGenerator
 {
+    internal static SslProtocols ClientSslProtocolsFor(bool isMacOs) =>
+        TitaniumCliHost.ProbeSslProtocolFor(tls12: false, isMacOs);
+
     private static readonly byte[] PingPayload = "twp-ws-h2"u8.ToArray();
     private static readonly byte[] Preface = Http2Helper.ConnectionPreface;
 
@@ -153,7 +156,7 @@ internal static class Http2WebSocketLoadGenerator
             {
                 TargetHost = string.IsNullOrWhiteSpace(target.Host) ? "localhost" : target.Host,
                 ApplicationProtocols = [SslApplicationProtocol.Http2],
-                EnabledSslProtocols = SslProtocols.Tls13
+                EnabledSslProtocols = ClientSslProtocolsFor(OperatingSystem.IsMacOS())
             }, cancellationToken);
 
             if (ssl.NegotiatedApplicationProtocol != SslApplicationProtocol.Http2)

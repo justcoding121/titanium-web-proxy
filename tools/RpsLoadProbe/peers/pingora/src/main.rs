@@ -56,9 +56,12 @@ impl ProxyHttp for Forwarder {
 
     async fn upstream_peer(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         _ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
+        if self.origin_h2 && session.is_http2() {
+            set_upstream_scheme(session, self.origin_tls);
+        }
         let mut peer = HttpPeer::new(&self.upstream, self.origin_tls, self.sni.clone());
         if self.origin_tls {
             peer.options.verify_cert = false;
@@ -71,6 +74,38 @@ impl ProxyHttp for Forwarder {
             peer.options.h2_connection_window_size = Some(1024 * 1024);
         }
         Ok(Box::new(peer))
+    }
+}
+
+/// Kestrel rejects an HTTP/2 `:scheme` that does not match the origin transport. The proxy only
+/// rewrites it when the downstream request carries a Host header, so an HTTP/2 client request
+/// (which uses `:authority` instead) keeps its downstream scheme. Align it with the origin
+/// connection before the request is cloned for the upstream.
+fn set_upstream_scheme(session: &mut Session, origin_tls: bool) {
+    let scheme = if origin_tls { "https" } else { "http" };
+    let (authority, path) = {
+        let header = session.req_header();
+        let authority = header
+            .uri
+            .authority()
+            .map(|value| value.as_str().to_string())
+            .or_else(|| {
+                header
+                    .headers
+                    .get("host")
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| value.to_string())
+            })
+            .unwrap_or_else(|| "localhost".to_string());
+        let path = header
+            .uri
+            .path_and_query()
+            .map(|value| value.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        (authority, path)
+    };
+    if let Ok(uri) = format!("{scheme}://{authority}{path}").parse() {
+        session.req_header_mut().set_uri(uri);
     }
 }
 

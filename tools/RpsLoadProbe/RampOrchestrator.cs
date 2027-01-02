@@ -746,7 +746,8 @@ internal static class RampOrchestrator
         var envoyHttp3 = envoyExe != null && EnvoyHost.SupportsHttp3(envoyExe);
         var bombardierAvailable = BombardierLoadGenerator.IsAvailable();
         var arms = ResolveArms(options.Mode, nginxExe != null, nginxHttp3, bombardierAvailable,
-            haproxyExe != null, haproxyQuic, envoyExe != null, envoyHttp3, nginxH2c).ToList();
+            haproxyExe != null, haproxyQuic, envoyExe != null, envoyHttp3, nginxH2c,
+            PingoraHost.ResolvePingoraExecutable() != null).ToList();
         if (filterQuic && !System.Net.Quic.QuicListener.IsSupported)
         {
             arms = arms.Where(a =>
@@ -894,7 +895,8 @@ internal static class RampOrchestrator
 
         var bombardierAvailable = BombardierLoadGenerator.IsAvailable();
         var arms = ResolveArms(options.Mode, nginxExe != null, nginxHttp3, bombardierAvailable,
-            haproxyExe != null, haproxyQuic, envoyExe != null, envoyHttp3, nginxH2c).ToList();
+            haproxyExe != null, haproxyQuic, envoyExe != null, envoyHttp3, nginxH2c,
+            PingoraHost.ResolvePingoraExecutable() != null).ToList();
         if (!System.Net.Quic.QuicListener.IsSupported)
         {
             var removed = arms.RemoveAll(a =>
@@ -1399,7 +1401,7 @@ internal static class RampOrchestrator
             : sorted[mid];
     }
 
-    private sealed record ArmSpec(string Name, ProbeMode Mode, int? MaxCachedConnections,
+    internal sealed record ArmSpec(string Name, ProbeMode Mode, int? MaxCachedConnections,
         WorkloadOptions? Workload = null, string? PreferredGenerator = null,
         bool EnableHttpInterception = false, bool MutateHttpInterception = false,
         bool BackgroundControlPlaneScrape = false, bool RewriteDiscoveryMidRamp = false,
@@ -1566,7 +1568,7 @@ internal static class RampOrchestrator
         bool nginxHttp3Available = false, bool bombardierAvailable = false,
         bool haproxyAvailable = false, bool haproxyQuicAvailable = false,
         bool envoyAvailable = false, bool envoyHttp3Available = false,
-        bool nginxH2cAvailable = false)
+        bool nginxH2cAvailable = false, bool pingoraAvailable = false)
     {
         if (PeerWire.TryGet(mode, out var nativeWire))
             return NativeWireAvailable(nativeWire, nginxAvailable, haproxyAvailable, haproxyQuicAvailable,
@@ -1969,7 +1971,8 @@ internal static class RampOrchestrator
             ProbeMode.CompareTlsCost => BuildTlsCostArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareArch => BuildArchArms(nginxAvailable, nginxHttp3Available, haproxyAvailable,
                 haproxyQuicAvailable, envoyAvailable, envoyHttp3Available),
-            ProbeMode.CompareGrpc => BuildCompareGrpcArms(nginxAvailable, haproxyAvailable, envoyAvailable),
+            ProbeMode.CompareGrpc => BuildCompareGrpcArms(nginxAvailable, haproxyAvailable, envoyAvailable,
+                pingoraAvailable),
             ProbeMode.CompareBulk => BuildBulkArms(haproxyAvailable, envoyAvailable),
             ProbeMode.CompareSse => BuildSseArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareHeaders => BuildHeaderArms(nginxAvailable, haproxyAvailable, envoyAvailable),
@@ -2007,11 +2010,10 @@ internal static class RampOrchestrator
 
     /// <summary>
     /// gRPC Echo: unary, server-stream (eight 64 KiB messages plus trailers), and duplex streaming,
-    /// each over H2 TLS→H2 TLS (all five products) and H2 TLS→h2c (TWP/YARP/HAProxy/Envoy; nginx has
-    /// no H2 upstream — omitted).
+    /// each over H2 TLS→H2 TLS (all products) and H2 TLS→h2c (every product with an H2 upstream).
     /// </summary>
-    private static IReadOnlyList<ArmSpec> BuildCompareGrpcArms(bool nginxAvailable, bool haproxyAvailable,
-        bool envoyAvailable)
+    internal static IReadOnlyList<ArmSpec> BuildCompareGrpcArms(bool nginxAvailable, bool haproxyAvailable,
+        bool envoyAvailable, bool pingoraAvailable = false)
     {
         var grpc = WorkloadOptions.ForGrpc();
         var arms = new List<ArmSpec>
@@ -2025,6 +2027,8 @@ internal static class RampOrchestrator
             arms.Add(new("haproxy-grpc-http2", ProbeMode.HaproxyReverseHttp2ToHttps, null, grpc));
         if (envoyAvailable)
             arms.Add(new("envoy-grpc-http2", ProbeMode.EnvoyReverseHttp2ToHttps, null, grpc));
+        if (pingoraAvailable)
+            arms.Add(new("pingora-grpc-http2", ProbeMode.PingoraReverseHttp2ToHttps, null, grpc));
 
         // H2 TLS → h2c mesh (edge TLS, cleartext H2 origin). nginx: no H2 upstream.
         arms.Add(new("twp-grpc-h2c", ProbeMode.ReverseHttp2ToH2c, null, grpc));
@@ -2033,9 +2037,11 @@ internal static class RampOrchestrator
             arms.Add(new("haproxy-grpc-h2c", ProbeMode.HaproxyReverseHttp2ToH2c, null, grpc));
         if (envoyAvailable)
             arms.Add(new("envoy-grpc-h2c", ProbeMode.EnvoyReverseHttp2ToH2c, null, grpc));
+        if (pingoraAvailable)
+            arms.Add(new("pingora-grpc-h2c", ProbeMode.PingoraReverseHttp2ToH2c, null, grpc));
 
-        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, serverStream: true);
-        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, serverStream: false);
+        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, pingoraAvailable, serverStream: true);
+        AppendGrpcStreamingArms(arms, haproxyAvailable, envoyAvailable, pingoraAvailable, serverStream: false);
         return arms;
     }
 
@@ -2044,7 +2050,7 @@ internal static class RampOrchestrator
     /// both the H2 TLS origin and the h2c origin.
     /// </summary>
     private static void AppendGrpcStreamingArms(List<ArmSpec> arms, bool haproxyAvailable, bool envoyAvailable,
-        bool serverStream)
+        bool pingoraAvailable, bool serverStream)
     {
         var shape = serverStream ? "server-stream" : "bidi-stream";
         var workload = serverStream
@@ -2057,6 +2063,8 @@ internal static class RampOrchestrator
             arms.Add(new($"haproxy-grpc-{shape}-http2", ProbeMode.HaproxyReverseHttp2ToHttps, null, workload));
         if (envoyAvailable)
             arms.Add(new($"envoy-grpc-{shape}-http2", ProbeMode.EnvoyReverseHttp2ToHttps, null, workload));
+        if (pingoraAvailable)
+            arms.Add(new($"pingora-grpc-{shape}-http2", ProbeMode.PingoraReverseHttp2ToHttps, null, workload));
 
         arms.Add(new($"twp-grpc-{shape}-h2c", ProbeMode.ReverseHttp2ToH2c, null, workload));
         arms.Add(new($"yarp-grpc-{shape}-h2c", ProbeMode.YarpReverseHttp2ToH2c, null, workload));
@@ -2064,6 +2072,8 @@ internal static class RampOrchestrator
             arms.Add(new($"haproxy-grpc-{shape}-h2c", ProbeMode.HaproxyReverseHttp2ToH2c, null, workload));
         if (envoyAvailable)
             arms.Add(new($"envoy-grpc-{shape}-h2c", ProbeMode.EnvoyReverseHttp2ToH2c, null, workload));
+        if (pingoraAvailable)
+            arms.Add(new($"pingora-grpc-{shape}-h2c", ProbeMode.PingoraReverseHttp2ToH2c, null, workload));
     }
 
     /// <summary>WebSocket echo @ H1 TLS→H1 TLS (dual-TLS / proxy_ssl style).</summary>
