@@ -26,6 +26,9 @@ internal sealed class PingoraHost : IDisposable, IProxyChildProcess
 
     public const string WrapperVersion = "pingora-peer 0.1.0 (pingora 0.9.1)";
     public const string WorkStealingEnvironmentVariable = "TWP_PINGORA_WORK_STEALING";
+    public const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
+    public const string Tls12CipherSuite = "ECDHE-RSA-AES128-GCM-SHA256";
+    public const string MinimumTlsVersion = "TLS1_3";
 
     internal static string? ResolveWorkStealingOption(string? raw)
     {

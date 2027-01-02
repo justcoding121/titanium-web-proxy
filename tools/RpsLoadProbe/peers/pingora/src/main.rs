@@ -5,9 +5,13 @@ use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::server::configuration::{Opt, ServerConf};
 use pingora_core::server::Server;
+use pingora_core::tls::ssl::SslVersion;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
 use pingora_proxy::{ProxyHttp, ProxyServiceBuilder, Session};
+
+const TLS13_CIPHER_SUITE: &str = "TLS_AES_128_GCM_SHA256";
+const TLS12_CIPHER_SUITE: &str = "ECDHE-RSA-AES128-GCM-SHA256";
 
 struct Forwarder {
     upstream: String,
@@ -153,6 +157,12 @@ fn main() {
     if cfg.listen_tls {
         let mut tls = TlsSettings::intermediate(cfg.cert.as_deref().unwrap(), cfg.cert.as_deref().unwrap())
             .expect("load certificate");
+        tls.set_min_proto_version(Some(SslVersion::TLS1_3))
+            .expect("pin TLS 1.3 minimum");
+        tls.set_ciphersuites(TLS13_CIPHER_SUITE)
+            .expect("pin TLS 1.3 cipher");
+        tls.set_cipher_list(TLS12_CIPHER_SUITE)
+            .expect("pin TLS 1.2 cipher");
         if cfg.listen_h2 {
             tls.enable_h2();
         }
