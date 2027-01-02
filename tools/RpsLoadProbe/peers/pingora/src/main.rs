@@ -26,6 +26,10 @@ impl ProxyHttp for Forwarder {
         _ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let mut peer = HttpPeer::new(&self.upstream, self.origin_tls, self.sni.clone());
+        if self.origin_tls {
+            peer.options.verify_cert = false;
+            peer.options.verify_hostname = false;
+        }
         if self.origin_h2 {
             peer.options.set_http_version(2, 2);
         }
@@ -108,6 +112,9 @@ fn main() {
     }
 
     let mut server = Server::new(None).expect("pingora server");
+    if let Ok(n) = std::thread::available_parallelism() {
+        server.configuration.threads = Some(n.get());
+    }
     server.bootstrap();
 
     let forwarder = Forwarder {

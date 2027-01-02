@@ -179,6 +179,8 @@ internal sealed class PingoraHost : IDisposable
         "pingora-peer was not found (set TWP_PINGORA_PATH or put pingora-peer on PATH). " +
         "Build it from tools/RpsLoadProbe/peers/pingora with: cargo build --release --locked";
 
+    public static string ProbeVersion(string exe) => ReadVersion(exe);
+
     private static string ReadVersion(string exe)
     {
         try

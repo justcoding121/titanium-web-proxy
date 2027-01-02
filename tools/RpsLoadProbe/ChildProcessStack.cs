@@ -23,6 +23,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
     public string? NginxVersion { get; }
     public string? HaproxyVersion { get; }
     public string? EnvoyVersion { get; }
+    public string? PingoraVersion { get; }
     public string? YarpVersion { get; }
     public Version RequestHttpVersion { get; }
     public HttpVersionPolicy VersionPolicy { get; }
@@ -60,7 +61,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         string? yarpVersion = null, string? controlPlaneUrl = null, string? controlPlaneSecret = null,
         string? dashboardUrl = null, string? authorizationBearer = null, string? discoveryFilePath = null,
         int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null,
-        int? tunnelTargetPort = null)
+        int? tunnelTargetPort = null, string? pingoraVersion = null)
     {
         this.originProcess = originProcess;
         this.originStdout = originStdout;
@@ -72,6 +73,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         NginxVersion = nginxVersion;
         HaproxyVersion = haproxyVersion;
         EnvoyVersion = envoyVersion;
+        PingoraVersion = pingoraVersion;
         YarpVersion = yarpVersion;
         RequestHttpVersion = requestHttpVersion;
         VersionPolicy = versionPolicy;
@@ -205,6 +207,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         proxyLines.TryGetValue("nginx", out var nginxVersion);
         proxyLines.TryGetValue("haproxy", out var haproxyVersion);
         proxyLines.TryGetValue("envoy", out var envoyVersion);
+        proxyLines.TryGetValue("pingora", out var pingoraVersion);
         proxyLines.TryGetValue("yarp", out var yarpVersion);
         proxyLines.TryGetValue("http_version", out var httpVersionText);
         proxyLines.TryGetValue("load_generator", out var loadGenerator);
@@ -231,6 +234,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             originHttpPort: originHttpPort,
             haproxyVersion: haproxyVersion,
             envoyVersion: envoyVersion,
+            pingoraVersion: pingoraVersion,
             tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"));
         if (stack.OriginProcessId is null)
             throw new InvalidOperationException("Ramp requires a split origin child; combined --serve is not used.");
