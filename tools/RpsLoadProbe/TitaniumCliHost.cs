@@ -18,13 +18,6 @@ internal sealed class TitaniumCliHost : IDisposable
     public const string ControlPlaneSharedSecret = "changeme";
     public const string JwtAuthorityHost = "http://127.0.0.1";
 
-    /// <summary>
-    /// Origin pool depth the library harness and native peers use (<see cref="TwpProxyHost"/> sets
-    /// <c>MaxCachedConnections = 256</c>; peers set <c>maxconn 256</c> / <c>keepalive 256</c>). The
-    /// product default is 128, so every CLI arm pins this in its config.
-    /// </summary>
-    internal const int PeerOriginPoolDepth = 256;
-
     internal const string Tls13CipherSuite = "TLS_AES_128_GCM_SHA256";
     internal const string Tls12CipherSuite = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
 
@@ -995,7 +988,6 @@ internal sealed class TitaniumCliHost : IDisposable
             {
               "schemaVersion": "7.0",
               "logging": { "enabled": false, "enableConsole": false },
-              "server": { "pooling": { "maxCachedConnections": {{PeerOriginPoolDepth}} } },
               "listeners": [
                 {
                   "host": "127.0.0.1",
@@ -1281,8 +1273,6 @@ internal sealed class TitaniumCliHost : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
         }
 
-        OpenServer();
-        AppendOriginPoolPin(sb);
         return sb.ToString();
     }
 
@@ -1385,12 +1375,6 @@ internal sealed class TitaniumCliHost : IDisposable
         sb.AppendLine("    cipherSuites:");
         sb.AppendLine($"      - {Tls13CipherSuite}");
         sb.AppendLine($"      - {Tls12CipherSuite}");
-    }
-
-    private static void AppendOriginPoolPin(StringBuilder sb)
-    {
-        sb.AppendLine("  pooling:");
-        sb.AppendLine($"    maxCachedConnections: {PeerOriginPoolDepth}");
     }
 
     /// <summary>PEM trust anchor for the mTLS listener, seeded beside the probe's shared certificates.</summary>

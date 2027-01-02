@@ -45,6 +45,7 @@ internal static class Cli
         var keepAlive = true;
         var delayMs = 0;
         var lossPercent = 0.0;
+        var lossyStreamCap8 = false;
         var earlyResponseAfter = 0;
         var expectContinue = false;
         var enableWebSocket = false;
@@ -229,6 +230,9 @@ internal static class Cli
                     lossPercent = double.Parse(RequireValue(args, ref i, "--loss-percent"),
                         CultureInfo.InvariantCulture);
                     break;
+                case "--lossy-streamcap8":
+                    lossyStreamCap8 = true;
+                    break;
                 case "--early-response-after":
                     earlyResponseAfter = int.Parse(RequireValue(args, ref i, "--early-response-after"),
                         CultureInfo.InvariantCulture);
@@ -412,6 +416,7 @@ internal static class Cli
             KeepAlive = keepAlive,
             DelayMs = Math.Max(0, delayMs),
             LossPercent = Math.Clamp(lossPercent, 0, 100),
+            LossyH2StreamCap8 = lossyStreamCap8,
             EarlyResponseAfterBytes = Math.Max(0, earlyResponseAfter),
             IsWebSocket = enableWebSocket,
             IsGrpc = enableGrpc,
@@ -1346,6 +1351,7 @@ internal static class Cli
               --no-keepalive          New TCP/TLS connection per request (handshake cost)
               --delay-ms N            Userspace one-way delay via TCP lossy shim (0 = off; ignored on H3/UDP)
               --loss-percent P        TCP connection stall % or UDP datagram drop % (0 = off)
+              --lossy-streamcap8      Extra lossy arm only: cap advertised HTTP/2 streams at 8
               --early-response-after N  Origin starts response after N request bytes (0 = drain-then-write)
               --websocket             Origin /ws echo; client uses ClientWebSocket
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary

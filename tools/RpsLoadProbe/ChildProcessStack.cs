@@ -429,12 +429,14 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         // run a different shape than the parent measured.
         if (workload.IsExpectContinue)
             sb.Append(" --expect-100-continue");
-        // Lossy serve children need IsLossy so H2→H1 hosts can set MaxConcurrentStreams=8.
+        // Lossy serve children need the lossy shape so the H2 hosts match the client workload.
         if (workload.DelayMs > 0)
             sb.Append(CultureInfo.InvariantCulture, $" --delay-ms {workload.DelayMs}");
         if (workload.LossPercent > 0)
             sb.Append(CultureInfo.InvariantCulture,
                 $" --loss-percent {workload.LossPercent.ToString("0.##", CultureInfo.InvariantCulture)}");
+        if (workload.LossyH2StreamCap8)
+            sb.Append(" --lossy-streamcap8");
         return sb.ToString();
     }
 

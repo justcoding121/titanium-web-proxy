@@ -34,7 +34,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             // Must be explicit: cleartext H1 uses !ForwardCleartext as originIsHttps.
             ForwardCleartext = true,
-            MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
         proxy.Start();
@@ -59,7 +58,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "127.0.0.1",
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
-            MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
         proxy.Start();
@@ -81,7 +79,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
@@ -105,7 +102,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
         proxy.Start();
@@ -134,7 +130,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -162,7 +157,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -187,7 +181,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -213,7 +206,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -238,7 +230,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -265,7 +256,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originQuicPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -313,7 +303,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             GenericCertificateName = "localhost",
             MaxInboundBidirectionalStreams = 256,
-            MaxCachedConnections = 256
         };
         endPoint.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -345,7 +334,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
             MaxInboundBidirectionalStreams = 256,
-            MaxCachedConnections = 256
         };
         endPoint.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -388,7 +376,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
@@ -406,7 +393,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "127.0.0.1",
             ForwardPort = originHttpsPort,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -440,7 +426,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
             MaxInboundBidirectionalStreams = 256,
-            MaxCachedConnections = 256
         };
         endPoint.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -500,7 +485,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "127.0.0.1",
             ForwardPort = originHttpsPort,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -530,7 +514,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "localhost",
             ForwardPort = originQuicPort,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -562,7 +545,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             GenericCertificateName = "localhost",
             MaxInboundBidirectionalStreams = 256,
-            MaxCachedConnections = 256
         };
         endPoint.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -599,7 +581,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
             MaxInboundBidirectionalStreams = 256,
-            MaxCachedConnections = 256
         };
         endPoint.BeforeQuicAuthenticate += (_, args) =>
         {
@@ -631,7 +612,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -659,7 +639,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpPort,
             ForwardCleartext = true,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -686,7 +665,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -716,7 +694,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originQuicPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -743,7 +720,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardPort = originHttpsPort,
             ForwardCleartext = false,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeHttpAuthenticate += (_, args) =>
         {
@@ -774,7 +750,6 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "localhost",
             ForwardPort = originQuicPort,
             GenericCertificateName = "localhost",
-            MaxCachedConnections = 256
         };
         endPoint.BeforeSslAuthenticate += (_, args) =>
         {
@@ -843,13 +818,13 @@ internal sealed class TwpProxyHost : IDisposable
     }
 
     /// <summary>
-    /// Lossy H2 HOL: advertise MaxConcurrentStreams=8 so HttpClient opens multiple TCP connections.
-    /// Tiny-GET keeps the default (256) — hardcoding 8 on NullOriginStream taxed Win tiny-GET bridges.
+    /// Extra <c>-lossy-streamcap8</c> arm only: advertise MaxConcurrentStreams=8 so HttpClient opens
+    /// multiple TCP connections. Headline lossy arms keep the product default stream limit.
     /// </summary>
     internal static int? LossyH2MaxConcurrentStreams(WorkloadOptions? workload) =>
-        workload is { IsLossy: true } ? 8 : null;
+        workload is { IsLossy: true, LossyH2StreamCap8: true } ? 8 : null;
 
-    private static ProxyServer CreateBaseProxy(bool enableHttp2, bool enableHttp3,
+    internal static ProxyServer CreateBaseProxy(bool enableHttp2, bool enableHttp3,
         int? maxCachedConnections = null, int? maxConcurrentStreamsPerConnection = null)
     {
         var proxy = new ProxyServer(false, false, false);
@@ -931,13 +906,13 @@ internal sealed class TwpProxyHost : IDisposable
         if (Environment.GetEnvironmentVariable("TWP_RPS_ORIGIN_NODELAY") is { Length: > 0 } originNoDelay)
             proxy.OriginNoDelay = originNoDelay != "0";
 
-        proxy.MaxCachedConnections = maxCachedConnections ?? 256;
+        proxy.MaxCachedConnections = maxCachedConnections ?? 128;
         // Set by the expect-100-continue arm only (see Strict100ContinueEnvironmentVariable): that
         // arm measures the strict interim handshake, and the product default drains the body first.
         proxy.Enable100ContinueBehaviour = string.Equals(
             Environment.GetEnvironmentVariable(TitaniumCliHost.Strict100ContinueEnvironmentVariable), "1",
             StringComparison.Ordinal);
-        // Lossy H2 HOL: cap client streams so EnableMultipleHttp2Connections spreads across TCP
+        // Extra -lossy-streamcap8 arm only: cap client streams so HttpClient spreads across TCP
         // connections (NullOriginStream omits SETTINGS_MAX_CONCURRENT_STREAMS; Http2Helper appends this).
         if (maxConcurrentStreamsPerConnection is { } maxStreams)
             proxy.ResourceLimits = proxy.ResourceLimits.WithMaxConcurrentStreamsPerConnection(maxStreams);
@@ -947,11 +922,6 @@ internal sealed class TwpProxyHost : IDisposable
                 "rps: MaxOriginQuicConnectionsPerAuthority=" +
                 proxy.ResourceLimits.EffectiveMaxOriginQuicConnectionsPerAuthority());
         }
-        // New-connection TLS arms pay setsockopt keepalive on every accept; Kestrel does not.
-        // Keep-alive reverse RPS is unaffected (connections already long-lived).
-        proxy.EnableTcpKeepAlive = false;
-        // New-connection TLS: skip ConcurrentDictionary session-CTS tracking (Stop still disposes).
-        proxy.TrackSessionCancellations = false;
 
         // TWP_RPS_MANAGED_STACK selects the stacks before Start. "1" forces the managed stacks,
         // "0" forces the platform stacks (SslStream and MsQuic), and unset leaves the product default.

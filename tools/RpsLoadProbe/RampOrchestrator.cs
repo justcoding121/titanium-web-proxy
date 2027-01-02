@@ -1923,9 +1923,15 @@ internal static class RampOrchestrator
                 HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
                     envoyAvailable, envoyHttp3Available, WorkloadOptions.ForPost(64 * 1024, 64 * 1024), "post64k"),
             ProbeMode.CompareLossy =>
-                HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
+            [
+                ..HeavierReverseArms(nginxAvailable, nginxHttp3Available, haproxyAvailable, haproxyQuicAvailable,
                     envoyAvailable, envoyHttp3Available,
                     WorkloadOptions.ForLossy(64 * 1024, 5, 1.0), "lossy"),
+                new("twp-reverse-http2-cleartext-lossy-streamcap8", ProbeMode.ReverseHttp2Cleartext, null,
+                    WorkloadOptions.ForLossy(64 * 1024, 5, 1.0, streamCap8: true)),
+                new("twp-reverse-h2c-to-h1-lossy-streamcap8", ProbeMode.ReverseH2cToH1, null,
+                    WorkloadOptions.ForLossy(64 * 1024, 5, 1.0, streamCap8: true))
+            ],
             ProbeMode.CompareTlsCost => BuildTlsCostArms(nginxAvailable, haproxyAvailable, envoyAvailable),
             ProbeMode.CompareArch => BuildArchArms(nginxAvailable, nginxHttp3Available, haproxyAvailable,
                 haproxyQuicAvailable, envoyAvailable, envoyHttp3Available),

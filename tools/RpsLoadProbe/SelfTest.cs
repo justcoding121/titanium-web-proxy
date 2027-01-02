@@ -521,12 +521,12 @@ internal static class SelfTest
     /// cipher family, matching origin pool depth, and the same TLS version semantics.
     /// <para>Fairness table for the reverse-proxy TLS rows (default run; <c>--tls12</c> opens the TLS 1.2 row):</para>
     /// <list type="table">
-    /// <item><term>nginx</term><description>RSA-2048 shared leaf; TLS 1.3 (1.2 with <c>--tls12</c>); AES-128-GCM both versions; resumption via nginx defaults (tickets on, no shared cache pin); <c>worker_processes auto</c> (1 on Darwin); <c>h2tls-h1c</c> origin is cleartext HTTP/1.1, no H2 upstream.</description></item>
+    /// <item><term>nginx</term><description>RSA-2048 shared leaf; TLS 1.3 (1.2 with <c>--tls12</c>); AES-128-GCM both versions; resumption via nginx defaults (tickets on, no shared cache pin); <c>worker_processes auto</c> (1 on Darwin hosts with 3 or fewer logical CPUs); <c>h2tls-h1c</c> origin is cleartext HTTP/1.1, no H2 upstream.</description></item>
     /// <item><term>HAProxy</term><description>RSA-2048 shared leaf; TLS 1.3 (1.2 with <c>--tls12</c>, upstream minimum follows origin); AES-128-GCM both versions; resumption via OpenSSL/HAProxy defaults (tickets on); <c>nbthread</c> = logical CPUs; <c>h2tls-h1c</c> origin cleartext HTTP/1.1, <c>h2tls-h2tls</c> TLS H2 via <c>proto h2</c>.</description></item>
     /// <item><term>Envoy</term><description>RSA-2048 shared leaf; TLS 1.3 (1.2 with <c>--tls12</c>, upstream minimum follows origin); AES-128-GCM both versions; resumption via Envoy defaults (auto session tickets); <c>--concurrency</c> = logical CPUs; <c>h2tls-h1c</c> origin cleartext HTTP/1.1, <c>h2tls-h2tls</c> TLS H2 ALPN.</description></item>
     /// <item><term>YARP</term><description>RSA-2048 shared leaf; TLS 1.3 (1.2 with <c>--tls12</c>); AES-128-GCM pinned non-Windows (Schannel/OS default on Windows); resumption via .NET/Kestrel defaults; ASP.NET Kestrel and .NET thread-pool defaults; <c>h2tls-h1c</c> origin HTTP/1.1, <c>h2tls-h2tls</c> HTTP/2 TLS exact version.</description></item>
-    /// <item><term>Titanium CLI</term><description>RSA-2048 pinned (<c>server.certificateManager.leafCertificateKeyAlgorithm</c>); TLS 1.3 default, 1.2 with <c>--tls12</c> (<c>server.tls.minVersion</c>); AES-128-GCM both versions (<c>server.tls.cipherSuites</c>, ignored on Windows); .NET SslStream resumption defaults; <c>ThreadPoolWorkerThread</c> product default = max(logical CPUs * 8, 64); origin pool pinned to 256 (<c>server.pooling.maxCachedConnections</c>); <c>h2tls-h2tls</c> wire re-encrypts to HTTPS with ALPN h2.</description></item>
-    /// <item><term>Titanium library</term><description>RSA-2048 shared leaf (warm certificate and CA leaf algorithm); TLS 1.3 (1.2 with <c>--tls12</c>); AES-128-GCM preferred by the managed stack (OS default on the platform stack); .NET SslStream resumption defaults; <c>ThreadPoolWorkerThread</c> = max(logical CPUs * 8, 64) and origin pool 256; <c>h2tls-h1c</c> origin cleartext HTTP/1.1, <c>h2tls-h2tls</c> HTTPS H2 ALPN.</description></item>
+    /// <item><term>Titanium CLI</term><description>RSA-2048 pinned (<c>server.certificateManager.leafCertificateKeyAlgorithm</c>); TLS 1.3 default, 1.2 with <c>--tls12</c> (<c>server.tls.minVersion</c>); AES-128-GCM both versions (<c>server.tls.cipherSuites</c>, ignored on Windows); .NET SslStream resumption defaults; <c>ThreadPoolWorkerThread</c> product default = max(logical CPUs * 8, 64); origin pool product default 128 (no <c>server.pooling.maxCachedConnections</c> pin); <c>h2tls-h2tls</c> wire re-encrypts to HTTPS with ALPN h2.</description></item>
+    /// <item><term>Titanium library</term><description>RSA-2048 shared leaf (warm certificate and CA leaf algorithm); TLS 1.3 (1.2 with <c>--tls12</c>); AES-128-GCM preferred by the managed stack (OS default on the platform stack); .NET SslStream resumption defaults; <c>ThreadPoolWorkerThread</c> = max(logical CPUs * 8, 64), TCP keep-alive and session cancellation tracking at product defaults, and origin pool product default 128; <c>h2tls-h1c</c> origin cleartext HTTP/1.1, <c>h2tls-h2tls</c> HTTPS H2 ALPN.</description></item>
     /// </list>
     /// </summary>
     private static void CheckPeerFairnessPins(List<string> failures)
@@ -539,7 +539,31 @@ internal static class SelfTest
             TwpProxyHost.ConfigureSharedTestCa(proxy);
             Check("library harness test CA pins RSA-2048 leaves",
                 proxy.CertificateManager.LeafCertificateKeyAlgorithm == CertificateKeyAlgorithm.Rsa2048, failures);
+            Check("product default origin pool is 128",
+                proxy.MaxCachedConnections == 128, failures);
         }
+
+        using (var proxy = TwpProxyHost.CreateBaseProxy(enableHttp2: false, enableHttp3: false))
+        {
+            Check("library harness default origin pool is 128, not 256",
+                proxy.MaxCachedConnections == 128, failures);
+            Check("library harness keeps the product default TCP keep-alive",
+                proxy.EnableTcpKeepAlive, failures);
+        }
+
+        using (var proxy = TwpProxyHost.CreateBaseProxy(enableHttp2: false, enableHttp3: false,
+                   maxCachedConnections: 256))
+        {
+            Check("--max-cached-connections override still reaches the library proxy",
+                proxy.MaxCachedConnections == 256, failures);
+        }
+
+        Check("headline lossy arms keep the product default HTTP/2 stream limit",
+            TwpProxyHost.LossyH2MaxConcurrentStreams(WorkloadOptions.ForLossy(64 * 1024, 5, 1.0)) is null,
+            failures);
+        Check("extra -lossy-streamcap8 arm opts into the 8-stream cap",
+            TwpProxyHost.LossyH2MaxConcurrentStreams(WorkloadOptions.ForLossy(64 * 1024, 5, 1.0, streamCap8: true))
+            == 8, failures);
 
         TitaniumCliHost.CliArmKind[] tlsArms =
         [
@@ -568,10 +592,8 @@ internal static class SelfTest
                     && yaml.Contains($"      - {TitaniumCliHost.Tls13CipherSuite}", StringComparison.Ordinal)
                     && yaml.Contains($"      - {TitaniumCliHost.Tls12CipherSuite}", StringComparison.Ordinal),
                     failures);
-                Check($"{kind} YAML pins the 256 origin pool",
-                    yaml.Contains(
-                        $"  pooling:\n    maxCachedConnections: {TitaniumCliHost.PeerOriginPoolDepth}",
-                        StringComparison.Ordinal), failures);
+                Check($"{kind} YAML leaves the origin pool at the product default",
+                    !yaml.Contains("maxCachedConnections", StringComparison.Ordinal), failures);
             }
 
             Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, "1");
@@ -588,10 +610,8 @@ internal static class SelfTest
 
         var json = TitaniumCliHost.BuildJson(TitaniumCliHost.CliArmKind.SingleRoute,
             listenPort: 8080, originPort: 8081, controlPlanePort: 8082);
-        Check("JSON CLI arms pin the 256 origin pool",
-            json.Contains(
-                $"\"server\": {{ \"pooling\": {{ \"maxCachedConnections\": {TitaniumCliHost.PeerOriginPoolDepth} }} }}",
-                StringComparison.Ordinal), failures);
+        Check("JSON CLI arms leave the origin pool at the product default",
+            !json.Contains("maxCachedConnections", StringComparison.Ordinal), failures);
     }
 
     /// <summary>
