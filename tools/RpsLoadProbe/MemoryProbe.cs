@@ -28,7 +28,8 @@ internal static class MemoryProbe
                 return 1;
             }
 
-            ProbeLog.Info(Format("empty_dotnet", idleDotNet.Id, emptySample.RssBytes));
+            ProbeLog.Info(Format("empty_dotnet", idleDotNet.Id, emptySample.RssBytes,
+                ProcessResourceSampler.CaptureTreeUniqueRss(idleDotNet.Id, includeDescendants: false)));
 
             var originPort = TitaniumCliHost.GetFreeTcpPort();
             using var cli = await TitaniumCliHost.StartAsync(originPort,
@@ -47,7 +48,8 @@ internal static class MemoryProbe
                 return 1;
             }
 
-            ProbeLog.Info(Format("idle_cli", cliPid, cliSample.RssBytes));
+            ProbeLog.Info(Format("idle_cli", cliPid, cliSample.RssBytes,
+                ProcessResourceSampler.CaptureTreeUniqueRss(cliPid, includeDescendants: true)));
             return 0;
         }
         finally
@@ -66,6 +68,46 @@ internal static class MemoryProbe
         }
     }
 
+    /// <summary>
+    /// Print the tree unique set size and the summed per-process VmRSS for the tree rooted at
+    /// <paramref name="pid"/>, for checking that shared pages across a multi-worker peer are counted once.
+    /// </summary>
+    public static int RunTreeUniqueProbe(int pid)
+    {
+        var pids = ProcessResourceSampler.GetTreePids(pid, includeDescendants: true);
+        var unique = ProcessResourceSampler.CaptureTreeUniqueRss(pid, includeDescendants: true);
+        long rssSum = 0;
+        foreach (var childPid in pids)
+            rssSum += TryReadVmRssBytes(childPid) ?? 0;
+
+        ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
+            $"tree_probe root_pid={pid} pids={pids.Count} tree_unique_bytes={unique?.ToString(CultureInfo.InvariantCulture) ?? "null"} tree_rss_sum_bytes={rssSum}"));
+        return unique is null ? 1 : 0;
+    }
+
+    private static long? TryReadVmRssBytes(int pid)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines($"/proc/{pid}/status"))
+            {
+                if (!line.StartsWith("VmRSS:", StringComparison.Ordinal))
+                    continue;
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2
+                    && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var kb))
+                    return kb * 1024;
+                return null;
+            }
+        }
+        catch
+        {
+            // process exited
+        }
+
+        return null;
+    }
+
     private static Process StartIdleDotNetProcess(string exe)
     {
         var psi = new ProcessStartInfo
@@ -79,7 +121,7 @@ internal static class MemoryProbe
                ?? throw new InvalidOperationException("Failed to start the idle .NET child.");
     }
 
-    private static string Format(string label, int pid, long rssBytes) => string.Create(
+    private static string Format(string label, int pid, long rssBytes, long? treeUniqueBytes) => string.Create(
         CultureInfo.InvariantCulture,
-        $"{label} pid={pid} rss_bytes={rssBytes} rss_mib={rssBytes / (1024.0 * 1024.0):F1}");
+        $"{label} pid={pid} rss_bytes={rssBytes} rss_mib={rssBytes / (1024.0 * 1024.0):F1} tree_unique_bytes={treeUniqueBytes?.ToString(CultureInfo.InvariantCulture) ?? "null"}");
 }
