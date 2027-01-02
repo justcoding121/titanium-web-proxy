@@ -45,7 +45,9 @@ internal static class SelfTest
             CheckFipsModeParsingAndPolicy(failures);
             CheckPeerTlsPinAndLsassFields(failures);
             CheckPeerTls12PinAndProtocolDefaults(failures);
+            CheckMacOsPeerTlsFallback(failures);
             CheckPingoraListenerTlsPin(failures);
+            CheckPingoraUpstreamScheme(failures);
             CheckCompareHandlerHonorsClientTls(failures);
             CheckOriginAndPeerTls13Aes128Pin(failures);
             CheckPeerFairnessPins(failures);
@@ -407,6 +409,62 @@ internal static class SelfTest
     }
 
     /// <summary>
+    /// macOS has no TLS 1.3 server backend in .NET, so the managed peer listener and the parity probe
+    /// must offer TLS 1.2 there while Linux and Windows keep the TLS 1.3 pin.
+    /// </summary>
+    private static void CheckMacOsPeerTlsFallback(List<string> failures)
+    {
+        Check("managed .NET peer server offers TLS 1.2 and 1.3 on macOS only",
+            YarpProxyHost.ServerSslProtocols(tls12: false, isMacOs: true)
+                == (SslProtocols.Tls12 | SslProtocols.Tls13)
+            && YarpProxyHost.ServerSslProtocols(tls12: false, isMacOs: false) == SslProtocols.Tls13
+            && YarpProxyHost.ServerSslProtocols(tls12: true, isMacOs: true) == SslProtocols.Tls12
+            && YarpProxyHost.ServerSslProtocols(tls12: true, isMacOs: false) == SslProtocols.Tls12, failures);
+        Check("managed .NET peer server cipher pin covers both suites when both protocols are offered",
+            YarpProxyHost.ServerPinnedCipherSuites(SslProtocols.Tls12 | SslProtocols.Tls13).SequenceEqual(
+                [TlsCipherSuite.TLS_AES_128_GCM_SHA256, TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256])
+            && YarpProxyHost.ServerPinnedCipherSuites(SslProtocols.Tls13).SequenceEqual(
+                [TlsCipherSuite.TLS_AES_128_GCM_SHA256]), failures);
+        Check("TLS parity probe accepts the same protocol set as the load generator client",
+            TlsParityProbe.ResolveClientProtocols(tls12: false, isMacOs: true)
+                == (SslProtocols.Tls12 | SslProtocols.Tls13)
+            && TlsParityProbe.ResolveClientProtocols(tls12: false, isMacOs: false) == SslProtocols.Tls13
+            && TlsParityProbe.ResolveClientProtocols(tls12: true, isMacOs: true) == SslProtocols.Tls12, failures);
+        Check("gRPC and H2 WebSocket clients accept TLS 1.2 and 1.3 on macOS only",
+            GrpcLoadGenerator.ClientSslProtocolsFor(isMacOs: true) == (SslProtocols.Tls12 | SslProtocols.Tls13)
+            && GrpcLoadGenerator.ClientSslProtocolsFor(isMacOs: false) == SslProtocols.Tls13
+            && Http2WebSocketLoadGenerator.ClientSslProtocolsFor(isMacOs: true)
+                == (SslProtocols.Tls12 | SslProtocols.Tls13)
+            && Http2WebSocketLoadGenerator.ClientSslProtocolsFor(isMacOs: false) == SslProtocols.Tls13, failures);
+    }
+
+    /// <summary>
+    /// The native reverse peer wrapper must align the upstream HTTP/2 <c>:scheme</c> with the origin
+    /// transport, because the proxy only rewrites it when the downstream request carries a Host header.
+    /// </summary>
+    private static void CheckPingoraUpstreamScheme(List<string> failures)
+    {
+        using var stream = typeof(SelfTest).Assembly.GetManifestResourceStream(
+            "Titanium.Web.Proxy.RpsLoadProbe.peers.pingora.main.rs");
+        if (stream is null)
+        {
+            failures.Add("native reverse peer wrapper source is not embedded in the probe");
+            return;
+        }
+
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var source = reader.ReadToEnd();
+        Check("native reverse peer wrapper aligns the upstream scheme for HTTP/2 origins",
+            source.Contains("if self.origin_h2 && session.is_http2() {", StringComparison.Ordinal)
+            && source.Contains("set_upstream_scheme(session, self.origin_tls);", StringComparison.Ordinal)
+            && source.Contains("fn set_upstream_scheme(session: &mut Session, origin_tls: bool)",
+                StringComparison.Ordinal)
+            && source.Contains("let scheme = if origin_tls { \"https\" } else { \"http\" };",
+                StringComparison.Ordinal)
+            && source.Contains("set_uri(uri)", StringComparison.Ordinal), failures);
+    }
+
+    /// <summary>
     /// The native reverse peer wrapper must pin its TLS listener to TLS 1.3 minimum and AES-128-GCM so a
     /// peer comparison does not compare a different protocol version or cipher family.
     /// </summary>
@@ -545,11 +603,12 @@ internal static class SelfTest
                     expected.Contains(TlsCipherSuite.TLS_AES_128_GCM_SHA256)
                     && tls13Handler.SslOptions.CipherSuitesPolicy is { } policy
                     && policy.AllowedCipherSuites.SequenceEqual(expected), failures);
-                var parity = TlsParityProbe.PinnedClientCipherSuites(tls12: false);
-                Check("TLS parity probe uses the same TLS 1.3 AES-128-GCM pin",
+                var parityProtocols = TlsParityProbe.ResolveClientProtocols(tls12: false);
+                var parity = TlsParityProbe.PinnedClientCipherSuites(parityProtocols);
+                Check("TLS parity probe uses the same client TLS protocol set and AES-128-GCM pin",
                     parity is not null
                     && parity.AllowedCipherSuites.SequenceEqual(
-                        EmbeddedLoadGenerator.ClientPinnedCipherSuites(SslProtocols.Tls13)), failures);
+                        EmbeddedLoadGenerator.ClientPinnedCipherSuites(parityProtocols)), failures);
             }
 
             using var tls12Handler = (SocketsHttpHandler)EmbeddedLoadGenerator.CreateHandler(
@@ -565,7 +624,8 @@ internal static class SelfTest
                     tls12Handler.SslOptions.CipherSuitesPolicy is { } tls12Policy
                     && tls12Policy.AllowedCipherSuites.SequenceEqual(
                         [TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]), failures);
-                var parity12 = TlsParityProbe.PinnedClientCipherSuites(tls12: true);
+                var parity12Protocols = TlsParityProbe.ResolveClientProtocols(tls12: true);
+                var parity12 = TlsParityProbe.PinnedClientCipherSuites(parity12Protocols);
                 Check("TLS parity probe keeps the TLS 1.2 AES-128-GCM pin",
                     parity12 is not null
                     && parity12.AllowedCipherSuites.SequenceEqual(

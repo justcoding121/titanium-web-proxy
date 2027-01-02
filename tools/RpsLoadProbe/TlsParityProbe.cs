@@ -29,10 +29,15 @@ internal static class TlsParityProbe
         }
     }
 
-    internal static CipherSuitesPolicy? PinnedClientCipherSuites(bool tls12) =>
+    internal static SslProtocols ResolveClientProtocols(bool tls12, bool isMacOs) =>
+        TitaniumCliHost.ProbeSslProtocolFor(tls12, isMacOs);
+
+    internal static SslProtocols ResolveClientProtocols(bool tls12) =>
+        ResolveClientProtocols(tls12, OperatingSystem.IsMacOS());
+
+    internal static CipherSuitesPolicy? PinnedClientCipherSuites(SslProtocols protocols) =>
         EmbeddedLoadGenerator.PinsClientCipherSuites
-            ? new CipherSuitesPolicy(EmbeddedLoadGenerator.ClientPinnedCipherSuites(
-                tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13))
+            ? new CipherSuitesPolicy(EmbeddedLoadGenerator.ClientPinnedCipherSuites(protocols))
             : null;
 
     public static async Task ProbeAsync(string armName, Uri target, Version httpVersion, HttpVersionPolicy policy,
@@ -67,14 +72,15 @@ internal static class TlsParityProbe
                 alpn.Add(SslApplicationProtocol.Http2);
             if (policy != HttpVersionPolicy.RequestVersionExact || httpVersion.Major < 2)
                 alpn.Add(SslApplicationProtocol.Http11);
+            var protocols = ResolveClientProtocols(tls12);
             var clientOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = target.Host,
                 ApplicationProtocols = alpn,
-                EnabledSslProtocols = tls12 ? SslProtocols.Tls12 : SslProtocols.Tls13,
+                EnabledSslProtocols = protocols,
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                CipherSuitesPolicy = PinnedClientCipherSuites(tls12)
+                CipherSuitesPolicy = PinnedClientCipherSuites(protocols)
             };
             var note = measuredWithBombardier
                 ? "arm is measured with bombardier (Go TLS); this is the .NET client view"

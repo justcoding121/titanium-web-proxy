@@ -73,9 +73,16 @@ internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
     ///     probe, so macOS offers TLS 1.2 and TLS 1.3. Linux and Windows stay on TLS 1.3.
     /// </summary>
     public static SslProtocols ProbeSslProtocol =>
-        Tls12Requested
+        ProbeSslProtocolFor(Tls12Requested, OperatingSystem.IsMacOS());
+
+    /// <summary>
+    ///     Protocol set for a probe client leg. macOS Secure Transport cannot complete a TLS 1.3-only
+    ///     handshake, so macOS offers TLS 1.2 and TLS 1.3; Linux and Windows stay on TLS 1.3.
+    /// </summary>
+    internal static SslProtocols ProbeSslProtocolFor(bool tls12, bool isMacOs) =>
+        tls12
             ? SslProtocols.Tls12
-            : OperatingSystem.IsMacOS()
+            : isMacOs
                 ? SslProtocols.Tls12 | SslProtocols.Tls13
                 : SslProtocols.Tls13;
 

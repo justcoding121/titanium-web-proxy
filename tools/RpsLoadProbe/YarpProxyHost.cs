@@ -35,6 +35,29 @@ internal sealed class YarpProxyHost : IDisposable
     internal static IReadOnlyList<TlsCipherSuite> PinnedCipherSuites(bool tls12) =>
         tls12 ? [Tls12CipherSuite] : [Tls13CipherSuite];
 
+    /// <summary>
+    /// Server TLS protocols for the managed peer listener. macOS has no TLS 1.3 server backend in
+    /// .NET, so the listener must offer TLS 1.2 there or every TLS arm fails the handshake. Linux
+    /// and Windows keep the TLS 1.3 pin; an explicit TLS 1.2 run pins TLS 1.2 everywhere.
+    /// </summary>
+    internal static SslProtocols ServerSslProtocols(bool tls12, bool isMacOs) =>
+        tls12
+            ? SslProtocols.Tls12
+            : isMacOs
+                ? SslProtocols.Tls12 | SslProtocols.Tls13
+                : SslProtocols.Tls13;
+
+    /// <summary>Listener cipher pin covering every protocol version the listener offers.</summary>
+    internal static IReadOnlyList<TlsCipherSuite> ServerPinnedCipherSuites(SslProtocols protocols)
+    {
+        var suites = new List<TlsCipherSuite>(2);
+        if ((protocols & SslProtocols.Tls13) != 0)
+            suites.Add(Tls13CipherSuite);
+        if ((protocols & SslProtocols.Tls12) != 0)
+            suites.Add(Tls12CipherSuite);
+        return suites;
+    }
+
     private readonly WebApplication app;
     private readonly X509Certificate2? serverCertificate;
 
@@ -427,15 +450,15 @@ internal sealed class YarpProxyHost : IDisposable
                         // HTTP/3 needs TLS 1.3; keep 1.2 for H1/H2 terminate arms. A --tls12 run
                         // pins the peer to 1.2 so the compare-tls-cost h1tls12-* rows stay comparable.
                         var tls12 = TitaniumCliHost.Tls12Requested;
-                        https.SslProtocols = tls12
-                            ? SslProtocols.Tls12
-                            : SslProtocols.Tls13;
+                        var serverProtocols = ServerSslProtocols(tls12, OperatingSystem.IsMacOS());
+                        https.SslProtocols = serverProtocols;
                         // Pin the matching AES-128-GCM suite (TLS 1.3 or TLS 1.2) like Titanium where
                         // the platform backend allows an explicit per-listener cipher policy.
                         if (PinsCipherSuitesOnServer)
                         {
                             https.OnAuthenticate = (_, ssl) =>
-                                ssl.CipherSuitesPolicy = new CipherSuitesPolicy(PinnedCipherSuites(tls12));
+                                ssl.CipherSuitesPolicy = new CipherSuitesPolicy(
+                                    ServerPinnedCipherSuites(serverProtocols));
                         }
                     });
                 }

@@ -15,6 +15,9 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// </summary>
 internal static class GrpcLoadGenerator
 {
+    internal static SslProtocols ClientSslProtocolsFor(bool isMacOs) =>
+        TitaniumCliHost.ProbeSslProtocolFor(tls12: false, isMacOs);
+
     public const string UnaryGeneratorName = "grpc-unary";
 
     public const string ServerStreamGeneratorName = "grpc-server-stream";
@@ -51,7 +54,7 @@ internal static class GrpcLoadGenerator
                 EnableMultipleHttp2Connections = false,
                 SslOptions = new SslClientAuthenticationOptions
                 {
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = ClientSslProtocolsFor(OperatingSystem.IsMacOS()),
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true
                 }
             };
