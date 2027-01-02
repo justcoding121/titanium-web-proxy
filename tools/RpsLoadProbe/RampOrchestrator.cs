@@ -3611,7 +3611,7 @@ internal static class RampOrchestrator
 
             // A window that finishes with nothing completed and nothing counted is the measure
             // token cancelling in-flight work, not an SLO miss. Re-measure that step once.
-            async Task<(LoadResult Result, ProcessResourceSample? Resources, ProcessResourceSample? ProxyOnlyResources, LsassCpuSample? Lsass)> MeasureOnceAsync(int stepConcurrency)
+            async Task<(LoadResult Result, ProcessResourceSample? Resources, ProcessResourceSample? ProxyOnlyResources, LsassCpuSample? Lsass, long? TreeUniqueRssPeak)> MeasureOnceAsync(int stepConcurrency)
             {
                 ProbeLog.Info($"  measure c={stepConcurrency} for {options.StepDuration.TotalSeconds:F0}s...");
 
@@ -3628,6 +3628,11 @@ internal static class RampOrchestrator
                     : null;
                 var proxyOnlyBefore = handshakeWindow && separateProxyOnlySample
                     ? ProcessResourceSampler.Capture(proxyOnlyPid!.Value, includeDescendants: true)
+                    : null;
+                var treeUniquePid = proxyMemoryPlan.Pid;
+                var treeUniqueSupported = ProcessResourceSampler.TreeUniqueRssSupported;
+                var treeUniqueBefore = handshakeWindow && treeUniqueSupported && treeUniquePid is int beforeTuPid
+                    ? ProcessResourceSampler.CaptureTreeUniqueRss(beforeTuPid, includeDescendants: true)
                     : null;
                 var measureClock = handshakeWindow ? Stopwatch.StartNew() : null;
                 var lsassBefore = lsass?.Capture();
@@ -3663,6 +3668,11 @@ internal static class RampOrchestrator
                     : null;
                 Task<ProcessResourceSample?>? proxyOnlyTask = !handshakeWindow && separateProxyOnlySample
                     ? ProcessResourceSampler.SampleDuringAsync(proxyOnlyPid!.Value, options.StepDuration,
+                        cancellationToken, includeDescendants: true)
+                    : null;
+                Task<long?>? treeUniqueTask = !handshakeWindow && treeUniqueSupported
+                                              && treeUniquePid is int tuPid
+                    ? ProcessResourceSampler.SampleTreeUniqueRssPeakDuringAsync(tuPid, options.StepDuration,
                         cancellationToken, includeDescendants: true)
                     : null;
 
@@ -3704,7 +3714,18 @@ internal static class RampOrchestrator
                     ? LsassCpuSampler.FromWindow(lsassStart, lsassEnd, lsassBaselineBusyCores)
                     : null;
 
-                return (measured, sampled, proxyOnlySampled, lsassSample);
+                long? treeUniqueRssPeak = null;
+                if (treeUniqueTask != null)
+                {
+                    treeUniqueRssPeak = await treeUniqueTask.WaitAsync(measureBudget, cancellationToken);
+                }
+                else if (handshakeWindow && treeUniqueSupported && treeUniquePid is int afterTuPid)
+                {
+                    treeUniqueRssPeak = ProcessResourceSampler.CaptureTreeUniqueRss(afterTuPid,
+                        includeDescendants: true) ?? treeUniqueBefore;
+                }
+
+                return (measured, sampled, proxyOnlySampled, lsassSample, treeUniqueRssPeak);
             }
 
             foreach (var concurrency in options.ConcurrencySteps)
@@ -3726,6 +3747,7 @@ internal static class RampOrchestrator
                 ProcessResourceSample? resources = null;
                 ProcessResourceSample? proxyOnlyResources = null;
                 LsassCpuSample? lsassSample = null;
+                long? treeUniqueRssPeak = null;
                 ProcessResourceSample? clientResources = null;
                 try
                 {
@@ -3752,7 +3774,8 @@ internal static class RampOrchestrator
                         await EmbeddedLoadGenerator.WarmupAsync(loadOptions, concurrency, options.Warmup, cancellationToken);
                     }
 
-                        (result, resources, proxyOnlyResources, lsassSample) = await MeasureOnceAsync(concurrency);
+                        (result, resources, proxyOnlyResources, lsassSample, treeUniqueRssPeak) =
+                            await MeasureOnceAsync(concurrency);
                     // Generators report 100% errors when the window completed nothing. That row
                     // would stop the ramp one step early and leave c=64 with no SLO pass, and the
                     // gate reads only c=64 - so an arm with no c=64 row fails the whole release
@@ -3762,7 +3785,8 @@ internal static class RampOrchestrator
                     {
                         ProbeLog.Info(
                             $"  inconclusive window c={concurrency} (0 completed, {result.Errors} errors); re-measure {attempt}/{InconclusiveRetryLimit}");
-                    (result, resources, proxyOnlyResources, lsassSample) = await MeasureOnceAsync(concurrency);
+                    (result, resources, proxyOnlyResources, lsassSample, treeUniqueRssPeak) =
+                        await MeasureOnceAsync(concurrency);
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -3791,6 +3815,7 @@ internal static class RampOrchestrator
                     clientResources = resources;
                     resources = null;
                     proxyOnlyResources = null;
+                    treeUniqueRssPeak = null;
                 }
                 var proxyMemoryIncludesHost = proxyOnlyResources is null
                     ? (bool?)null
@@ -3808,7 +3833,8 @@ internal static class RampOrchestrator
                 }
                 await CsvWriter.WriteRowAsync(csv, arm.Name, result, meetsSlo, nginxVersion, maxCached, workload,
                     stack.YarpVersion, resources, haproxyVersion, envoyVersion, lsassSample, clientResources,
-                    proxyOnlyResources, proxyMemoryIncludesHost, pingoraVersion: stack.PingoraVersion);
+                    proxyOnlyResources, proxyMemoryIncludesHost, pingoraVersion: stack.PingoraVersion,
+                    proxyTreeUniqueRssPeakBytes: treeUniqueRssPeak);
                 await csv.FlushAsync(cancellationToken);
 
                 var resourceHint = "";

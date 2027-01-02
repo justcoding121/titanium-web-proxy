@@ -275,6 +275,31 @@ $enableMacTls13 = ($PSVersionTable.PSVersion.Major -ge 6) -and $IsMacOS -and
 if ($enableMacTls13) {
     $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = '1'
 }
+# macOS: put the probe's own folder on DYLD_FALLBACK_LIBRARY_PATH before the probe starts so
+# Http3NativeBootstrap.EnsureAppLocalMsQuicVisible finds an app-local libmsquic.dylib there
+# instead of re-launching the probe as a parent + child pair.
+$prevDyldFallback = $env:DYLD_FALLBACK_LIBRARY_PATH
+$probeDirForDyld = if ($probeCmd -eq 'dotnet' -and $probePrefix.Count -gt 0) {
+    Split-Path -Parent $probePrefix[0]
+}
+elseif ($probeCmd -ne 'dotnet') {
+    Split-Path -Parent $probeCmd
+}
+else {
+    $null
+}
+if (($PSVersionTable.PSVersion.Major -ge 6) -and $IsMacOS -and $probeDirForDyld) {
+    $probeDirForDyld = [System.IO.Path]::GetFullPath($probeDirForDyld).TrimEnd('/')
+    $dyldParts = @($prevDyldFallback -split ':' | Where-Object { $_ })
+    if ($dyldParts -notcontains $probeDirForDyld) {
+        $env:DYLD_FALLBACK_LIBRARY_PATH = if ($dyldParts.Count -gt 0) {
+            "${probeDirForDyld}:" + ($dyldParts -join ':')
+        }
+        else {
+            $probeDirForDyld
+        }
+    }
+}
 try {
     & $probeCmd @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "RpsLoadProbe exited with code $LASTEXITCODE" }
@@ -293,6 +318,12 @@ finally {
         else {
             $env:DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK = $prevNetworkFramework
         }
+    }
+    if ($null -eq $prevDyldFallback) {
+        Remove-Item Env:\DYLD_FALLBACK_LIBRARY_PATH -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:DYLD_FALLBACK_LIBRARY_PATH = $prevDyldFallback
     }
 }
 

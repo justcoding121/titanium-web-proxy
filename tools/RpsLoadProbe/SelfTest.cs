@@ -309,6 +309,7 @@ internal static class SelfTest
             CsvWriter.Header.Contains("proxy_cpu_us")
             && CsvWriter.Header.Contains("net_lsass_cpu_us")
             && CsvWriter.Header.Contains("proxy_plus_net_lsass_cpu_us")
+            && CsvWriter.Header.Contains("proxy_tree_unique_rss_peak_bytes")
             && CsvWriter.Header.Contains("proxy_only_rss_peak_bytes")
             && CsvWriter.Header.Contains("proxy_memory_includes_host"), failures);
 

@@ -118,6 +118,114 @@ internal static class ProcessResourceSampler
         return null;
     }
 
+    /// <summary>Whether the tree unique set size (Linux full <c>smaps</c>) is available on this OS.</summary>
+    public static bool TreeUniqueRssSupported => RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
+
+    /// <summary>
+    /// One instantaneous tree unique set size (USS + shared-once) for <paramref name="pid"/> and its
+    /// descendants, computed from full <c>/proc/&lt;pid&gt;/smaps</c>. Null off Linux or when no
+    /// process in the tree could be read.
+    /// </summary>
+    public static long? CaptureTreeUniqueRss(int pid, bool includeDescendants = true)
+    {
+        if (!TreeUniqueRssSupported || pid <= 0)
+            return null;
+
+        try
+        {
+            var source = TryCreateSource(pid, includeDescendants);
+            if (source == null)
+                return null;
+            source.RefreshTree();
+            return CaptureTreeUniqueRss(source);
+        }
+        catch
+        {
+            // Sampling is best-effort; CSV columns stay blank.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Peak tree unique set size over a measure window. Full <c>smaps</c> is slow, so it is sampled a
+    /// few times per window (at most about five times, at least two seconds apart) rather than on the
+    /// 200 ms RSS poll cadence. Returns null off Linux or when no sample succeeded.
+    /// </summary>
+    public static async Task<long?> SampleTreeUniqueRssPeakDuringAsync(int pid, TimeSpan duration,
+        CancellationToken cancellationToken, bool includeDescendants = true)
+    {
+        if (!TreeUniqueRssSupported || pid <= 0 || duration <= TimeSpan.Zero)
+            return null;
+
+        var interval = TimeSpan.FromSeconds(Math.Max(2.0, duration.TotalSeconds / 5.0));
+        var firstDelay = interval < duration ? interval : TimeSpan.FromTicks(duration.Ticks / 2);
+        var clock = Stopwatch.StartNew();
+        var next = firstDelay;
+        long? peak = null;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var wait = next - clock.Elapsed;
+            if (wait > TimeSpan.Zero)
+                await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+
+            var value = CaptureTreeUniqueRss(pid, includeDescendants);
+            if (value is > 0 && (peak is null || value.Value > peak.Value))
+                peak = value;
+
+            if (clock.Elapsed >= duration)
+                break;
+            next += interval;
+            if (next > duration)
+                next = duration;
+        }
+
+        return peak;
+    }
+
+    /// <summary>PIDs in the tree rooted at <paramref name="pid"/>, from the platform's child map.</summary>
+    public static IReadOnlyList<int> GetTreePids(int pid, bool includeDescendants = true)
+    {
+        if (pid <= 0)
+            return [];
+        try
+        {
+            var source = TryCreateSource(pid, includeDescendants);
+            if (source == null)
+                return [];
+            source.RefreshTree();
+            return source.Descendants();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static long? CaptureTreeUniqueRss(ITreeSource source)
+    {
+        var pids = source.Descendants();
+        if (pids.Count == 0)
+            return null;
+
+        var texts = new List<string>(pids.Count);
+        foreach (var pid in pids)
+        {
+            try
+            {
+                texts.Add(File.ReadAllText($"/proc/{pid}/smaps"));
+            }
+            catch
+            {
+                // process exited between the tree walk and the read
+            }
+        }
+
+        return texts.Count == 0 ? null : LinuxTreeUniqueRss.Compute(texts);
+    }
+
     /// <summary>
     /// Turn two <see cref="Capture"/> readings into the same sample shape the polling path produces, with
     /// the CPU figure computed over exactly the window they bracket and the RSS figure taken from the
