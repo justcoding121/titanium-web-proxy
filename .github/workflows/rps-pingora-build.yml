@@ -95,7 +95,7 @@ jobs:
 
       - name: Build release binary
         working-directory: tools/RpsLoadProbe/peers/pingora
-        run: cargo build --release --verbose --locked
+        run: cargo build --release --verbose
 
       - name: Record checksum
         id: sum

@@ -2,7 +2,7 @@ use std::env;
 
 use async_trait::async_trait;
 use pingora_core::apps::HttpServerOptions;
-use pingora_core::listeners::TlsSettings;
+use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::server::configuration::{Opt, ServerConf};
 use pingora_core::server::Server;
 use pingora_core::upstreams::peer::HttpPeer;
@@ -137,7 +137,7 @@ fn main() {
         .build();
 
     if cfg.listen_tls {
-        let mut tls = TlsSettings::intermediate(cfg.cert.as_deref().unwrap())
+        let mut tls = TlsSettings::intermediate(cfg.cert.as_deref().unwrap(), cfg.cert.as_deref().unwrap())
             .expect("load certificate");
         if cfg.listen_h2 {
             tls.enable_h2();
