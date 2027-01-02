@@ -33,6 +33,7 @@ GRPC_H2 = {
     "nginx": "nginx-grpc-http2",
     "HAProxy": "haproxy-grpc-http2",
     "Envoy": "envoy-grpc-http2",
+    "Pingora": "pingora-grpc-http2",
 }
 
 GRPC_H2C = {
@@ -41,6 +42,7 @@ GRPC_H2C = {
     "nginx": None,  # Not possible
     "HAProxy": "haproxy-grpc-h2c",
     "Envoy": "envoy-grpc-h2c",
+    "Pingora": "pingora-grpc-h2c",
 }
 
 WS_H1TLS = {
@@ -49,6 +51,7 @@ WS_H1TLS = {
     "nginx": "nginx-reverse-http1-tls-duplex-ws-h1tls",
     "HAProxy": "haproxy-reverse-http1-tls-duplex-ws-h1tls",
     "Envoy": "envoy-reverse-http1-tls-duplex-ws-h1tls",
+    "Pingora": "pingora-reverse-http1-tls-duplex-ws-h1tls",
 }
 
 WS_H2 = {
@@ -57,6 +60,7 @@ WS_H2 = {
     "nginx": None,  # Not possible
     "HAProxy": "haproxy-reverse-http2-duplex-ws-h2",
     "Envoy": "envoy-reverse-http2-duplex-ws-h2",
+    "Pingora": None,  # n/a: no RFC 8441 extended CONNECT
 }
 
 
@@ -281,7 +285,7 @@ def render_table(
     preserve_rows: Optional[dict[str, str]] = None,
 ) -> str:
     # Drop nginx when it is impossible on every OS (h2c / RFC 8441).
-    products = ["Titanium", "YARP", "nginx", "HAProxy", "Envoy"]
+    products = ["Titanium", "YARP", "nginx", "HAProxy", "Envoy", "Pingora"]
     note_lines: list[str] = []
     if nginx_impossible:
         products = [p for p in products if p != "nginx"]
@@ -314,7 +318,16 @@ def render_table(
         cells = []
         for product in products:
             arm = arms.get(product)
-            if arm is None:
+            if product == "Pingora":
+                if arm is None:
+                    cells.append("n/a")
+                else:
+                    cells.append(cell(
+                        data.get(arm),
+                        medal=(winner == product),
+                        cpus=3 if os_key == "macos" else 4,
+                    ))
+            elif arm is None:
                 cells.append(cell(None, nginx_impossible or "Not possible"))
             elif win_no_haproxy_envoy and os_key == "windows" and product in ("HAProxy", "Envoy"):
                 cells.append(cell(None, "Not possible"))

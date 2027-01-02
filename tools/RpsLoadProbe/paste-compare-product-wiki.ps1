@@ -303,6 +303,31 @@ foreach ($w in $wires) {
     }
 }
 
+# Native reverse peer arms (pingora-reverse-*). Missing keys mean the peer has no HTTP/3 support.
+$pingoraArms = @{
+    'twp-reverse-http1' = 'pingora-reverse-http1'
+    'twp-reverse-http1-to-https' = 'pingora-reverse-http1-to-https'
+    'twp-reverse-http1-plain-to-h2c' = 'pingora-reverse-http1-plain-to-h2c'
+    'twp-reverse-http1-plain-to-http2' = 'pingora-reverse-http1-plain-to-http2'
+    'twp-reverse-http1-tls' = 'pingora-reverse-http1-tls'
+    'twp-reverse-http1-mitm' = 'pingora-reverse-http1-tls-to-https'
+    'twp-reverse-http1-to-h2c' = 'pingora-reverse-http1-to-h2c'
+    'twp-reverse-http11-to-http2' = 'pingora-reverse-http11-to-http2'
+    'twp-reverse-h2c-to-h1' = 'pingora-reverse-h2c-to-h1'
+    'twp-reverse-h2c-to-https' = 'pingora-reverse-h2c-to-https'
+    'twp-reverse-h2c-to-h2c' = 'pingora-reverse-h2c-to-h2c'
+    'twp-reverse-h2c' = 'pingora-reverse-h2c'
+    'twp-reverse-http2-cleartext' = 'pingora-reverse-http2'
+    'twp-reverse-http2-to-https-http1' = 'pingora-reverse-http2-to-https-http1'
+    'twp-reverse-http2-to-h2c' = 'pingora-reverse-http2-to-h2c'
+    'twp-reverse-http2' = 'pingora-reverse-http2-to-https'
+}
+
+function Format-NativePeerCell([string]$Arm, $metrics, [switch]$Medal, [int]$Cpus = 4) {
+    if ([string]::IsNullOrEmpty($Arm)) { return 'n/a' }
+    return Format-RpsCell $metrics -Medal:$Medal -Cpus:$Cpus
+}
+
 function Get-PeerImpossibleReason([hashtable]$w, [string]$PeerKey, [string]$Arm) {
     if ($Arm) { return $null }
     if ($PeerKey -eq 'Nginx' -and $w.NginxImpossible) { return $w.NginxImpossible }
@@ -339,11 +364,11 @@ function Emit-ReverseTable([string]$OsFolder) {
     $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
     $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
     if ($omitNative) {
-        Write-Output ("| Client | Origin | TWP | nginx | YARP |{0}" -f $platform)
-        Write-Output ("|---|---|---:|---:|---:|{0}" -f $platformRule)
+        Write-Output ("| Client | Origin | TWP | nginx | YARP | Pingora |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|---:|{0}" -f $platformRule)
     } else {
-        Write-Output ("| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP |{0}" -f $platform)
-        Write-Output ("|---|---|---:|---:|---:|---:|---:|{0}" -f $platformRule)
+        Write-Output ("| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP | Pingora |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|---:|---:|---:|{0}" -f $platformRule)
     }
     foreach ($w in $wires) {
         $twp = Get-MedianMetrics $OsFolder $w.Rev
@@ -351,10 +376,13 @@ function Emit-ReverseTable([string]$OsFolder) {
         $nginx = if ($w.Nginx) { Get-MedianMetrics $OsFolder $w.Nginx } else { $null }
         $haproxy = if (-not $omitNative -and $w.Haproxy) { Get-MedianMetrics $OsFolder $w.Haproxy } else { $null }
         $envoy = if (-not $omitNative -and $w.Envoy) { Get-MedianMetrics $OsFolder $w.Envoy } else { $null }
+        $pingoraArm = $pingoraArms[$w.Rev]
+        $pingora = if ($pingoraArm) { Get-MedianMetrics $OsFolder $pingoraArm } else { $null }
         $candidates = @(
             @{ M = $twp; K = 'twp' },
             @{ M = $yarp; K = 'yarp' },
-            @{ M = $nginx; K = 'nginx' }
+            @{ M = $nginx; K = 'nginx' },
+            @{ M = $pingora; K = 'pingora' }
         )
         if (-not $omitNative) {
             $candidates += @(
@@ -374,18 +402,20 @@ function Emit-ReverseTable([string]$OsFolder) {
         $cpus = Get-LogicalCpus $OsFolder
         $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Rev) + ' |' } else { '' }
         if ($omitNative) {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} |{5}" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} |{6}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
                 (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                (Format-NativePeerCell $pingoraArm $pingora -Medal:($best -eq 'pingora') -Cpus:$cpus),
                 $ratio)
         } else {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |{7}" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} |{8}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
                 (Format-TerminatePeerCell $OsFolder $w 'Haproxy' $haproxy -Medal:($best -eq 'haproxy')),
                 (Format-TerminatePeerCell $OsFolder $w 'Envoy' $envoy -Medal:($best -eq 'envoy')),
                 (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                (Format-NativePeerCell $pingoraArm $pingora -Medal:($best -eq 'pingora') -Cpus:$cpus),
                 $ratio)
         }
     }
@@ -420,12 +450,14 @@ function Get-OsArmNames([string]$OsFolder) {
 function Emit-MitmTable([string]$OsFolder) {
     $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
     $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
-    Write-Output ("| Client | Origin | Lite sustain | Full sustain | Lite÷Reverse | Full÷Reverse |{0}" -f $platform)
-    Write-Output ("|---|---|---:|---:|---:|---:|{0}" -f $platformRule)
+    Write-Output ("| Client | Origin | Lite sustain | Full sustain | Pingora | Lite÷Reverse | Full÷Reverse |{0}" -f $platform)
+    Write-Output ("|---|---|---:|---:|---:|---:|---:|{0}" -f $platformRule)
     foreach ($w in $wires) {
         $rev = Get-MedianMetrics $OsFolder $w.Rev
         $lite = Get-MedianMetrics $OsFolder $w.Lite
         $full = Get-MedianMetrics $OsFolder $w.Full
+        $pingoraArm = $pingoraArms[$w.Rev]
+        $pingora = if ($pingoraArm) { Get-MedianMetrics $OsFolder $pingoraArm } else { $null }
         if (-not $rev) { continue }
         # A wedged bare-reverse arm has a zero sustain. Dividing by it would print "Infinity"
         # as if interception were free, so say the ratio is unavailable instead.
@@ -435,8 +467,9 @@ function Emit-MitmTable([string]$OsFolder) {
         $lrText = if ($reverseLive) { "**$lr$mul**" } else { '—' }
         $frText = if ($reverseLive) { "**$fr$mul**" } else { '—' }
         $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Lite) + ' |' } else { '' }
-        Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} |{6}" -f $w.C, $w.O,
-            (Format-RpsCell $lite), (Format-RpsCell $full), $lrText, $frText, $ratio)
+        Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |{7}" -f $w.C, $w.O,
+            (Format-RpsCell $lite), (Format-RpsCell $full),
+            (Format-NativePeerCell $pingoraArm $pingora), $lrText, $frText, $ratio)
     }
 }
 
