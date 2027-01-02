@@ -18,6 +18,17 @@ internal static class Cli
             return 0;
         }
 
+        // Prints the tree unique set size and summed VmRSS for a live process tree.
+        if (args.Contains("--tree-unique-probe"))
+        {
+            var probeIndex = Array.IndexOf(args, "--tree-unique-probe");
+            if (probeIndex + 1 >= args.Length
+                || !int.TryParse(args[probeIndex + 1], NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out var treeProbePid))
+                return 2;
+            return MemoryProbe.RunTreeUniqueProbe(treeProbePid);
+        }
+
         // Prints RSS of an empty .NET process and of an idle CLI on loopback (no wildcard bind).
         if (args.Contains("--memory-probe"))
         {
