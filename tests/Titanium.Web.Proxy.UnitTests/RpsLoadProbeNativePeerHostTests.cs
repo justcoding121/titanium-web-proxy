@@ -1,10 +1,10 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net.Security;
 using System.Security.Authentication;
 using System.Text;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
-using Titanium.Tls;
 using Titanium.Web.Proxy.RpsLoadProbe;
 
 namespace Titanium.Web.Proxy.UnitTests;
