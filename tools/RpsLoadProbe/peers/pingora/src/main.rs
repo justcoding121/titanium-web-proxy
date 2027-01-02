@@ -131,7 +131,7 @@ fn main() {
     if let Ok(n) = std::thread::available_parallelism() {
         conf.threads = n.get();
     }
-    conf.max_retries = 0;
+    conf.max_retries = 1;
     if let Some(work_stealing) = cfg.work_stealing {
         conf.work_stealing = work_stealing;
     }
