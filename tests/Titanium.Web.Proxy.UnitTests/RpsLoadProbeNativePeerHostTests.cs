@@ -10,10 +10,10 @@ namespace Titanium.Web.Proxy.UnitTests;
 /// </summary>
 [TestClass]
 [DoNotParallelize]
-public class RpsLoadProbePingoraHostTests
+public class RpsLoadProbeNativePeerHostTests
 {
     [TestMethod]
-    public void PingoraHostPassesWorkStealingOnlyWhenRequested()
+    public void NativePeerHostPassesWorkStealingOnlyWhenRequested()
     {
         var previous = Environment.GetEnvironmentVariable(PingoraHost.WorkStealingEnvironmentVariable);
         try
