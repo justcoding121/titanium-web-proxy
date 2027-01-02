@@ -1,11 +1,13 @@
 use std::env;
 
 use async_trait::async_trait;
+use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::TlsSettings;
+use pingora_core::server::configuration::{Opt, ServerConf};
 use pingora_core::server::Server;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
-use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
+use pingora_proxy::{ProxyHttp, ProxyServiceBuilder, Session};
 
 struct Forwarder {
     upstream: String,
@@ -32,6 +34,9 @@ impl ProxyHttp for Forwarder {
         }
         if self.origin_h2 {
             peer.options.set_http_version(2, 2);
+            peer.options.max_h2_streams = 100;
+            peer.options.h2_stream_window_size = Some(64 * 1024);
+            peer.options.h2_connection_window_size = Some(1024 * 1024);
         }
         Ok(Box::new(peer))
     }
@@ -111,10 +116,12 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mut server = Server::new(None).expect("pingora server");
+    let mut conf = ServerConf::default();
     if let Ok(n) = std::thread::available_parallelism() {
-        server.configuration.threads = Some(n.get());
+        conf.threads = n.get();
     }
+    conf.max_retries = 0;
+    let mut server = Server::new_with_opt_and_conf(None::<Opt>, conf);
     server.bootstrap();
 
     let forwarder = Forwarder {
@@ -123,7 +130,11 @@ fn main() {
         origin_h2: cfg.origin_h2,
         sni: cfg.sni,
     };
-    let mut service = http_proxy_service(&server.configuration, forwarder);
+    let mut server_opts = HttpServerOptions::default();
+    server_opts.h2c = cfg.listen_h2 && !cfg.listen_tls;
+    let mut service = ProxyServiceBuilder::new(&server.configuration, forwarder)
+        .server_options(server_opts)
+        .build();
 
     if cfg.listen_tls {
         let mut tls = TlsSettings::intermediate(cfg.cert.as_deref().unwrap())

@@ -13,6 +13,32 @@ permissions:
   contents: read
 
 jobs:
+  lockfile:
+    name: pingora-peer (lockfile)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.86.0
+
+      - name: Generate Cargo.lock
+        working-directory: tools/RpsLoadProbe/peers/pingora
+        run: cargo generate-lockfile
+
+      - name: Upload Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingora-peer-cargo-lock
+          path: tools/RpsLoadProbe/peers/pingora/Cargo.lock
+          if-no-files-found: error
+          retention-days: 30
+
   build:
     name: pingora-peer (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
@@ -46,8 +72,9 @@ jobs:
           hash=$(node -e "
             const crypto=require('crypto'),fs=require('fs');
             const h=crypto.createHash('sha256');
-            for (const f of ['Cargo.toml','rust-toolchain.toml','src/main.rs']) {
-              h.update(fs.readFileSync('tools/RpsLoadProbe/peers/pingora/'+f));
+            for (const f of ['Cargo.toml','Cargo.lock','rust-toolchain.toml','src/main.rs']) {
+              const p='tools/RpsLoadProbe/peers/pingora/'+f;
+              if (fs.existsSync(p)) h.update(fs.readFileSync(p));
             }
             console.log(h.digest('hex').slice(0,16));
           ")
