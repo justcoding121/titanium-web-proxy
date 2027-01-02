@@ -25,6 +25,46 @@ internal sealed class PingoraHost : IDisposable, IProxyChildProcess
     public int? ChildProxyProcessId => process.HasExited ? null : process.Id;
 
     public const string WrapperVersion = "pingora-peer 0.1.0 (pingora 0.9.1)";
+    public const string WorkStealingEnvironmentVariable = "TWP_PINGORA_WORK_STEALING";
+
+    internal static string? ResolveWorkStealingOption(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        var value = raw.Trim();
+        if (string.Equals(value, "on", StringComparison.OrdinalIgnoreCase))
+            return "on";
+        if (string.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
+            return "off";
+        throw new InvalidOperationException(
+            $"{WorkStealingEnvironmentVariable} must be 'on' or 'off' (got '{value}').");
+    }
+
+    internal static string? ReadWorkStealingOption() =>
+        ResolveWorkStealingOption(Environment.GetEnvironmentVariable(WorkStealingEnvironmentVariable));
+
+    internal static string BuildArguments(int port, int originPort, PeerInboundProto inbound, PeerOriginProto origin,
+        string? certPath, string? workStealing)
+    {
+        var args = new StringBuilder();
+        args.Append(CultureInfo.InvariantCulture, $"--listen 127.0.0.1:{port}");
+        args.Append(CultureInfo.InvariantCulture, $" --upstream 127.0.0.1:{originPort}");
+        var listenTls = inbound is PeerInboundProto.H1Tls or PeerInboundProto.H2Tls;
+        if (listenTls)
+            args.Append(" --listen-tls");
+        if (inbound is PeerInboundProto.H2c or PeerInboundProto.H2Tls)
+            args.Append(" --listen-h2");
+        if (origin is PeerOriginProto.H1Tls or PeerOriginProto.H2Tls)
+            args.Append(" --origin-tls");
+        if (origin is PeerOriginProto.H2c or PeerOriginProto.H2Tls)
+            args.Append(" --origin-h2");
+        if (certPath != null)
+            args.Append($" --cert \"{certPath}\"");
+        args.Append(" --sni localhost");
+        if (ResolveWorkStealingOption(workStealing) is { } resolvedWorkStealing)
+            args.Append(CultureInfo.InvariantCulture, $" --work-stealing {resolvedWorkStealing}");
+        return args.ToString();
+    }
 
     private PingoraHost(Process process, string prefixDir, int port, string listenUrl, string version)
     {
@@ -81,25 +121,12 @@ internal sealed class PingoraHost : IDisposable, IProxyChildProcess
             await ExportLoopbackCombinedPemAsync(certPath);
         }
 
-        var args = new StringBuilder();
-        args.Append(CultureInfo.InvariantCulture, $"--listen 127.0.0.1:{port}");
-        args.Append(CultureInfo.InvariantCulture, $" --upstream 127.0.0.1:{originPort}");
-        if (listenTls)
-            args.Append(" --listen-tls");
-        if (inbound is PeerInboundProto.H2c or PeerInboundProto.H2Tls)
-            args.Append(" --listen-h2");
-        if (origin is PeerOriginProto.H1Tls or PeerOriginProto.H2Tls)
-            args.Append(" --origin-tls");
-        if (origin is PeerOriginProto.H2c or PeerOriginProto.H2Tls)
-            args.Append(" --origin-h2");
-        if (certPath != null)
-            args.Append($" --cert \"{certPath}\"");
-        args.Append(" --sni localhost");
+        var args = BuildArguments(port, originPort, inbound, origin, certPath, ReadWorkStealingOption());
 
         var startInfo = new ProcessStartInfo
         {
             FileName = exe,
-            Arguments = args.ToString(),
+            Arguments = args,
             WorkingDirectory = prefixDir,
             UseShellExecute = false,
             RedirectStandardOutput = true,

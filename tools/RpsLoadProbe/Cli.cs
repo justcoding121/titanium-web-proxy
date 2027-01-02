@@ -182,6 +182,23 @@ internal static class Cli
                     Environment.SetEnvironmentVariable("TWP_PINGORA_PATH",
                         RequireValue(args, ref i, "--pingora-path"));
                     break;
+                case "--pingora-work-stealing":
+                {
+                    var value = RequireValue(args, ref i, "--pingora-work-stealing");
+                    string? resolved;
+                    try
+                    {
+                        resolved = PingoraHost.ResolveWorkStealingOption(value);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        return Fail("--pingora-work-stealing must be on or off");
+                    }
+
+                    Environment.SetEnvironmentVariable(
+                        PingoraHost.WorkStealingEnvironmentVariable, resolved);
+                    break;
+                }
                 case "--results-dir":
                     resultsDir = RequireValue(args, ref i, "--results-dir");
                     break;
@@ -1437,6 +1454,9 @@ internal static class Cli
               --gate-os linux|windows|macos
                                       Operating system whose pass floors to apply. Default: this host.
               --tls12                 Use TLS 1.2 for the proxy listener and the load generator (TWP_RPS_TLS12=1).
+              --pingora-work-stealing on|off
+                                      Pass --work-stealing to the native reverse peer (TWP_PINGORA_WORK_STEALING).
+                                      Unset leaves the peer's crate default.
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
               --tier core|exotic|all  Which comparison-group tier to run (default all). core is the
