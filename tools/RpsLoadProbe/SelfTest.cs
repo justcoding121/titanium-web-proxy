@@ -45,6 +45,7 @@ internal static class SelfTest
             CheckFipsModeParsingAndPolicy(failures);
             CheckPeerTlsPinAndLsassFields(failures);
             CheckPeerTls12PinAndProtocolDefaults(failures);
+            CheckPingoraListenerTlsPin(failures);
             CheckCompareHandlerHonorsClientTls(failures);
             CheckOriginAndPeerTls13Aes128Pin(failures);
             CheckPeerFairnessPins(failures);
@@ -403,6 +404,36 @@ internal static class SelfTest
         {
             Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, previous);
         }
+    }
+
+    /// <summary>
+    /// The native reverse peer wrapper must pin its TLS listener to TLS 1.3 minimum and AES-128-GCM so a
+    /// peer comparison does not compare a different protocol version or cipher family.
+    /// </summary>
+    private static void CheckPingoraListenerTlsPin(List<string> failures)
+    {
+        using var stream = typeof(SelfTest).Assembly.GetManifestResourceStream(
+            "Titanium.Web.Proxy.RpsLoadProbe.peers.pingora.main.rs");
+        if (stream is null)
+        {
+            failures.Add("native reverse peer wrapper source is not embedded in the probe");
+            return;
+        }
+
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var source = reader.ReadToEnd();
+
+        Check("native reverse peer wrapper pins TLS 1.3 minimum",
+            source.Contains($"set_min_proto_version(Some(SslVersion::{PingoraHost.MinimumTlsVersion}))",
+                StringComparison.Ordinal), failures);
+        Check("native reverse peer wrapper pins TLS 1.3 AES-128-GCM",
+            source.Contains($"const TLS13_CIPHER_SUITE: &str = \"{PingoraHost.Tls13CipherSuite}\";",
+                StringComparison.Ordinal)
+            && source.Contains("set_ciphersuites(TLS13_CIPHER_SUITE)", StringComparison.Ordinal), failures);
+        Check("native reverse peer wrapper pins TLS 1.2 AES-128-GCM",
+            source.Contains($"const TLS12_CIPHER_SUITE: &str = \"{PingoraHost.Tls12CipherSuite}\";",
+                StringComparison.Ordinal)
+            && source.Contains("set_cipher_list(TLS12_CIPHER_SUITE)", StringComparison.Ordinal), failures);
     }
 
     /// <summary>
