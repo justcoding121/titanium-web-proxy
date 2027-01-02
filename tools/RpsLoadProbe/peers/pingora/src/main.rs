@@ -13,6 +13,34 @@ use pingora_proxy::{ProxyHttp, ProxyServiceBuilder, Session};
 const TLS13_CIPHER_SUITE: &str = "TLS_AES_128_GCM_SHA256";
 const TLS12_CIPHER_SUITE: &str = "ECDHE-RSA-AES128-GCM-SHA256";
 
+trait Tls13CipherPin {
+    fn set_ciphersuites(&mut self, suite: &str) -> Result<(), i32>;
+}
+
+impl Tls13CipherPin for TlsSettings {
+    fn set_ciphersuites(&mut self, suite: &str) -> Result<(), i32> {
+        let id: u16 = match suite {
+            "TLS_AES_128_GCM_SHA256" => 0x1301,
+            "TLS_AES_256_GCM_SHA384" => 0x1302,
+            "TLS_CHACHA20_POLY1305_SHA256" => 0x1303,
+            _ => return Err(-1),
+        };
+        let rc = unsafe {
+            pingora_core::tls::ssl_sys::SSL_CTX_set1_tls13_ciphers(
+                self.as_ptr(),
+                &id,
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc == 1 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+}
+
 struct Forwarder {
     upstream: String,
     origin_tls: bool,

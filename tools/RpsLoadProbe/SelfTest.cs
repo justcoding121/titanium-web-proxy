@@ -434,6 +434,27 @@ internal static class SelfTest
             source.Contains($"const TLS12_CIPHER_SUITE: &str = \"{PingoraHost.Tls12CipherSuite}\";",
                 StringComparison.Ordinal)
             && source.Contains("set_cipher_list(TLS12_CIPHER_SUITE)", StringComparison.Ordinal), failures);
+        Check("native reverse peer wrapper pins TLS 1.3 AES-128-GCM through the BoringSSL shim",
+            source.Contains("trait Tls13CipherPin", StringComparison.Ordinal)
+            && source.Contains("impl Tls13CipherPin for TlsSettings", StringComparison.Ordinal)
+            && source.Contains("SSL_CTX_set1_tls13_ciphers", StringComparison.Ordinal)
+            && source.Contains($"\"{PingoraHost.Tls13CipherSuite}\" => 0x1301,", StringComparison.Ordinal)
+            && source.Contains("self.as_ptr()", StringComparison.Ordinal), failures);
+
+        using var cargoStream = typeof(SelfTest).Assembly.GetManifestResourceStream(
+            "Titanium.Web.Proxy.RpsLoadProbe.peers.pingora.Cargo.toml");
+        if (cargoStream is null)
+        {
+            failures.Add("native reverse peer manifest is not embedded in the probe");
+            return;
+        }
+
+        using var cargoReader = new StreamReader(cargoStream, Encoding.UTF8);
+        var cargo = cargoReader.ReadToEnd();
+        Check("native reverse peer manifest selects the BoringSSL TLS feature",
+            cargo.Contains("pingora-proxy = { version = \"=0.9.1\", features = [\"boringssl\"] }",
+                StringComparison.Ordinal)
+            && !cargo.Contains("features = [\"openssl\"]", StringComparison.Ordinal), failures);
     }
 
     /// <summary>
