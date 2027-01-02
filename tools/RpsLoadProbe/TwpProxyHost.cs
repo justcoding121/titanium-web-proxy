@@ -84,8 +84,8 @@ internal sealed class TwpProxyHost : IDisposable
             MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -391,8 +391,8 @@ internal sealed class TwpProxyHost : IDisposable
             MaxCachedConnections = 256
         };
         proxy.AddEndPoint(endPoint);
-        proxy.Start();
         WarmTlsTerminateCertificate(proxy, endPoint, "localhost");
+        proxy.Start();
         return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
     }
 
@@ -1048,11 +1048,11 @@ internal sealed class TwpProxyHost : IDisposable
         };
     }
 
-    private static void ConfigureSharedTestCa(ProxyServer proxy)
+    internal static void ConfigureSharedTestCa(ProxyServer proxy)
     {
         proxy.CertificateManager.RootCertificateName = LoopbackCertificateAuthority.RootCertificateName;
         proxy.CertificateManager.RootCertificate = LoopbackCertificateAuthority.RootCertificate;
-        proxy.CertificateManager.LeafCertificateKeyAlgorithm = CertificateKeyAlgorithm.EcdsaP256;
+        proxy.CertificateManager.LeafCertificateKeyAlgorithm = CertificateKeyAlgorithm.Rsa2048;
         proxy.ServerCertificateValidationCallback += (_, args) =>
         {
             args.IsValid = LoopbackCertificateAuthority.Validate(args.Certificate);
