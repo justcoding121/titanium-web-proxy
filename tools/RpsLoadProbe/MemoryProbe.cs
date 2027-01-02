@@ -80,7 +80,7 @@ internal static class MemoryProbe
         foreach (var childPid in pids)
             rssSum += TryReadVmRssBytes(childPid) ?? 0;
 
-        ProbeLog.Info(string.Create(CultureInfo.InvariantCulture,
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"tree_probe root_pid={pid} pids={pids.Count} tree_unique_bytes={unique?.ToString(CultureInfo.InvariantCulture) ?? "null"} tree_rss_sum_bytes={rssSum}"));
         return unique is null ? 1 : 0;
     }
