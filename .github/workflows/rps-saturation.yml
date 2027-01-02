@@ -109,6 +109,23 @@ on:
           - compare-nginx-https
           - compare-haproxy-smoke
           - compare-envoy-smoke
+          - compare-pingora-smoke
+          - pingora-reverse-http1
+          - pingora-reverse-http1-tls
+          - pingora-reverse-http1-to-https
+          - pingora-reverse-http1-tls-to-https
+          - pingora-reverse-http2
+          - pingora-reverse-http2-to-https-http1
+          - pingora-reverse-http1-plain-to-h2c
+          - pingora-reverse-http1-plain-to-http2
+          - pingora-reverse-http1-to-h2c
+          - pingora-reverse-http11-to-http2
+          - pingora-reverse-h2c-to-h1
+          - pingora-reverse-h2c-to-https
+          - pingora-reverse-h2c-to-h2c
+          - pingora-reverse-h2c
+          - pingora-reverse-http2-to-h2c
+          - pingora-reverse-http2-to-https
           - compare-mitm
           - compare-matrix
           - compare-product
@@ -361,7 +378,7 @@ jobs:
     # leaves room after a 140m ramp step. Other long modes stay at 120m.
     # Exotic batches are one repeat at one concurrency step over several long-tail rows,
     # so 60m is generous headroom and keeps a stuck batch from holding a VM for hours.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || github.event_name == 'push' && 90 || inputs.tier == 'exotic' && 60 || inputs.mode == 'compare-editions' && 165 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 120 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 75 || 360 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 45 || github.event_name == 'push' && 90 || inputs.tier == 'exotic' && 60 || inputs.mode == 'compare-editions' && 165 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke' || inputs.mode == 'compare-pingora-smoke') && 120 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 75 || 360 }}
     steps:
       - uses: actions/checkout@v7
 
@@ -929,7 +946,7 @@ jobs:
         # Same cap on every OS (macOS included): the 180m macOS-only cap was hit by the full
         # saturation ramp (run 37110567901). Leave headroom under the 360m job timeout so a true
         # hang still uploads a partial CSV.
-        timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || github.event_name == 'push' && 60 || inputs.tier == 'exotic' && 45 || inputs.mode == 'compare-editions' && 140 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke') && 110 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 60 || 345 }}
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || github.event_name == 'push' && 60 || inputs.tier == 'exotic' && 45 || inputs.mode == 'compare-editions' && 140 || (inputs.mode == 'compare-product-smoke' || inputs.mode == 'compare-haproxy-smoke' || inputs.mode == 'compare-envoy-smoke' || inputs.mode == 'compare-pingora-smoke') && 110 || inputs.arm_shard != 'all' && !contains(inputs.arm_shard, '/') && 60 || 345 }}
         shell: pwsh
         env:
           RPS_MODE: ${{ env.RPS_MODE }}

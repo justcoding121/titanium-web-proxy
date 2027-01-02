@@ -22,7 +22,8 @@ internal enum PeerProduct
 {
     Nginx,
     Haproxy,
-    Envoy
+    Envoy,
+    Pingora
 }
 
 internal readonly record struct NativePeerWire(
@@ -76,7 +77,23 @@ internal static class PeerWire
         new(ProbeMode.EnvoyReverseHttp2ToHttp3, "envoy-reverse-http2-to-http3", PeerProduct.Envoy, PeerInboundProto.H2Tls, PeerOriginProto.H3),
         new(ProbeMode.EnvoyReverseHttp3ToH2c, "envoy-reverse-http3-to-h2c", PeerProduct.Envoy, PeerInboundProto.H3, PeerOriginProto.H2c),
         new(ProbeMode.EnvoyReverseHttp3ToHttp2, "envoy-reverse-http3-to-http2", PeerProduct.Envoy, PeerInboundProto.H3, PeerOriginProto.H2Tls),
-        new(ProbeMode.EnvoyReverseHttp3ToHttp3, "envoy-reverse-http3-to-http3", PeerProduct.Envoy, PeerInboundProto.H3, PeerOriginProto.H3)
+        new(ProbeMode.EnvoyReverseHttp3ToHttp3, "envoy-reverse-http3-to-http3", PeerProduct.Envoy, PeerInboundProto.H3, PeerOriginProto.H3),
+        new(ProbeMode.PingoraReverseHttp1PlainToH2c, "pingora-reverse-http1-plain-to-h2c", PeerProduct.Pingora, PeerInboundProto.H1c, PeerOriginProto.H2c),
+        new(ProbeMode.PingoraReverseHttp1PlainToHttp2, "pingora-reverse-http1-plain-to-http2", PeerProduct.Pingora, PeerInboundProto.H1c, PeerOriginProto.H2Tls),
+        new(ProbeMode.PingoraReverseHttp1ToH2c, "pingora-reverse-http1-to-h2c", PeerProduct.Pingora, PeerInboundProto.H1Tls, PeerOriginProto.H2c),
+        new(ProbeMode.PingoraReverseHttp11ToHttp2, "pingora-reverse-http11-to-http2", PeerProduct.Pingora, PeerInboundProto.H1Tls, PeerOriginProto.H2Tls),
+        new(ProbeMode.PingoraReverseH2cToH1, "pingora-reverse-h2c-to-h1", PeerProduct.Pingora, PeerInboundProto.H2c, PeerOriginProto.H1c),
+        new(ProbeMode.PingoraReverseH2cToHttps, "pingora-reverse-h2c-to-https", PeerProduct.Pingora, PeerInboundProto.H2c, PeerOriginProto.H1Tls),
+        new(ProbeMode.PingoraReverseH2cToH2c, "pingora-reverse-h2c-to-h2c", PeerProduct.Pingora, PeerInboundProto.H2c, PeerOriginProto.H2c),
+        new(ProbeMode.PingoraReverseH2c, "pingora-reverse-h2c", PeerProduct.Pingora, PeerInboundProto.H2c, PeerOriginProto.H2Tls),
+        new(ProbeMode.PingoraReverseHttp2ToH2c, "pingora-reverse-http2-to-h2c", PeerProduct.Pingora, PeerInboundProto.H2Tls, PeerOriginProto.H2c),
+        new(ProbeMode.PingoraReverseHttp2ToHttps, "pingora-reverse-http2-to-https", PeerProduct.Pingora, PeerInboundProto.H2Tls, PeerOriginProto.H2Tls),
+        new(ProbeMode.PingoraReverseHttp1, "pingora-reverse-http1", PeerProduct.Pingora, PeerInboundProto.H1c, PeerOriginProto.H1c),
+        new(ProbeMode.PingoraReverseHttp1Tls, "pingora-reverse-http1-tls", PeerProduct.Pingora, PeerInboundProto.H1Tls, PeerOriginProto.H1c),
+        new(ProbeMode.PingoraReverseHttp1ToHttps, "pingora-reverse-http1-to-https", PeerProduct.Pingora, PeerInboundProto.H1c, PeerOriginProto.H1Tls),
+        new(ProbeMode.PingoraReverseHttp1TlsToHttps, "pingora-reverse-http1-tls-to-https", PeerProduct.Pingora, PeerInboundProto.H1Tls, PeerOriginProto.H1Tls),
+        new(ProbeMode.PingoraReverseHttp2, "pingora-reverse-http2", PeerProduct.Pingora, PeerInboundProto.H2Tls, PeerOriginProto.H1c),
+        new(ProbeMode.PingoraReverseHttp2ToHttpsHttp1, "pingora-reverse-http2-to-https-http1", PeerProduct.Pingora, PeerInboundProto.H2Tls, PeerOriginProto.H1Tls)
     ];
 
     private static readonly Dictionary<ProbeMode, NativePeerWire> ByMode =

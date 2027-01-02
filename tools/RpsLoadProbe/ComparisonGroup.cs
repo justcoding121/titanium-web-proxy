@@ -282,54 +282,65 @@ internal static class ComparisonGroup
 
         // H1 plain client
         Wire("h1c-h1c", ProbeMode.ReverseHttp1, ProbeMode.YarpReverseHttp1, ProbeMode.NginxReverseHttp1,
-            ProbeMode.HaproxyReverseHttp1, ProbeMode.EnvoyReverseHttp1, ProbeMode.BareReverseHttp1);
+            ProbeMode.HaproxyReverseHttp1, ProbeMode.EnvoyReverseHttp1, ProbeMode.PingoraReverseHttp1,
+            ProbeMode.BareReverseHttp1);
         Wire("h1c-h1tls", ProbeMode.ReverseHttp1ToHttps, ProbeMode.YarpReverseHttp1ToHttps,
             ProbeMode.NginxReverseHttp1ToHttps, ProbeMode.HaproxyReverseHttp1ToHttps,
-            ProbeMode.EnvoyReverseHttp1ToHttps);
+            ProbeMode.EnvoyReverseHttp1ToHttps, ProbeMode.PingoraReverseHttp1ToHttps);
         Wire("h1c-h2c", ProbeMode.ReverseHttp1PlainToH2c, ProbeMode.YarpReverseHttp1PlainToH2c,
-            ProbeMode.HaproxyReverseHttp1PlainToH2c, ProbeMode.EnvoyReverseHttp1PlainToH2c);
+            ProbeMode.HaproxyReverseHttp1PlainToH2c, ProbeMode.EnvoyReverseHttp1PlainToH2c,
+            ProbeMode.PingoraReverseHttp1PlainToH2c);
         Wire("h1c-h2tls", ProbeMode.ReverseHttp1PlainToHttp2, ProbeMode.YarpReverseHttp1PlainToHttp2,
-            ProbeMode.HaproxyReverseHttp1PlainToHttp2, ProbeMode.EnvoyReverseHttp1PlainToHttp2);
+            ProbeMode.HaproxyReverseHttp1PlainToHttp2, ProbeMode.EnvoyReverseHttp1PlainToHttp2,
+            ProbeMode.PingoraReverseHttp1PlainToHttp2);
         Wire("h1c-h3", ProbeMode.ReverseHttp1PlainToHttp3, ProbeMode.YarpReverseHttp1PlainToHttp3,
             ProbeMode.HaproxyReverseHttp1PlainToHttp3, ProbeMode.EnvoyReverseHttp1PlainToHttp3);
 
         // H1 TLS client
         Wire("h1tls-h1c", ProbeMode.ReverseHttp1Tls, ProbeMode.YarpReverseHttp1Tls,
             ProbeMode.NginxReverseHttp1Tls, ProbeMode.HaproxyReverseHttp1Tls,
-            ProbeMode.EnvoyReverseHttp1Tls, ProbeMode.BareReverseHttp1Tls);
+            ProbeMode.EnvoyReverseHttp1Tls, ProbeMode.PingoraReverseHttp1Tls,
+            ProbeMode.BareReverseHttp1Tls);
         Wire("h1tls-h1tls", ProbeMode.ReverseHttp1Mitm, ProbeMode.YarpReverseHttp1TlsToHttps,
             ProbeMode.NginxReverseHttp1TlsToHttps, ProbeMode.HaproxyReverseHttp1TlsToHttps,
-            ProbeMode.EnvoyReverseHttp1TlsToHttps);
+            ProbeMode.EnvoyReverseHttp1TlsToHttps, ProbeMode.PingoraReverseHttp1TlsToHttps);
         Wire("h1tls-h2c", ProbeMode.ReverseHttp1ToH2c, ProbeMode.YarpReverseHttp1ToH2c,
-            ProbeMode.HaproxyReverseHttp1ToH2c, ProbeMode.EnvoyReverseHttp1ToH2c);
+            ProbeMode.HaproxyReverseHttp1ToH2c, ProbeMode.EnvoyReverseHttp1ToH2c,
+            ProbeMode.PingoraReverseHttp1ToH2c);
         Wire("h1tls-h2tls", ProbeMode.ReverseHttp11ToHttp2, ProbeMode.YarpReverseHttp11ToHttp2,
-            ProbeMode.HaproxyReverseHttp11ToHttp2, ProbeMode.EnvoyReverseHttp11ToHttp2);
+            ProbeMode.HaproxyReverseHttp11ToHttp2, ProbeMode.EnvoyReverseHttp11ToHttp2,
+            ProbeMode.PingoraReverseHttp11ToHttp2);
         Wire("h1tls-h3", ProbeMode.ReverseHttp1ToHttp3, ProbeMode.YarpReverseHttp1ToHttp3,
             ProbeMode.HaproxyReverseHttp1ToHttp3, ProbeMode.EnvoyReverseHttp1ToHttp3);
 
         // H2 plain (h2c) client
         Wire("h2c-h1c", ProbeMode.ReverseH2cToH1, ProbeMode.YarpReverseH2cToH1,
-            ProbeMode.NginxReverseH2cToH1, ProbeMode.HaproxyReverseH2cToH1, ProbeMode.EnvoyReverseH2cToH1);
+            ProbeMode.NginxReverseH2cToH1, ProbeMode.HaproxyReverseH2cToH1, ProbeMode.EnvoyReverseH2cToH1,
+            ProbeMode.PingoraReverseH2cToH1);
         Wire("h2c-h1tls", ProbeMode.ReverseH2cToHttps, ProbeMode.YarpReverseH2cToHttps,
             ProbeMode.NginxReverseH2cToHttps, ProbeMode.HaproxyReverseH2cToHttps,
-            ProbeMode.EnvoyReverseH2cToHttps);
+            ProbeMode.EnvoyReverseH2cToHttps, ProbeMode.PingoraReverseH2cToHttps);
         Wire("h2c-h2c", ProbeMode.ReverseH2cToH2c, ProbeMode.YarpReverseH2cToH2c,
-            ProbeMode.HaproxyReverseH2cToH2c, ProbeMode.EnvoyReverseH2cToH2c);
+            ProbeMode.HaproxyReverseH2cToH2c, ProbeMode.EnvoyReverseH2cToH2c,
+            ProbeMode.PingoraReverseH2cToH2c);
         Wire("h2c-h2tls", ProbeMode.ReverseH2c, ProbeMode.YarpReverseH2c, ProbeMode.HaproxyReverseH2c,
-            ProbeMode.EnvoyReverseH2c);
+            ProbeMode.EnvoyReverseH2c, ProbeMode.PingoraReverseH2c);
         Wire("h2c-h3", ProbeMode.ReverseH2cToH3, ProbeMode.YarpReverseH2cToH3,
             ProbeMode.HaproxyReverseH2cToH3, ProbeMode.EnvoyReverseH2cToH3);
 
         // H2 TLS client — terminate-to-H1 vs same-protocol H2 are different wiki rows
         Wire("h2tls-h1c", ProbeMode.ReverseHttp2Cleartext, ProbeMode.YarpReverseHttp2,
-            ProbeMode.NginxReverseHttp2, ProbeMode.HaproxyReverseHttp2, ProbeMode.EnvoyReverseHttp2);
+            ProbeMode.NginxReverseHttp2, ProbeMode.HaproxyReverseHttp2, ProbeMode.EnvoyReverseHttp2,
+            ProbeMode.PingoraReverseHttp2);
         Wire("h2tls-h1tls", ProbeMode.MitmHttp2ToHttp1, ProbeMode.YarpReverseHttp2ToHttpsHttp1,
             ProbeMode.NginxReverseHttp2ToHttpsHttp1, ProbeMode.HaproxyReverseHttp2ToHttpsHttp1,
-            ProbeMode.EnvoyReverseHttp2ToHttpsHttp1);
+            ProbeMode.EnvoyReverseHttp2ToHttpsHttp1, ProbeMode.PingoraReverseHttp2ToHttpsHttp1);
         Wire("h2tls-h2c", ProbeMode.ReverseHttp2ToH2c, ProbeMode.YarpReverseHttp2ToH2c,
-            ProbeMode.HaproxyReverseHttp2ToH2c, ProbeMode.EnvoyReverseHttp2ToH2c);
+            ProbeMode.HaproxyReverseHttp2ToH2c, ProbeMode.EnvoyReverseHttp2ToH2c,
+            ProbeMode.PingoraReverseHttp2ToH2c);
         Wire("h2tls-h2tls", ProbeMode.ReverseHttp2, ProbeMode.YarpReverseHttp2ToHttps,
-            ProbeMode.HaproxyReverseHttp2ToHttps, ProbeMode.EnvoyReverseHttp2ToHttps);
+            ProbeMode.HaproxyReverseHttp2ToHttps, ProbeMode.EnvoyReverseHttp2ToHttps,
+            ProbeMode.PingoraReverseHttp2ToHttps);
         Wire("h2tls-h3", ProbeMode.ReverseHttp2ToHttp3, ProbeMode.YarpReverseHttp2ToHttp3,
             ProbeMode.HaproxyReverseHttp2ToHttp3, ProbeMode.EnvoyReverseHttp2ToHttp3);
 

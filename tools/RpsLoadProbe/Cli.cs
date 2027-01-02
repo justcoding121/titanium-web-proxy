@@ -178,6 +178,10 @@ internal static class Cli
                 case "--envoy-path":
                     envoyPath = RequireValue(args, ref i, "--envoy-path");
                     break;
+                case "--pingora-path":
+                    Environment.SetEnvironmentVariable("TWP_PINGORA_PATH",
+                        RequireValue(args, ref i, "--pingora-path"));
+                    break;
                 case "--results-dir":
                     resultsDir = RequireValue(args, ref i, "--results-dir");
                     break;
@@ -523,6 +527,7 @@ internal static class Cli
         or ProbeMode.CompareTls or ProbeMode.CompareTerminate or ProbeMode.CompareSame or ProbeMode.CompareBridges
         or ProbeMode.CompareHttp3Cleartext or ProbeMode.CompareNginxHttps or ProbeMode.CompareHaproxySmoke
         or ProbeMode.CompareEnvoySmoke
+        or ProbeMode.ComparePingoraSmoke
         or ProbeMode.CompareMitm or ProbeMode.CompareMatrix or ProbeMode.CompareProduct
         or ProbeMode.CompareProductSmoke or ProbeMode.CompareSpot or ProbeMode.CompareCeiling
         or ProbeMode.CompareBodies
@@ -801,6 +806,9 @@ internal static class Cli
                 return true;
             case "compare-envoy-smoke":
                 mode = ProbeMode.CompareEnvoySmoke;
+                return true;
+            case "compare-pingora-smoke":
+                mode = ProbeMode.ComparePingoraSmoke;
                 return true;
             case "yarp-reverse-http2":
                 mode = ProbeMode.YarpReverseHttp2;
@@ -1285,6 +1293,13 @@ internal static class Cli
               envoy-reverse-http1-to-https Control arm: cleartext HTTP/1 -> HTTPS HTTP/1
               envoy-reverse-http1-tls-to-https Control arm: TLS HTTP/1 -> HTTPS HTTP/1 (dual TLS)
               compare-envoy-smoke     Smoke: TWP+YARP+Envoy reverse peers
+              pingora-reverse-http1   Control arm: Pingora reverse -> same Kestrel HTTP/1 origin
+              pingora-reverse-http1-tls Control arm: Pingora TLS reverse -> cleartext HTTP/1 origin
+              pingora-reverse-http1-to-https Control arm: cleartext HTTP/1 -> HTTPS HTTP/1
+              pingora-reverse-http1-tls-to-https Control arm: TLS HTTP/1 -> HTTPS HTTP/1
+              pingora-reverse-http2   Control arm: Pingora TLS+h2 -> cleartext HTTP/1 origin
+              pingora-reverse-http2-to-https-http1 Control arm: Pingora TLS+h2 -> HTTPS HTTP/1
+              compare-pingora-smoke   Smoke: TWP+YARP+Pingora reverse peers (no HTTP/3)
               yarp-reverse-http2      Control arm: TLS+h2 -> cleartext HTTP/1 origin
               reverse-http3           TWP TransparentQuic (h3) -> Quic HTTPS/h3 origin
               reverse-http3-cleartext TWP QUIC/h3 terminate -> cleartext HTTP/1 origin
