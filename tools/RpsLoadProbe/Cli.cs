@@ -11,6 +11,38 @@ internal static class Cli
         if (args.Contains("--self-test"))
             return SelfTest.Run();
 
+        // Idle process used as the empty .NET baseline for --memory-probe.
+        if (args.Contains("--idle-child"))
+        {
+            Thread.Sleep(Timeout.Infinite);
+            return 0;
+        }
+
+        // Prints RSS of an empty .NET process and of an idle CLI on loopback (no wildcard bind).
+        if (args.Contains("--memory-probe"))
+        {
+            using var probeCts = new CancellationTokenSource();
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                probeCts.Cancel();
+            };
+            try
+            {
+                return MemoryProbe.RunAsync(probeCts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                return 130;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex.ToString());
+                ProbeLog.Error(ex.ToString());
+                return 1;
+            }
+        }
+
         if (args.Length == 0 || args.Contains("-h") || args.Contains("--help"))
         {
             PrintHelp();
@@ -1188,7 +1220,10 @@ internal static class Cli
               RpsLoadProbe --serve-origin [--https [--https-only] [--https-protocols http1|http1and2] [--extra-https-origins N] | --h2c | --quic [--managed-quic]]
               RpsLoadProbe --serve-proxy --mode <arm> [--origin-http-port N] [--origin-https-port N] [--origin-quic-port N]
               RpsLoadProbe --ramp  --mode <mode> [options]
+              RpsLoadProbe --self-test
+              RpsLoadProbe --memory-probe
               --ramp always uses three processes (load gen + origin child + proxy child). --serve is debug-only.
+              --memory-probe prints RSS of an idle .NET process and an idle CLI on loopback.
 
             Modes:
               reverse-http1           TWP TransparentProxyEndPoint -> Kestrel HTTP/1

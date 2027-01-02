@@ -15,7 +15,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// Uses a temp prefix so the user's install tree is never modified.
 /// Not available on Windows — <see cref="ResolveEnvoyExecutable"/> returns null.
 /// </summary>
-internal sealed class EnvoyHost : IDisposable
+internal sealed class EnvoyHost : IDisposable, IProxyChildProcess
 {
     private readonly Process process;
     private readonly string prefixDir;
@@ -23,6 +23,7 @@ internal sealed class EnvoyHost : IDisposable
     public int Port { get; }
     public string ListenUrl { get; }
     public string Version { get; }
+    public int? ChildProxyProcessId => process.HasExited ? null : process.Id;
 
     /// <summary>
     /// Envoy <c>UpstreamTlsContext</c> minimum protocol version, spelled as Envoy spells it.

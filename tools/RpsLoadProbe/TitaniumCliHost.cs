@@ -13,7 +13,7 @@ namespace Titanium.Web.Proxy.RpsLoadProbe;
 /// Spawns the shipped <c>titanium run -c twp.yaml</c> daemon as an external process
 /// (same shape as <see cref="NginxHost"/>) for product-defaults edition arms.
 /// </summary>
-internal sealed class TitaniumCliHost : IDisposable
+internal sealed class TitaniumCliHost : IDisposable, IProxyChildProcess
 {
     public const string ControlPlaneSharedSecret = "changeme";
     public const string JwtAuthorityHost = "http://127.0.0.1";
@@ -166,6 +166,7 @@ internal sealed class TitaniumCliHost : IDisposable
     public int Port { get; }
     public string ListenUrl { get; }
     public int? ProcessId => process.HasExited ? null : process.Id;
+    public int? ChildProxyProcessId => ProcessId;
     public string? ControlPlaneUrl { get; }
     public string? DashboardUrl { get; }
     public string? AuthorizationBearer { get; }

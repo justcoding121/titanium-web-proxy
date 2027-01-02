@@ -65,6 +65,10 @@ def load_rows(path: str | Path) -> list[dict]:
                 "meets_slo": r.get("meets_slo") == "1",
                 "rss_bytes": _f(r.get("proxy_rss_peak_bytes", "")),
                 "cpu_pct": _f(r.get("proxy_cpu_avg_pct", "")),
+                # Appended columns (newer CSVs): proxy-only RSS and whether it still includes the
+                # serve-proxy host because the proxy runs inside it. Older CSVs leave both unset.
+                "proxy_only_rss_bytes": _f(r.get("proxy_only_rss_peak_bytes", "")),
+                "proxy_memory_includes_host": (r.get("proxy_memory_includes_host") or "").strip() or None,
                 # The CPU percentage is normalised to the logical CPU count of the machine that ran
                 # the probe, which is not necessarily this host. Older CSVs predate the column.
                 "sample_cpu_count": _f(r.get("sample_cpu_count", "")),

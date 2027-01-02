@@ -304,7 +304,16 @@ internal static class SelfTest
         Check("CSV header carries proxy, net lsass and sum CPU columns",
             CsvWriter.Header.Contains("proxy_cpu_us")
             && CsvWriter.Header.Contains("net_lsass_cpu_us")
-            && CsvWriter.Header.Contains("proxy_plus_net_lsass_cpu_us"), failures);
+            && CsvWriter.Header.Contains("proxy_plus_net_lsass_cpu_us")
+            && CsvWriter.Header.Contains("proxy_only_rss_peak_bytes")
+            && CsvWriter.Header.Contains("proxy_memory_includes_host"), failures);
+
+        var childPlan = ProxyMemorySampling.Plan(proxyHostPid: 100, proxyChildPid: 200, originDirectPid: null);
+        Check("proxy-only memory samples the child proxy PID, not the serve-proxy host",
+            childPlan.Pid == 200 && !childPlan.IncludesServeProxyHost, failures);
+        var hostPlan = ProxyMemorySampling.Plan(proxyHostPid: 100, proxyChildPid: null, originDirectPid: null);
+        Check("in-host proxies keep the host tree and are flagged host-included",
+            hostPlan.Pid == 100 && hostPlan.IncludesServeProxyHost, failures);
 
         var before = new LsassRawSample(CpuTime100ns: 10_000_000, Timestamp100ns: 1_000_000_000);
         var after = new LsassRawSample(CpuTime100ns: 2_010_000_000, Timestamp100ns: 3_000_000_000);
