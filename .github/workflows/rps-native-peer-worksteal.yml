@@ -1,6 +1,9 @@
 name: RPS native peer work-stealing spike
 
 on:
+  push:
+    branches:
+      - spike/windows-worksteal
   workflow_dispatch:
 
 permissions:
